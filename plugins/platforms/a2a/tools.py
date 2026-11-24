@@ -1,6 +1,6 @@
 """A2A client tools (``a2a`` toolset): a2a_discover/call/list/history/orchestrate talk to *other*
-agents. Peers come from config.yaml ``a2a_agents: {name: {url, auth: {type: bearer, token}, timeout,
-capabilities}}``. Stdlib urllib; wire format is A2A v1.0 ``SendMessage`` (v0.3 replies still parse)."""
+agents. Peers come from config.yaml ``a2a_agents: {name: {url, fallback_urls, auth: {type: bearer, token},
+timeout, capabilities}}``. Stdlib urllib; wire format is A2A v1.0 ``SendMessage`` (v0.3 replies still parse)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import contextlib
 import json
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
@@ -19,6 +20,8 @@ from . import protocol, security
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 120
+_FAILOVER_PROBE_TIMEOUT = 10
+_FAST_FAIL_HTTP_CODES = frozenset({401, 403, 429})
 _ORCHESTRATE_MAX_WORKERS = 6  # max parallel peers for fan-out
 
 
@@ -32,17 +35,53 @@ def _configured_peers() -> dict:
     return _load_config().get("a2a_agents") or {}
 
 
+def _dedupe_urls(items: Any) -> list[str]:
+    """Strip, filter non-empty strings, and deduplicate URLs by trailing-slash-stripped key."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        url = item.strip()
+        if not url:
+            continue
+        key = url.rstrip("/")
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(url)
+    return cleaned
+
+
+def _normalize_fallback_urls(raw: Any) -> list[str]:
+    """Normalize optional ``fallback_urls`` list/tuple into deduplicated non-empty URL strings."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return _dedupe_urls(raw)
+
+
+def _candidate_urls(peer: dict) -> list[str]:
+    """Build ordered, deduplicated ``[primary_url, *fallback_urls]`` candidate list."""
+    return _dedupe_urls((peer.get("url"), *_normalize_fallback_urls(peer.get("fallback_urls"))))
+
+
 def _peer_from_entry(entry: dict, **extra: Any) -> dict:
-    return {"url": entry.get("url", ""), "auth": entry.get("auth", {}) or {},
-            "timeout": int(entry.get("timeout", _DEFAULT_TIMEOUT)), **extra}
+    return {
+        "url": entry.get("url", ""),
+        "fallback_urls": _normalize_fallback_urls(entry.get("fallback_urls")),
+        "auth": entry.get("auth", {}) or {},
+        "timeout": int(entry.get("timeout", _DEFAULT_TIMEOUT)),
+        "tenant": entry.get("tenant", ""),
+        **extra,
+    }
 
 
 def _resolve_peer(agent: str) -> Optional[dict]:
-    """Peer name -> {url, auth, timeout, capabilities, tenant}, or treat ``agent`` as a URL."""
+    """Peer name -> {url, fallback_urls, auth, timeout, capabilities, tenant}, or treat ``agent`` as a URL."""
     if agent.startswith(("http://", "https://")):
-        return {"url": agent, "auth": {}, "timeout": _DEFAULT_TIMEOUT, "capabilities": []}
+        return {"url": agent, "fallback_urls": [], "auth": {}, "timeout": _DEFAULT_TIMEOUT, "capabilities": []}
     entry = _configured_peers().get(agent)
-    return _peer_from_entry(entry, capabilities=entry.get("capabilities", []) or [], tenant=entry.get("tenant", "")) if entry else None
+    return _peer_from_entry(entry, capabilities=entry.get("capabilities", []) or []) if entry else None
 
 
 def _auth_header(auth: dict) -> dict:
@@ -83,25 +122,109 @@ def _select_jsonrpc_interface(card: Optional[dict]) -> Optional[dict]:
     return None
 
 
-def _rpc_url(base_url: str, card: Optional[dict]) -> str:
+def _scrub_transport_error(err: BaseException, headers: dict) -> str:
+    text = security.redact_outbound(str(err))
+    auth_val = str(headers.get("Authorization") or "")
+    if auth_val:
+        text = text.replace(auth_val, "Bearer [REDACTED]")
+        if auth_val.lower().startswith("bearer "):
+            raw_tok = auth_val[7:].strip()
+            if raw_tok:
+                text = text.replace(raw_tok, "[REDACTED]")
+    return text
+
+
+def _safe_url_for_log(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    if parts.username or parts.password:
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return url
+
+
+def _select_reachable_endpoint(
+    agent_label: str, candidates: list[str], headers: dict, probe_timeout: int
+) -> tuple[str, Optional[dict], bool]:
+    """Probe ``candidates`` read-only via ``_fetch_card`` before ``SendMessage``.
+
+    Fails over strictly on transport errors (``URLError`` excluding ``HTTPError``,
+    ``TimeoutError``, ``OSError``). Re-raises HTTP 401/403/429 immediately without
+    probing subsequent candidates. Preserves best-effort card fetch for single-URL peers.
+    """
+    if not candidates:
+        raise urllib.error.URLError(f"no endpoint URL configured for '{agent_label}'")
+    single_candidate = len(candidates) == 1
+    last_err: Optional[BaseException] = None
+    for idx, candidate_url in enumerate(candidates):
+        try:
+            card = _fetch_card(candidate_url, headers, probe_timeout)
+            return candidate_url, card, idx > 0
+        except urllib.error.HTTPError as e:
+            if e.code in _FAST_FAIL_HTTP_CODES:
+                raise
+            return candidate_url, None, idx > 0
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if single_candidate:
+                return candidate_url, None, False
+            last_err = e
+            logger.warning(
+                "A2A pre-POST probe failed for '%s' candidate %d/%d (%s): %s",
+                agent_label,
+                idx + 1,
+                len(candidates),
+                _safe_url_for_log(candidate_url),
+                _scrub_transport_error(e, headers),
+            )
+        except ValueError:
+            return candidate_url, None, idx > 0
+    safe_last = _scrub_transport_error(last_err, headers) if last_err is not None else "unreachable"
+    raise urllib.error.URLError(
+        f"all {len(candidates)} endpoint(s) unreachable for '{agent_label}': {safe_last}"
+    ) from last_err
+
+
+def _rpc_url(base_url: str, card: Optional[dict], *, pin_origin: bool = False) -> str:
     """Card's JSONRPC interface (v1.0 supportedInterfaces) > card's legacy top-level url > base."""
+    target: Optional[str] = None
     if iface := _select_jsonrpc_interface(card):
-        return str(iface["url"])
-    if isinstance(card, dict) and isinstance(card.get("url"), str) and card["url"]:
-        return card["url"]
-    return base_url.rstrip("/")
+        target = str(iface["url"])
+    elif isinstance(card, dict) and isinstance(card.get("url"), str) and card["url"]:
+        target = card["url"]
+    if not target:
+        return base_url.rstrip("/")
+    if pin_origin:
+        base_parts = urllib.parse.urlsplit(base_url)
+        target_parts = urllib.parse.urlsplit(target)
+        if base_parts.scheme and base_parts.netloc:
+            if not target_parts.scheme and not target_parts.netloc:
+                return urllib.parse.urljoin(base_url.rstrip("/") + "/", target)
+            if (target_parts.scheme, target_parts.netloc) != (base_parts.scheme, base_parts.netloc):
+                path = target_parts.path
+                if (
+                    base_parts.path
+                    and base_parts.path != "/"
+                    and (not path or path == "/")
+                ):
+                    path = base_parts.path
+                return urllib.parse.urlunsplit(
+                    (base_parts.scheme, base_parts.netloc, path, target_parts.query, target_parts.fragment)
+                )
+    return target
 
 
 def _send_task(agent_label: str, peer: dict, message: str, context_id: str) -> tuple[str, str, str]:
     """One SendMessage to a peer -> (reply_text, context_id, state). Raises urllib errors /
     ValueError for the caller to format; handles redaction, audit, persistence, metrics."""
-    base_url = peer.get("url", "")
     headers = _auth_header(peer.get("auth", {}) or {})
     timeout = int(peer.get("timeout", _DEFAULT_TIMEOUT))
-    try:
-        card = _fetch_card(base_url, headers, min(timeout, 30))  # best-effort, to learn the rpc URL
-    except Exception:
-        card = None
+    candidates = _candidate_urls(peer)
+    probe_timeout = min(timeout, _FAILOVER_PROBE_TIMEOUT if len(candidates) > 1 else 30)
+    active_base_url, card, used_fallback = _select_reachable_endpoint(
+        agent_label, candidates, headers, probe_timeout
+    )
     # A required signature must also block calls when fetching the Agent Card fails:
     # the configured base URL is not an authenticated fallback.
     trusted, reason = security.verify_peer_card(card)
@@ -119,7 +242,9 @@ def _send_task(agent_label: str, peer: dict, message: str, context_id: str) -> t
     security.audit("outbound", agent_label, rpc_body["id"], safe_message)
     protocol.persist_message(ctx, "user", safe_message, rpc_body["id"])
     protocol.metrics.outbound_total += 1
-    resp = _http_post_json(_rpc_url(base_url, card), rpc_body, headers, timeout)
+    resp = _http_post_json(
+        _rpc_url(active_base_url, card, pin_origin=used_fallback), rpc_body, headers, timeout
+    )
     if "error" in resp:
         raise ValueError(f"Peer '{agent_label}' returned an error: {resp['error'].get('message', resp['error'])}")
     payload = protocol.unwrap_send_message_response(resp.get("result", {}))
@@ -186,7 +311,7 @@ def a2a_call(args: dict, **_: Any) -> str:
     if not agent or not message:
         return "Error: both 'agent' and 'message' are required."
     peer = _resolve_peer(agent)
-    if not peer or not peer.get("url"):
+    if not peer or not _candidate_urls(peer):
         return f"Error: unknown agent '{agent}'. Configure it under 'a2a_agents' in config.yaml or pass a full http(s):// URL."
     try:
         reply, reply_ctx, state = _send_task(agent, peer, message, context_id)
@@ -212,8 +337,13 @@ def a2a_list(args: dict | None = None, **_: Any) -> str:
         lines.append(f"Configured peers ({len(peers)}):")
         for name, entry in peers.items():
             caps = entry.get("capabilities", [])
-            lines.append(f"  - {name}: {entry.get('url', '?')} (auth: {(entry.get('auth') or {}).get('type', 'none')})"
-                         + (f" caps: {', '.join(caps)}" if caps else ""))
+            fallbacks = [_safe_url_for_log(u) for u in _normalize_fallback_urls(entry.get("fallback_urls"))]
+            primary_url = _safe_url_for_log(str(entry.get("url", "?")))
+            lines.append(
+                f"  - {name}: {primary_url} (auth: {(entry.get('auth') or {}).get('type', 'none')})"
+                + (f" fallbacks: {', '.join(fallbacks)}" if fallbacks else "")
+                + (f" caps: {', '.join(caps)}" if caps else "")
+            )
     else:
         lines.append("No peers configured. Add them under 'a2a_agents' in config.yaml.")
     if convos := protocol.list_conversations():

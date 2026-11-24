@@ -723,6 +723,69 @@ class TestA2AOrchestrate:
         assert out.startswith("[first: ")
         assert "win" in out
 
+    def test_orchestrate_inherits_fallback_urls_via_peer_from_entry_and_call_peer_sync(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr(
+            tools,
+            "_load_config",
+            lambda: {
+                "a2a_agents": {
+                    "researcher": {
+                        "url": "http://192.168.100.140:9900",
+                        "fallback_urls": ["http://10.8.0.5:9900"],
+                        "capabilities": ["research"],
+                        "tenant": "researcher",
+                        "timeout": 20,
+                    },
+                    "generalist": {
+                        "url": "http://127.0.0.1:9993",
+                        "capabilities": ["research"],
+                        "timeout": 20,
+                    },
+                }
+            },
+        )
+        probed = []
+        posted = []
+
+        def fake_get(url, headers, timeout):
+            probed.append(url)
+            if "192.168.100.140" in url:
+                raise urllib.error.URLError("LAN unreachable")
+            if "10.8.0.5" in url:
+                return protocol.build_agent_card(
+                    name="researcher",
+                    url="http://192.168.100.140:9900/researcher/",
+                    description="researcher",
+                    tenant="researcher",
+                )
+            return protocol.build_agent_card(
+                name="generalist", url="http://127.0.0.1:9993/", description="generalist"
+            )
+
+        def fake_post(url, body, headers, timeout):
+            posted.append((url, body["params"].get("tenant", "")))
+            label = "vpn-researcher-ok" if "10.8.0.5" in url else "generalist-ok"
+            return protocol.jsonrpc_result(
+                body["id"],
+                protocol.build_task("t-orch", "ctx-orch", protocol.STATE_COMPLETED, label),
+            )
+
+        monkeypatch.setattr(tools, "_http_get_json", fake_get)
+        monkeypatch.setattr(tools, "_http_post_json", fake_post)
+
+        out = tools.a2a_orchestrate({"capability": "research", "message": "fanout query", "mode": "all"})
+        assert "vpn-researcher-ok" in out
+        assert "generalist-ok" in out
+        assert "http://192.168.100.140:9900/.well-known/agent-card.json" in probed
+        assert "http://10.8.0.5:9900/.well-known/agent-card.json" in probed
+        assert sorted(posted) == [
+            ("http://10.8.0.5:9900/researcher/", "researcher"),
+            ("http://127.0.0.1:9993/", ""),
+        ]
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # SSRF protection for push callbacks
