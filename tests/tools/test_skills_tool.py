@@ -1039,7 +1039,7 @@ class TestSameRootDuplicationResolves:
             result = json.loads(skill_view("arxiv"))
 
         assert result["success"] is True, result
-        assert result["path"] == "arxiv/SKILL.md"
+        assert Path(result["path"]).parts == ("arxiv", "SKILL.md")
         assert "IDENTICAL COPY" in result["content"]
 
     def test_different_skill_with_same_frontmatter_name_in_same_root_refuses(self, tmp_path):
@@ -1134,3 +1134,133 @@ class TestTrustWarningSymlinkAware:
             self._log("sym", root / "sym" / "SKILL.md", [root], root)
 
         assert "outside the trusted" in caplog.text, caplog.text
+
+
+class TestSkillViewArchivedLookup:
+    """Regression tests for SKILL-LOOKUP-SIMPLIFY-CODE-MISSING.
+
+    When a skill has been retired into ``<skills_dir>/.archive/``, ``skill_view``
+    must keep refusing to load it (``success: False`` with ``not found`` preserved),
+    while surfacing ``archived: True``, ``archived_path``, and an actionable hint
+    to restore via ``hermes curator restore <name>`` or remove the stale reference.
+    """
+
+    def test_archived_skill_surfaces_archived_provenance_and_restore_hint(self, tmp_path):
+        from agent.context_compressor import (
+            SKILL_PRUNED_MARKER_PREFIX,
+            _collect_ghosted_skill_names,
+            _summarize_tool_result,
+        )
+        from tools.skills_tool import _skill_view_with_bump
+
+        _make_skill(tmp_path, "active-helper")
+        _make_skill(tmp_path / ".archive", "simplify-code")
+
+        with (
+            patch("tools.skills_tool.SKILLS_DIR", tmp_path),
+            patch("tools.skill_usage.bump_view") as bump_view,
+            patch("tools.skill_usage.bump_use") as bump_use,
+        ):
+            raw = _skill_view_with_bump({"name": "simplify-code"})
+
+        result = json.loads(raw)
+        assert result["success"] is False
+        assert "not found" in result["error"].lower()
+        assert "archived" in result["error"].lower()
+        assert result["archived"] is True
+        assert Path(result["archived_path"]).parts[-3:] == (
+            ".archive",
+            "simplify-code",
+            "SKILL.md",
+        )
+        assert "hermes curator restore simplify-code" in result["hint"]
+        assert "stale" in result["hint"].lower()
+        assert result["available_skills"] == ["active-helper"]
+        bump_view.assert_not_called()
+        bump_use.assert_not_called()
+
+        # Ghost-skill compaction must continue treating archived not-found payloads as failed loads.
+        stub = _summarize_tool_result("skill_view", '{"name":"simplify-code"}', raw)
+        assert SKILL_PRUNED_MARKER_PREFIX not in stub
+        turns = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_arch",
+                    "type": "function",
+                    "function": {"name": "skill_view", "arguments": '{"name":"simplify-code"}'},
+                }],
+            },
+            {"role": "tool", "tool_call_id": "call_arch", "content": raw},
+        ]
+        assert _collect_ghosted_skill_names(turns) == []
+
+    def test_timestamped_and_frontmatter_archives_detected_without_prefix_stealing(self, tmp_path):
+        # Timestamp-suffixed collision copy created by archive_skill().
+        ts_dir = tmp_path / ".archive" / "simplify-code-20261128123045"
+        ts_dir.mkdir(parents=True)
+        (ts_dir / "SKILL.md").write_text("# simplify-code without frontmatter\n", encoding="utf-8")
+
+        # Legacy directory-named archive whose SKILL.md carries a different canonical name.
+        legacy_dir = tmp_path / ".archive" / "accelerate"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "SKILL.md").write_text(
+            "---\nname: huggingface-accelerate\ndescription: x\n---\n", encoding="utf-8"
+        )
+
+        # Prefix lookalike: must NOT make `git` look archived.
+        _make_skill(tmp_path / ".archive", "git-helpers")
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            by_ts = json.loads(skill_view("simplify-code"))
+            by_fm = json.loads(skill_view("huggingface-accelerate"))
+            prefix_miss = json.loads(skill_view("git"))
+            plain_miss = json.loads(skill_view("nonexistent"))
+
+        assert by_ts["success"] is False and by_ts["archived"] is True
+        assert "hermes curator restore simplify-code" in by_ts["hint"]
+
+        assert by_fm["success"] is False and by_fm["archived"] is True
+        assert "hermes curator restore huggingface-accelerate" in by_fm["hint"]
+
+        assert prefix_miss["success"] is False
+        assert "archived" not in prefix_miss
+        assert prefix_miss["error"] == "Skill 'git' not found."
+
+        assert plain_miss["success"] is False
+        assert "archived" not in plain_miss
+        assert plain_miss["error"] == "Skill 'nonexistent' not found."
+        assert plain_miss["hint"] == "Use skills_list to see all available skills"
+
+    def test_active_skill_wins_over_archived_backup(self, tmp_path):
+        _make_skill(tmp_path, "simplify-code", body="ACTIVE VERSION")
+        _make_skill(
+            tmp_path / ".archive",
+            "simplify-code-20261128010101",
+            frontmatter_extra="",
+            body="ARCHIVED VERSION",
+        )
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_view("simplify-code"))
+
+        assert result["success"] is True
+        assert "ACTIVE VERSION" in result["content"]
+        assert "archived" not in result
+
+    def test_live_hermes_home_and_categorized_reference_detect_archived_skill(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        _make_skill(tmp_path / "skills" / ".archive", "simplify-code")
+
+        by_bare = json.loads(skill_view("simplify-code", preprocess=False))
+        by_cat = json.loads(
+            skill_view("software-development/simplify-code", preprocess=False)
+        )
+
+        assert by_bare["success"] is False and by_bare["archived"] is True
+        assert ".archive/simplify-code/SKILL.md" in by_bare["error"]
+        assert by_cat["success"] is False and by_cat["archived"] is True
+        assert "hermes curator restore simplify-code" in by_cat["hint"]
