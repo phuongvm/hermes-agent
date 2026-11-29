@@ -152,7 +152,7 @@ def _broadcast_skin_if_changed() -> None:
             frame = _event_frame("skin.changed", "", _under_home(home, resolve_skin))
             for peer in peers:
                 with contextlib.suppress(Exception):
-                    peer.write(frame)
+                    getattr(peer, "write_best_effort", peer.write)(frame)
 
 
 def _active_pet():

@@ -14,6 +14,7 @@ import logging
 import socket
 import threading
 import time
+import weakref
 from typing import Any, Callable
 
 from tui_gateway import server
@@ -92,6 +93,11 @@ _WS_WRITE_TIMEOUT_S = 10.0
 # cannot drain ~48 KiB in 30s is gone, and closing here starts its reconnect instead of leaving every
 # later frame and RPC reply parked behind the writer lock (#106369).
 _WS_SEND_DEADLINE_S = 30.0
+_WS_MAX_IN_FLIGHT_BATCHES = 256
+_WS_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024
+_WS_BEST_EFFORT_MAX_IN_FLIGHT_BATCHES = 16
+_WS_BEST_EFFORT_MAX_IN_FLIGHT_BYTES = 512 * 1024
+_WS_RECENT_STALL_TRACES_MAX = 32
 _WS_LOG_PAYLOAD_PREVIEW = 240
 # Frames read ahead of a busy dispatcher. RPCs still dispatch one at a time in arrival order, but on a
 # per-connection task so the read loop keeps answering gateway.ping while a handler blocks (a lock held
@@ -138,6 +144,335 @@ except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
 
 
+_loop_lag_lock = threading.Lock()
+_loop_lag_monitors: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopLagMonitor] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+class _LoopLagMonitor:
+    """Per-loop ``call_later`` drift watchdog and live tick-age tracker.
+
+    Callable as its own idempotent stop handle. Never stores ``TimerHandle`` on
+    ``self`` because ``TimerHandle._loop`` holds a strong reference to ``loop``,
+    which would pin keys in ``_loop_lag_monitors`` (``WeakKeyDictionary``) forever.
+    """
+
+    __slots__ = (
+        "loop_ref",
+        "logger",
+        "interval_s",
+        "stall_threshold_s",
+        "last_tick_at",
+        "last_lag_s",
+        "max_lag_s",
+        "stall_count",
+        "last_stall_at",
+        "stopped",
+    )
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        logger: logging.Logger,
+        interval_s: float,
+        stall_threshold_s: float,
+    ) -> None:
+        self.loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] = weakref.ref(loop)
+        self.logger = logger
+        self.interval_s = float(interval_s)
+        self.stall_threshold_s = float(stall_threshold_s)
+        self.last_tick_at = time.monotonic()
+        self.last_lag_s = 0.0
+        self.max_lag_s = 0.0
+        self.stall_count = 0
+        self.last_stall_at: float | None = None
+        self.stopped = False
+
+    @property
+    def handle(self) -> asyncio.TimerHandle | None:
+        loop = self.loop_ref()
+        return getattr(loop, "_hermes_loop_lag_handle", None) if loop is not None else None
+
+    @staticmethod
+    def _set_handle(loop: asyncio.AbstractEventLoop, handle: asyncio.TimerHandle | None) -> None:
+        with contextlib.suppress(AttributeError):
+            setattr(loop, "_hermes_loop_lag_handle", handle)
+
+    def _arm_initial(self) -> None:
+        if self.stopped:
+            return
+        loop = self.loop_ref()
+        if loop is None or loop.is_closed():
+            self.stopped = True
+            return
+        now = time.monotonic()
+        with _loop_lag_lock:
+            self.last_tick_at = now
+        try:
+            handle = loop.call_later(self.interval_s, self._tick, now + self.interval_s)
+            self._set_handle(loop, handle)
+        except RuntimeError:
+            self.stopped = True
+            self._set_handle(loop, None)
+
+    def _tick(self, expected: float) -> None:
+        if self.stopped:
+            return
+        loop = self.loop_ref()
+        if loop is None or loop.is_closed():
+            self.stopped = True
+            if loop is not None:
+                self._set_handle(loop, None)
+            return
+        now = time.monotonic()
+        drift = max(0.0, now - expected)
+        stalled = drift > self.stall_threshold_s
+        if stalled:
+            self.logger.warning("event loop stalled %.1fs (GIL pressure suspected)", drift)
+        with _loop_lag_lock:
+            self.last_tick_at = now
+            self.last_lag_s = drift
+            if drift > self.max_lag_s:
+                self.max_lag_s = drift
+            if stalled:
+                self.stall_count += 1
+                self.last_stall_at = now
+        if self.stopped or loop.is_closed():
+            self._set_handle(loop, None)
+            return
+        try:
+            handle = loop.call_later(self.interval_s, self._tick, now + self.interval_s)
+            self._set_handle(loop, handle)
+        except RuntimeError:
+            self.stopped = True
+            self._set_handle(loop, None)
+
+    def stop(self) -> None:
+        loop = self.loop_ref()
+        with _loop_lag_lock:
+            self.stopped = True
+            handle = getattr(loop, "_hermes_loop_lag_handle", None) if loop is not None else None
+            if loop is not None:
+                self._set_handle(loop, None)
+                if _loop_lag_monitors.get(loop) is self:
+                    _loop_lag_monitors.pop(loop, None)
+        if handle is None:
+            return
+        if loop is None or loop.is_closed():
+            with contextlib.suppress(Exception):
+                handle.cancel()
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop or not loop.is_running():
+            with contextlib.suppress(Exception):
+                handle.cancel()
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(handle.cancel)
+
+    def __call__(self) -> None:
+        self.stop()
+
+
+def install_loop_lag_monitor(
+    loop: asyncio.AbstractEventLoop,
+    *,
+    logger: logging.Logger | None = None,
+    interval_s: float = 2.0,
+    stall_threshold_s: float = 5.0,
+) -> Callable[[], None]:
+    """Install an idempotent ``call_later`` drift watchdog on *loop* and return a stop callable."""
+    with _loop_lag_lock:
+        existing = _loop_lag_monitors.get(loop)
+        if existing is not None and not existing.stopped and not loop.is_closed():
+            return existing
+        mon = _LoopLagMonitor(
+            loop,
+            logger=logger if logger is not None else _log,
+            interval_s=interval_s,
+            stall_threshold_s=stall_threshold_s,
+        )
+        if not loop.is_closed():
+            _loop_lag_monitors[loop] = mon
+        else:
+            mon.stopped = True
+            return mon
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop or not loop.is_running():
+        mon._arm_initial()
+    else:
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(mon._arm_initial)
+    return mon
+
+
+def get_loop_lag_snapshot(
+    loop: asyncio.AbstractEventLoop | None,
+) -> dict[str, Any]:
+    """Return thread-safe loop-lag telemetry for *loop* (or unmonitored defaults)."""
+    if loop is None or loop.is_closed():
+        return {
+            "monitored": False,
+            "loop_tick_age_s": None,
+            "last_lag_s": 0.0,
+            "max_lag_s": 0.0,
+            "stall_count": 0,
+        }
+    with _loop_lag_lock:
+        mon = _loop_lag_monitors.get(loop)
+        if mon is None or mon.stopped:
+            return {
+                "monitored": False,
+                "loop_tick_age_s": None,
+                "last_lag_s": 0.0,
+                "max_lag_s": 0.0,
+                "stall_count": 0,
+            }
+        now = time.monotonic()
+        return {
+            "monitored": True,
+            "loop_tick_age_s": round(max(0.0, now - mon.last_tick_at), 3),
+            "last_lag_s": round(mon.last_lag_s, 3),
+            "max_lag_s": round(mon.max_lag_s, 3),
+            "stall_count": mon.stall_count,
+        }
+
+
+def _describe_ws_frame(obj: Any) -> tuple[str, str, Any]:
+    """Extract safe top-level frame identity ``(method, event_type, req_id)`` with zero payload inspection."""
+    if not isinstance(obj, dict):
+        return ("unknown", "", None)
+    raw_method = obj.get("method")
+    if raw_method:
+        method = str(raw_method)
+    elif "result" in obj or "error" in obj:
+        method = "response"
+    else:
+        method = "unknown"
+    params = obj.get("params")
+    event_type = str(params.get("type") or "") if isinstance(params, dict) else ""
+    req_id = obj.get("id")
+    if req_id is not None and not isinstance(req_id, (str, int, float, bool)):
+        req_id = str(req_id)[:64]
+    return (method, event_type, req_id)
+
+
+def _utf8_byte_len(text: str) -> int:
+    return len(text.encode("utf-8", "replace"))
+
+
+class _WriteBatchTrace:
+    """Lifecycle and 3-stage stall trace for one outbound WebSocket send batch."""
+
+    __slots__ = (
+        "method",
+        "event_type",
+        "req_id",
+        "caller_thread",
+        "batch_len",
+        "batch_bytes",
+        "best_effort",
+        "enqueued_at",
+        "entered_loop_at",
+        "lock_acquired_at",
+        "finished_at",
+        "outcome",
+        "error_type",
+        "released",
+        "stall_stage_at_timeout",
+    )
+
+    def __init__(
+        self,
+        *,
+        method: str,
+        event_type: str,
+        req_id: Any,
+        caller_thread: str,
+        batch_len: int,
+        batch_bytes: int,
+        best_effort: bool = False,
+        enqueued_at: float | None = None,
+    ) -> None:
+        self.method = method
+        self.event_type = event_type
+        self.req_id = req_id
+        self.caller_thread = caller_thread
+        self.batch_len = batch_len
+        self.batch_bytes = batch_bytes
+        self.best_effort = best_effort
+        self.enqueued_at = time.monotonic() if enqueued_at is None else enqueued_at
+        self.entered_loop_at: float | None = None
+        self.lock_acquired_at: float | None = None
+        self.finished_at: float | None = None
+        self.outcome: str | None = None
+        self.error_type: str | None = None
+        self.released = False
+        self.stall_stage_at_timeout: str | None = None
+
+    def stall_stage(self) -> str:
+        """Classify stall causality into one of the three spec stages."""
+        if self.entered_loop_at is None:
+            return "loop_queued"
+        if self.lock_acquired_at is None:
+            return "waiting_send_lock"
+        return "sending_socket"
+
+    @property
+    def stage(self) -> str:
+        if self.finished_at is not None:
+            return "completed"
+        return self.stall_stage()
+
+    def timings_ms(self) -> tuple[float, float, float, float]:
+        end = self.finished_at if self.finished_at is not None else time.monotonic()
+        if self.entered_loop_at is None:
+            loop_wait_ms = round(max(0.0, (end - self.enqueued_at) * 1000.0), 1)
+            lock_wait_ms = 0.0
+            send_ms = 0.0
+        elif self.lock_acquired_at is None:
+            loop_wait_ms = round(max(0.0, (self.entered_loop_at - self.enqueued_at) * 1000.0), 1)
+            lock_wait_ms = round(max(0.0, (end - self.entered_loop_at) * 1000.0), 1)
+            send_ms = 0.0
+        else:
+            loop_wait_ms = round(max(0.0, (self.entered_loop_at - self.enqueued_at) * 1000.0), 1)
+            lock_wait_ms = round(max(0.0, (self.lock_acquired_at - self.entered_loop_at) * 1000.0), 1)
+            send_ms = round(max(0.0, (end - self.lock_acquired_at) * 1000.0), 1)
+        total_ms = round(max(0.0, (end - self.enqueued_at) * 1000.0), 1)
+        return (loop_wait_ms, lock_wait_ms, send_ms, total_ms)
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.finished_at is not None:
+            loop_wait_ms, lock_wait_ms, send_ms, total_ms = self.timings_ms()
+        else:
+            loop_wait_ms = lock_wait_ms = send_ms = total_ms = None
+        return {
+            "stage": self.stall_stage_at_timeout or self.stall_stage(),
+            "current_stage": self.stage,
+            "method": self.method,
+            "event_type": self.event_type,
+            "req_id": self.req_id,
+            "thread": self.caller_thread,
+            "batch_len": self.batch_len,
+            "batch_bytes": self.batch_bytes,
+            "best_effort": self.best_effort,
+            "outcome": self.outcome,
+            "error_type": self.error_type,
+            "loop_wait_ms": loop_wait_ms,
+            "lock_wait_ms": lock_wait_ms,
+            "send_ms": send_ms,
+            "total_ms": total_ms,
+        }
+
+
 class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
@@ -167,6 +502,19 @@ class WSTransport:
         self._pending_tokens: list[str] = []
         self._token_flush_handle: asyncio.TimerHandle | None = None
         self._token_flush_armed = False
+        # Strict lock hierarchy: _token_lock -> _stats_lock (never reversed; never held across I/O or awaits).
+        self._stats_lock = threading.Lock()
+        self._in_flight_batches = 0
+        self._in_flight_bytes = 0
+        self._slow_writes = 0
+        self._drained_after_stall = 0
+        self._failed_after_stall = 0
+        self._dropped_best_effort = 0
+        self._backpressure_aborts = 0
+        self._max_drain_ms = 0.0
+        self._recent_stalls: collections.deque[_WriteBatchTrace] = collections.deque(
+            maxlen=_WS_RECENT_STALL_TRACES_MAX,
+        )
         # Socket writes need an async boundary: several batches can queue on the loop during a stall.
         self._send_lock = asyncio.Lock()
         self._abort_requested = False
@@ -179,6 +527,127 @@ class WSTransport:
             return asyncio.get_running_loop() is self._loop
         except RuntimeError:
             return False
+
+    def _acquire_in_flight_unbounded(self, trace: _WriteBatchTrace) -> None:
+        with self._stats_lock:
+            self._in_flight_batches += 1
+            self._in_flight_bytes += trace.batch_bytes
+
+    def _try_acquire_in_flight(self, trace: _WriteBatchTrace, *, best_effort: bool) -> tuple[str, int, int]:
+        """Atomically acquire in-flight budget, enforcing soft drop or hard abort caps."""
+        with self._stats_lock:
+            if best_effort:
+                if (
+                    self._in_flight_batches >= _WS_BEST_EFFORT_MAX_IN_FLIGHT_BATCHES
+                    or self._in_flight_bytes + trace.batch_bytes > _WS_BEST_EFFORT_MAX_IN_FLIGHT_BYTES
+                ):
+                    self._dropped_best_effort += 1
+                    return ("drop_best_effort", self._in_flight_batches, self._in_flight_bytes)
+            else:
+                if (
+                    self._in_flight_batches >= _WS_MAX_IN_FLIGHT_BATCHES
+                    or (
+                        self._in_flight_batches > 0
+                        and self._in_flight_bytes + trace.batch_bytes > _WS_MAX_IN_FLIGHT_BYTES
+                    )
+                ):
+                    self._backpressure_aborts += 1
+                    return ("abort_backpressure", self._in_flight_batches, self._in_flight_bytes)
+            self._in_flight_batches += 1
+            self._in_flight_bytes += trace.batch_bytes
+            return ("ok", self._in_flight_batches, self._in_flight_bytes)
+
+    def _release_in_flight(self, trace: _WriteBatchTrace) -> None:
+        with self._stats_lock:
+            if trace.released:
+                return
+            trace.released = True
+            self._in_flight_batches = max(0, self._in_flight_batches - 1)
+            self._in_flight_bytes = max(0, self._in_flight_bytes - trace.batch_bytes)
+
+    def _finalize_detached_write(self, fut_or_task: Any, trace: _WriteBatchTrace) -> None:
+        """Done-callback for fire-and-forget tasks/futures: guarantee once-only release and reap exceptions."""
+        self._release_in_flight(trace)
+        if not fut_or_task.cancelled():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                fut_or_task.exception()
+
+    def _on_post_stall_done(self, fut: concurrent.futures.Future, trace: _WriteBatchTrace) -> None:
+        """Completion callback attached ONLY when an off-loop ``write()`` timed out."""
+        self._release_in_flight(trace)
+        fut_exc: BaseException | None = None
+        if fut.cancelled():
+            if trace.outcome is None:
+                trace.outcome = "cancelled"
+                trace.error_type = "CancelledError"
+        else:
+            try:
+                fut_exc = fut.exception()
+            except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                if trace.outcome is None:
+                    trace.outcome = "cancelled"
+                    trace.error_type = "CancelledError"
+            except Exception as exc:  # pragma: no cover - defensive future error read
+                fut_exc = exc
+        if fut_exc is not None:
+            trace.outcome = "failed"
+            trace.error_type = type(fut_exc).__name__
+        if trace.finished_at is None:
+            trace.finished_at = time.monotonic()
+        if trace.outcome is None:
+            trace.outcome = "closed" if self._closed else "drained"
+
+        loop_wait_ms, lock_wait_ms, send_ms, total_ms = trace.timings_ms()
+        outcome = trace.outcome
+        stall_stage = trace.stall_stage_at_timeout or trace.stall_stage()
+
+        if outcome == "drained":
+            _log.info(
+                "ws write drained after stall peer=%s stage=%s outcome=%s method=%s event_type=%s "
+                "req_id=%s batch_len=%d batch_bytes=%d loop_wait_ms=%.1f lock_wait_ms=%.1f "
+                "send_ms=%.1f total_ms=%.1f",
+                self._peer, stall_stage, outcome, trace.method, trace.event_type or "none",
+                trace.req_id, trace.batch_len, trace.batch_bytes,
+                loop_wait_ms, lock_wait_ms, send_ms, total_ms,
+            )
+        else:
+            _log.warning(
+                "ws write failed after stall peer=%s stage=%s outcome=%s error_type=%s method=%s "
+                "event_type=%s req_id=%s batch_len=%d batch_bytes=%d loop_wait_ms=%.1f "
+                "lock_wait_ms=%.1f send_ms=%.1f total_ms=%.1f",
+                self._peer, stall_stage, outcome, trace.error_type or "none",
+                trace.method, trace.event_type or "none", trace.req_id,
+                trace.batch_len, trace.batch_bytes, loop_wait_ms, lock_wait_ms, send_ms, total_ms,
+            )
+
+        # Update terminal counters AFTER emitting the log so callers polling write_diagnostics()
+        # observe the corresponding log record immediately.
+        with self._stats_lock:
+            if outcome == "drained":
+                self._drained_after_stall += 1
+            else:
+                self._failed_after_stall += 1
+            if total_ms > self._max_drain_ms:
+                self._max_drain_ms = total_ms
+
+    def write_diagnostics(self) -> dict[str, Any]:
+        """Return a defensive JSON-serializable snapshot of transport write health and recent stalls."""
+        loop_lag = get_loop_lag_snapshot(self._loop)
+        with self._stats_lock:
+            return {
+                "peer": self._peer,
+                "closed": self._closed,
+                "in_flight_batches": self._in_flight_batches,
+                "in_flight_bytes": self._in_flight_bytes,
+                "slow_writes": self._slow_writes,
+                "drained_after_stall": self._drained_after_stall,
+                "failed_after_stall": self._failed_after_stall,
+                "dropped_best_effort": self._dropped_best_effort,
+                "backpressure_aborts": self._backpressure_aborts,
+                "max_drain_ms": self._max_drain_ms,
+                "loop_lag": loop_lag,
+                "recent_stalls": [trace.to_dict() for trace in self._recent_stalls],
+            }
 
     def write(self, obj: dict) -> bool:
         if self._closed:
@@ -199,29 +668,147 @@ class WSTransport:
         # can never overtake them. The send is scheduled INSIDE the lock so wire order matches buffer
         # order even if the coalesce timer fires on the loop at the same moment.
         from agent.async_utils import safe_schedule_threadsafe
+        method, event_type, req_id = _describe_ws_frame(obj)
+        caller_thread = threading.current_thread().name
+        aborted_snapshot: tuple[int, int] | None = None
         with self._token_lock:
-            self._pending_tokens.append(line)
-            batch, self._pending_tokens = self._pending_tokens, []
-            if on_loop:
-                self._loop.create_task(self._safe_send_many(batch))
-                return True
-            fut = safe_schedule_threadsafe(self._safe_send_many(batch), self._loop)
-            if fut is None:
-                self._closed = True
+            if self._closed:
                 return False
+            candidate_len = len(self._pending_tokens) + 1
+            candidate_bytes = sum(_utf8_byte_len(item) for item in self._pending_tokens) + _utf8_byte_len(line)
+            trace = _WriteBatchTrace(
+                method=method,
+                event_type=event_type,
+                req_id=req_id,
+                caller_thread=caller_thread,
+                batch_len=candidate_len,
+                batch_bytes=candidate_bytes,
+                best_effort=False,
+            )
+            decision, cur_batches, cur_bytes = self._try_acquire_in_flight(trace, best_effort=False)
+            if decision == "abort_backpressure":
+                self._closed = True
+                self._pending_tokens.clear()
+                aborted_snapshot = (cur_batches, cur_bytes)
+            else:
+                self._pending_tokens.append(line)
+                batch, self._pending_tokens = self._pending_tokens, []
+                if on_loop:
+                    try:
+                        task = self._loop.create_task(self._safe_send_many(batch, trace=trace))
+                    except Exception:
+                        self._release_in_flight(trace)
+                        self._closed = True
+                        return False
+                    task.add_done_callback(lambda t, tr=trace: self._finalize_detached_write(t, tr))
+                    return True
+                fut = safe_schedule_threadsafe(self._safe_send_many(batch, trace=trace), self._loop)
+                if fut is None:
+                    self._release_in_flight(trace)
+                    self._closed = True
+                    return False
+        if aborted_snapshot is not None:
+            _log.warning(
+                "ws write backpressure cap exceeded peer=%s method=%s event_type=%s req_id=%s "
+                "batch_len=%d batch_bytes=%d in_flight_batches=%d in_flight_bytes=%d — aborting with 1011",
+                self._peer, trace.method, trace.event_type or "none", trace.req_id,
+                trace.batch_len, trace.batch_bytes, aborted_snapshot[0], aborted_snapshot[1],
+            )
+            self.abort()
+            return False
         try:
             fut.result(timeout=_WS_WRITE_TIMEOUT_S)
             return not self._closed
         except concurrent.futures.TimeoutError:  # builtin TimeoutError on 3.11+
-            # The loop is stalled (GIL-heavy turn, delegation), NOT the socket dead: the send is already
-            # scheduled and flushes once the loop breathes. Latching _closed here permanently silenced
-            # live windows after one slow write; _safe_send_many latches on a real error.
-            _log.warning("ws write slow (loop stalled >%ss) peer=%s — frame left in flight", _WS_WRITE_TIMEOUT_S, self._peer)
+            # The loop is stalled (GIL-heavy turn, delegation) or contended on _send_lock/socket, NOT
+            # necessarily dead: the send is already scheduled and flushes once unblocked. Latching
+            # _closed here permanently silenced live windows after one slow write; _safe_send_many
+            # latches on a real error or 30s send deadline.
+            lag_snap = get_loop_lag_snapshot(self._loop)
+            with self._stats_lock:
+                stage = trace.stall_stage()
+                trace.stall_stage_at_timeout = stage
+                in_flight_batches = self._in_flight_batches
+                in_flight_bytes = self._in_flight_bytes
+                self._slow_writes += 1
+                self._recent_stalls.append(trace)
+            _log.warning(
+                "ws write slow stage=%s wait_s=%.1f peer=%s method=%s event_type=%s req_id=%s "
+                "batch_len=%d batch_bytes=%d in_flight_batches=%d in_flight_bytes=%d "
+                "loop_tick_age_s=%s thread=%s — frame left in flight",
+                stage, _WS_WRITE_TIMEOUT_S, self._peer, trace.method, trace.event_type or "none",
+                trace.req_id, trace.batch_len, trace.batch_bytes,
+                in_flight_batches, in_flight_bytes, lag_snap["loop_tick_age_s"], trace.caller_thread,
+            )
+            fut.add_done_callback(lambda done_fut, tr=trace: self._on_post_stall_done(done_fut, tr))
             return not self._closed
-        except Exception as exc:
-            self._closed = True
-            _log.warning("ws write failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
+        except BaseException as exc:
+            self._release_in_flight(trace)
+            if isinstance(exc, Exception):
+                self._closed = True
+                _log.warning("ws write failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
+                return False
+            raise
+
+    def write_best_effort(self, obj: dict) -> bool:
+        """Schedule a replaceable global notification in wire order without blocking on ``fut.result``.
+
+        Soft-drops the frame (incrementing ``dropped_best_effort``) if the transport already has
+        ``>= _WS_BEST_EFFORT_MAX_IN_FLIGHT_BATCHES`` or ``> _WS_BEST_EFFORT_MAX_IN_FLIGHT_BYTES``
+        in flight, leaving the socket open for critical RPC replies and session events.
+        """
+        if self._closed:
             return False
+        line = serialize_frame(obj, self._peer, _log)
+        on_loop = self._on_loop()
+        from agent.async_utils import safe_schedule_threadsafe
+        method, event_type, req_id = _describe_ws_frame(obj)
+        caller_thread = threading.current_thread().name
+        dropped_snapshot: tuple[int, int] | None = None
+        with self._token_lock:
+            if self._closed:
+                return False
+            candidate_len = len(self._pending_tokens) + 1
+            candidate_bytes = sum(_utf8_byte_len(item) for item in self._pending_tokens) + _utf8_byte_len(line)
+            trace = _WriteBatchTrace(
+                method=method,
+                event_type=event_type,
+                req_id=req_id,
+                caller_thread=caller_thread,
+                batch_len=candidate_len,
+                batch_bytes=candidate_bytes,
+                best_effort=True,
+            )
+            decision, cur_batches, cur_bytes = self._try_acquire_in_flight(trace, best_effort=True)
+            if decision == "drop_best_effort":
+                dropped_snapshot = (cur_batches, cur_bytes)
+            else:
+                self._pending_tokens.append(line)
+                batch, self._pending_tokens = self._pending_tokens, []
+                if on_loop:
+                    try:
+                        task = self._loop.create_task(self._safe_send_many(batch, trace=trace))
+                    except Exception:
+                        self._release_in_flight(trace)
+                        self._closed = True
+                        return False
+                    task.add_done_callback(lambda t, tr=trace: self._finalize_detached_write(t, tr))
+                    return not self._closed
+                fut = safe_schedule_threadsafe(self._safe_send_many(batch, trace=trace), self._loop)
+                if fut is None:
+                    self._release_in_flight(trace)
+                    self._closed = True
+                    return False
+                fut.add_done_callback(lambda f, tr=trace: self._finalize_detached_write(f, tr))
+        if dropped_snapshot is not None:
+            _log.debug(
+                "ws best-effort write dropped (backpressure) peer=%s method=%s event_type=%s "
+                "in_flight_batches=%d in_flight_bytes=%d",
+                self._peer, trace.method, trace.event_type or "none",
+                dropped_snapshot[0], dropped_snapshot[1],
+            )
+            return True
+        return not self._closed
 
     def _arm_token_flush(self) -> None:  # loop thread
         if not self._closed:
@@ -235,7 +822,22 @@ class WSTransport:
             self._token_flush_armed = False
             batch, self._pending_tokens = self._pending_tokens, []
             if batch and not self._closed:
-                self._loop.create_task(self._safe_send_many(batch))
+                trace = _WriteBatchTrace(
+                    method="event",
+                    event_type="streaming.batch",
+                    req_id=None,
+                    caller_thread=threading.current_thread().name,
+                    batch_len=len(batch),
+                    batch_bytes=sum(_utf8_byte_len(item) for item in batch),
+                    best_effort=False,
+                )
+                self._acquire_in_flight_unbounded(trace)
+                try:
+                    task = self._loop.create_task(self._safe_send_many(batch, trace=trace))
+                except Exception:
+                    self._release_in_flight(trace)
+                    return
+                task.add_done_callback(lambda t, tr=trace: self._finalize_detached_write(t, tr))
 
     @property
     def closed(self) -> bool:
@@ -273,38 +875,79 @@ class WSTransport:
         return not self._closed
 
     async def _safe_send_many(self, lines: list[str], *, is_current: Callable[[], bool] | None = None,
-                              unguarded_prefix: int = 0) -> None:
+                              unguarded_prefix: int = 0, trace: _WriteBatchTrace | None = None) -> None:
         """Send one indivisible batch of pre-serialized frames in wire order."""
-        async with self._send_lock:
-            if self._closed:
-                return
-            for index, line in enumerate(lines):
+        if trace is None:
+            trace = _WriteBatchTrace(
+                method="async_batch",
+                event_type="",
+                req_id=None,
+                caller_thread=threading.current_thread().name,
+                batch_len=len(lines),
+                batch_bytes=sum(_utf8_byte_len(item) for item in lines),
+                best_effort=False,
+            )
+            self._acquire_in_flight_unbounded(trace)
+        outcome = "drained"
+        error_type: str | None = None
+        trace.entered_loop_at = time.monotonic()
+        try:
+            async with self._send_lock:
+                trace.lock_acquired_at = time.monotonic()
                 if self._closed:
+                    outcome = "closed"
                     return
-                if is_current is not None and index >= unguarded_prefix and not is_current():
-                    return
-                payload = _sanitize_ws_text(line)
-                try:
-                    await asyncio.wait_for(self._ws.send_text(payload), timeout=_WS_SEND_DEADLINE_S)
-                except TimeoutError:
-                    # The loop is responsive (the timer fired) but the socket never drained: unlike the
-                    # loop-stall wait in write(), this is a dead peer. Latch under the writer lock so queued
-                    # batches bail, and close the socket so handle_ws's read loop ends and its teardown
-                    # (session detach/reap, client reconnect) runs. See #106369.
-                    self._closed = True
-                    _log.warning("ws send deadline exceeded (socket stalled, loop responsive) peer=%s deadline=%ss — closing",
-                                 self._peer, _WS_SEND_DEADLINE_S)
-                    self._loop.create_task(self._close_socket(1011, "send deadline"))
-                    return
-                except UnicodeEncodeError as exc:
-                    # A single illegal UTF-8 frame (lone surrogate) must not tear down the socket.
-                    _log.warning("ws send skipped invalid utf-8 frame peer=%s error=%s", self._peer, exc)
-                    continue
-                except Exception as exc:
-                    # Latch while holding the writer lock so queued batches observe the failure first.
-                    self._closed = True
-                    _log.warning("ws send failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
-                    return
+                for index, line in enumerate(lines):
+                    if self._closed:
+                        outcome = "closed"
+                        return
+                    if is_current is not None and index >= unguarded_prefix and not is_current():
+                        return
+                    payload = _sanitize_ws_text(line)
+                    try:
+                        await asyncio.wait_for(self._ws.send_text(payload), timeout=_WS_SEND_DEADLINE_S)
+                    except TimeoutError:
+                        # The loop is responsive (the timer fired) but the socket never drained: unlike the
+                        # loop-stall wait in write(), this is a dead peer. Latch under the writer lock so queued
+                        # batches bail, and close the socket so handle_ws's read loop ends and its teardown
+                        # (session detach/reap, client reconnect) runs. See #106369.
+                        self._closed = True
+                        outcome = "failed"
+                        error_type = "SendDeadlineExceeded"
+                        _log.warning("ws send deadline exceeded (socket stalled, loop responsive) peer=%s deadline=%ss — closing",
+                                     self._peer, _WS_SEND_DEADLINE_S)
+                        self._loop.create_task(self._close_socket(1011, "send deadline"))
+                        return
+                    except UnicodeEncodeError as exc:
+                        # A single illegal UTF-8 frame (lone surrogate) must not tear down the socket.
+                        _log.warning("ws send skipped invalid utf-8 frame peer=%s error=%s", self._peer, exc)
+                        continue
+                    except asyncio.CancelledError:
+                        outcome = "cancelled"
+                        error_type = "CancelledError"
+                        raise
+                    except Exception as exc:
+                        # Latch while holding the writer lock so queued batches observe the failure first.
+                        self._closed = True
+                        outcome = "failed"
+                        error_type = type(exc).__name__
+                        _log.warning("ws send failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
+                        return
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            error_type = "CancelledError"
+            raise
+        except Exception as exc:
+            outcome = "failed"
+            error_type = type(exc).__name__
+            raise
+        finally:
+            trace.finished_at = time.monotonic()
+            if trace.outcome is None:
+                trace.outcome = outcome
+            if trace.error_type is None and error_type is not None:
+                trace.error_type = error_type
+            self._release_in_flight(trace)
 
     def close(self) -> None:  # loop thread (handle_ws finally), so the TimerHandle is safe
         self._closed = True
@@ -764,8 +1407,13 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             await ws.close()
         except Exception as exc:
             _log.debug("ws close failed peer=%s error=%s", peer, exc)
+        diag = transport.write_diagnostics() if transport is not None else {}
         _log.info(
             "ws closed peer=%s reason=%s messages=%d parse_errors=%d "
-            "dispatch_crashes=%d send_failures=%d reaped_sessions=%d detached_sessions=%d",
-            peer, disconnect_reason, messages, parse_errors, dispatch_crashes, send_failures, reaped_sessions, detached_sessions,
+            "dispatch_crashes=%d send_failures=%d reaped_sessions=%d detached_sessions=%d "
+            "slow_writes=%d drained_after_stall=%d failed_after_stall=%d dropped_best_effort=%d",
+            peer, disconnect_reason, messages, parse_errors, dispatch_crashes, send_failures,
+            reaped_sessions, detached_sessions,
+            diag.get("slow_writes", 0), diag.get("drained_after_stall", 0),
+            diag.get("failed_after_stall", 0), diag.get("dropped_best_effort", 0),
         )
