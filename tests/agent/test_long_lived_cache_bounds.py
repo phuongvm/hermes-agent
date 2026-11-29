@@ -206,3 +206,39 @@ def test_skill_scope_used_through_dispatch_keeps_its_reload_baseline(monkeypatch
     result = sc.reload_skills()
     assert result["added"] == [] and result["unchanged"] == ["plugin:stable"]
     assert ("local", "/home/profile", "/repo/0") not in sc._last_interactive_skill_commands_by_key
+
+
+def test_skill_collision_warnings_are_lru_bounded_and_active_collision_never_rewarns(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(sc, "_warned_skill_collisions", {}, raising=False)
+    active_key = ("core", "/shared/skills-mattpocock/handoff/SKILL.md", "handoff", "handoff")
+
+    with caplog.at_level(logging.DEBUG, logger="agent.skill_commands"):
+        assert sc._warn_collision_once(active_key, "Collision %s", "active") is True
+        for i in range(400):
+            ephemeral_key = ("core", f"/tmp/ephemeral-{i}/SKILL.md", "handoff", "handoff")
+            assert sc._warn_collision_once(ephemeral_key, "Collision %s", f"ephemeral-{i}") is True
+            if i % 32 == 0:
+                assert sc._warn_collision_once(active_key, "Collision %s", "active") is False
+
+        assert sc._MAX_WARNED_COLLISIONS == 256
+        assert len(sc._warned_skill_collisions) == sc._MAX_WARNED_COLLISIONS
+        assert active_key in sc._warned_skill_collisions
+        stale_key = ("core", "/tmp/ephemeral-0/SKILL.md", "handoff", "handoff")
+        assert stale_key not in sc._warned_skill_collisions
+
+        active_warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and r.getMessage() == "Collision active"
+        ]
+        active_debugs = [
+            r for r in caplog.records
+            if r.levelno == logging.DEBUG and r.getMessage() == "Collision active"
+        ]
+        assert len(active_warnings) == 1
+        assert len(active_debugs) >= 12
+
+        # Active collision remains suppressed; evicted inactive collision warns again if it returns.
+        assert sc._warn_collision_once(active_key, "Collision %s", "active") is False
+        assert sc._warn_collision_once(stale_key, "Collision %s", "ephemeral-0") is True

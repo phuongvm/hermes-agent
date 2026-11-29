@@ -855,3 +855,516 @@ class TestStackedSkillCommands:
         assert loaded == ["skill-a"]
         assert missing == ["gone"]
         assert "gone" in msg
+
+
+class TestSkillCommandAliases:
+    """Tests for skills.command_aliases parsing in agent/skill_utils.py."""
+
+    def test_get_skill_command_aliases_normalizes_strings_and_opt_outs(self, tmp_path):
+        from pathlib import Path
+        import agent.skill_utils as skill_utils
+        from agent.skill_utils import get_skill_command_aliases
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        assert Path(skill_utils.__file__).resolve().parents[1] == Path(__file__).resolve().parents[2]
+
+        home = tmp_path / "profile"
+        home.mkdir()
+        (home / "config.yaml").write_text(
+            "skills:\n"
+            "  command_aliases:\n"
+            "    handoff: handoff-doc\n"
+            "    leading_slash: /custom-slug\n"
+            "    padded_slash: '  /trimmed-slug  '\n"
+            "    null_opt_out: null\n"
+            "    false_opt_out: false\n"
+            "    empty_opt_out: ''\n"
+            "    bare_slash_opt_out: '/'\n",
+            encoding="utf-8",
+        )
+        skill_utils._raw_config_cache_clear()
+        token = set_hermes_home_override(home)
+        try:
+            aliases = get_skill_command_aliases()
+        finally:
+            reset_hermes_home_override(token)
+
+        assert aliases == {
+            "handoff": "handoff-doc",
+            "leading_slash": "custom-slug",
+            "padded_slash": "trimmed-slug",
+            "null_opt_out": None,
+            "false_opt_out": None,
+            "empty_opt_out": None,
+            "bare_slash_opt_out": None,
+        }
+
+    def test_get_skill_command_aliases_ignores_malformed_shapes_safely(self, tmp_path):
+        import agent.skill_utils as skill_utils
+        from agent.skill_utils import get_skill_command_aliases
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        home = tmp_path / "profile"
+        home.mkdir()
+        for raw_yaml in (
+            "{}\n",
+            "skills: invalid\n",
+            "skills:\n  command_aliases:\n    - not-a-mapping\n",
+            "skills:\n  command_aliases: 'scalar'\n",
+        ):
+            (home / "config.yaml").write_text(raw_yaml, encoding="utf-8")
+            skill_utils._raw_config_cache_clear()
+            token = set_hermes_home_override(home)
+            try:
+                assert get_skill_command_aliases() == {}
+            finally:
+                reset_hermes_home_override(token)
+
+        (home / "config.yaml").write_text(
+            "skills:\n"
+            "  command_aliases:\n"
+            "    handoff: handoff-doc\n"
+            "    '   ': ignored-blank-key\n"
+            "    true_bool: true\n"
+            "    zero_int: 0\n"
+            "    nested_list:\n"
+            "      - foo\n"
+            "    nested_map:\n"
+            "      slug: bar\n",
+            encoding="utf-8",
+        )
+        skill_utils._raw_config_cache_clear()
+        token = set_hermes_home_override(home)
+        try:
+            aliases = get_skill_command_aliases()
+        finally:
+            reset_hermes_home_override(token)
+
+        assert aliases == {"handoff": "handoff-doc"}
+
+    def test_resolve_skill_command_slug_handles_aliases_opt_out_and_case_insensitivity(self, tmp_path):
+        import agent.skill_utils as skill_utils
+        from agent.skill_commands import resolve_skill_command_slug
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        assert resolve_skill_command_slug("handoff", {"handoff": "handoff-doc"}) == "handoff-doc"
+        assert resolve_skill_command_slug("handoff", {"handoff": "/handoff-doc"}) == "handoff-doc"
+        assert resolve_skill_command_slug("handoff", {"Handoff": "handoff-doc"}) == "handoff-doc"
+        assert resolve_skill_command_slug("handoff", {"handoff": None}) is None
+        assert resolve_skill_command_slug("handoff", {"handoff": False}) is None
+        assert resolve_skill_command_slug("handoff", {"handoff": ""}) is None
+        assert resolve_skill_command_slug("tidy_notes", {}) == "tidy-notes"
+
+        home = tmp_path / "profile"
+        home.mkdir()
+        (home / "config.yaml").write_text(
+            "skills:\n  command_aliases:\n    handoff: handoff-doc\n    muted: null\n",
+            encoding="utf-8",
+        )
+        skill_utils._raw_config_cache_clear()
+        token = set_hermes_home_override(home)
+        try:
+            assert resolve_skill_command_slug("handoff") == "handoff-doc"
+            assert resolve_skill_command_slug("muted") is None
+            assert resolve_skill_command_slug("unmapped") == "unmapped"
+        finally:
+            reset_hermes_home_override(token)
+
+    def test_aliased_colliding_skill_registers_invokes_and_preserves_skill_view(
+        self, tmp_path, caplog
+    ):
+        import json
+        import logging as _logging
+        import agent.skill_commands as sc_mod
+        import agent.skill_utils as skill_utils
+        from agent.skill_commands import (
+            build_skill_invocation_message,
+            get_skill_commands,
+            skill_command_collision_note,
+            skills_loaded_by_scaffold,
+        )
+        from hermes_cli.commands import resolve_command
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from tools.skills_tool import clear_skills_cache, skill_view
+
+        home = tmp_path / "profile"
+        (home / "skills").mkdir(parents=True)
+        external_dir = tmp_path / "external_skills"
+        handoff_dir = _make_skill(
+            external_dir,
+            "handoff",
+            frontmatter_extra="disable-model-invocation: true\n",
+            body="Create a detailed handoff document.",
+            category="productivity",
+        )
+        (home / "config.yaml").write_text(
+            f"skills:\n"
+            f"  external_dirs:\n"
+            f"    - {external_dir}\n"
+            f"  read_only_dirs:\n"
+            f"    - {external_dir}\n"
+            f"  command_aliases:\n"
+            f"    handoff: /handoff-doc\n",
+            encoding="utf-8",
+        )
+        skill_utils._external_dirs_cache_clear()
+        clear_skills_cache()
+
+        with (
+            patch.object(sc_mod, "_skill_commands_by_key", {}),
+            patch.object(sc_mod, "_skill_commands_sig_by_key", {}),
+            caplog.at_level(_logging.WARNING, logger="agent.skill_commands"),
+        ):
+            token = set_hermes_home_override(home)
+            try:
+                assert resolve_command("handoff") is not None
+                commands = dict(get_skill_commands())
+                note = skill_command_collision_note("handoff")
+                msg = build_skill_invocation_message("/handoff-doc", "summarize session")
+                viewed = json.loads(skill_view("handoff"))
+            finally:
+                reset_hermes_home_override(token)
+
+        assert "/handoff" not in commands
+        assert "/handoff-doc" in commands
+        assert commands["/handoff-doc"]["name"] == "handoff"
+        assert commands["/handoff-doc"]["skill_dir"] == str(handoff_dir)
+        assert note is None
+        assert [r for r in caplog.records if "collides" in r.getMessage()] == []
+        assert msg is not None
+        assert "Create a detailed handoff document." in msg
+        assert skills_loaded_by_scaffold(msg) == ["handoff"]
+        assert viewed.get("success") is True
+        assert "Create a detailed handoff document." in viewed.get("content", "")
+
+    def test_opt_out_alias_skips_slash_registration_silently_while_keeping_skill_view(
+        self, tmp_path, caplog
+    ):
+        import json
+        import logging as _logging
+        import agent.skill_commands as sc_mod
+        import agent.skill_utils as skill_utils
+        from agent.skill_commands import (
+            build_preloaded_skills_prompt,
+            get_skill_commands,
+            skill_command_collision_note,
+        )
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from tools.skills_tool import clear_skills_cache, skill_view, skills_list
+
+        home = tmp_path / "profile"
+        skill_dir = _make_skill(home / "skills", "handoff", body="Handoff skill body.")
+        assert skill_dir.is_dir()
+
+        for raw_opt_out in ("null", "false", "''"):
+            (home / "config.yaml").write_text(
+                f"skills:\n  command_aliases:\n    handoff: {raw_opt_out}\n",
+                encoding="utf-8",
+            )
+            skill_utils._raw_config_cache_clear()
+            clear_skills_cache()
+            caplog.clear()
+            with (
+                patch.object(sc_mod, "_skill_commands_by_key", {}),
+                patch.object(sc_mod, "_skill_commands_sig_by_key", {}),
+                caplog.at_level(_logging.WARNING, logger="agent.skill_commands"),
+            ):
+                token = set_hermes_home_override(home)
+                try:
+                    commands = dict(get_skill_commands())
+                    note = skill_command_collision_note("handoff")
+                    viewed = json.loads(skill_view("handoff"))
+                    listed = json.loads(skills_list())
+                    prompt, loaded, missing = build_preloaded_skills_prompt(["handoff"])
+                finally:
+                    reset_hermes_home_override(token)
+
+            assert "/handoff" not in commands
+            assert all(info["name"] != "handoff" for info in commands.values())
+            assert note is None
+            assert caplog.records == []
+            assert viewed.get("success") is True
+            assert any(s["name"] == "handoff" for s in listed.get("skills", []))
+            assert loaded == ["handoff"] and missing == []
+            assert "Handoff skill body." in prompt
+
+    def test_alias_colliding_with_builtin_or_builtin_alias_fails_closed(
+        self, tmp_path, caplog
+    ):
+        import logging as _logging
+        import agent.skill_utils as skill_utils
+        from agent.skill_commands import scan_skill_commands, skill_command_collision_note
+        from hermes_cli.commands import resolve_command
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from tools.skills_tool import clear_skills_cache
+
+        home = tmp_path / "profile"
+        _make_skill(home / "skills", "handoff", body="Handoff body.")
+
+        # Both a canonical built-in ("reset") and a built-in alias ("new" -> reset, or check resolve_command)
+        builtin_targets = ["reset"]
+        if resolve_command("clear") is not None:
+            builtin_targets.append("clear")
+
+        for target_slug in builtin_targets:
+            (home / "config.yaml").write_text(
+                f"skills:\n  command_aliases:\n    handoff: {target_slug}\n",
+                encoding="utf-8",
+            )
+            skill_utils._raw_config_cache_clear()
+            clear_skills_cache()
+            caplog.clear()
+            with caplog.at_level(_logging.WARNING, logger="agent.skill_commands"):
+                token = set_hermes_home_override(home)
+                try:
+                    commands = scan_skill_commands()
+                    note = skill_command_collision_note("handoff")
+                finally:
+                    reset_hermes_home_override(token)
+
+            assert f"/{target_slug}" not in commands
+            assert "/handoff" not in commands
+            assert note == (
+                f"slash command /{target_slug} unavailable — name taken by built-in; use /skill handoff"
+            )
+            assert any(
+                f"'/{target_slug}'" in r.getMessage() and "collides with a core Hermes command" in r.getMessage()
+                for r in caplog.records
+            )
+
+    def test_updating_command_aliases_in_config_invalidates_cached_skill_commands(
+        self, tmp_path
+    ):
+        import os
+        import agent.skill_commands as sc_mod
+        import agent.skill_utils as skill_utils
+        from agent.skill_commands import get_skill_commands
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from tools.skills_tool import clear_skills_cache
+
+        home = tmp_path / "profile"
+        _make_skill(home / "skills", "handoff", body="Handoff body.")
+        cfg_path = home / "config.yaml"
+        cfg_path.write_text("{}\n", encoding="utf-8")
+        skill_utils._raw_config_cache_clear()
+        clear_skills_cache()
+
+        with (
+            patch.object(sc_mod, "_skill_commands_by_key", {}),
+            patch.object(sc_mod, "_skill_commands_sig_by_key", {}),
+        ):
+            token = set_hermes_home_override(home)
+            try:
+                initial = dict(get_skill_commands())
+                assert "/handoff" not in initial
+                assert "/handoff-doc" not in initial
+
+                # Edit config.yaml in place without calling reload_skills(); bump mtime so stat cache invalidates.
+                st_before = cfg_path.stat()
+                cfg_path.write_text(
+                    "skills:\n  command_aliases:\n    handoff: handoff-doc\n",
+                    encoding="utf-8",
+                )
+                os.utime(cfg_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000_000))
+
+                aliased = dict(get_skill_commands())
+                assert "/handoff-doc" in aliased
+                assert aliased["/handoff-doc"]["name"] == "handoff"
+
+                st_mid = cfg_path.stat()
+                cfg_path.write_text(
+                    "skills:\n  command_aliases:\n    handoff: null\n",
+                    encoding="utf-8",
+                )
+                os.utime(cfg_path, ns=(st_mid.st_atime_ns, st_mid.st_mtime_ns + 1_000_000_000))
+
+                opted_out = dict(get_skill_commands())
+                assert "/handoff-doc" not in opted_out
+                assert "/handoff" not in opted_out
+            finally:
+                reset_hermes_home_override(token)
+
+
+class TestCollisionWarningDeduplication:
+    """Tests for LRU-bounded intra-process collision warning deduplication (Tasks 2.1 & 2.2)."""
+
+    def test_repeated_rescans_across_profiles_projects_and_dir_changes_warn_once_and_demote_to_debug(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        import logging as _logging
+        import agent.skill_commands as sc_mod
+        import agent.skill_utils as skill_utils
+        from agent.runtime_cwd import reset_session_cwd, set_session_cwd
+        from agent.skill_commands import (
+            _merge_interactive_skill_commands,
+            _scan_plugin_skill_commands,
+            clear_skill_collision_warnings,
+            get_skill_commands,
+        )
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from tools.skills_tool import clear_skills_cache
+
+        monkeypatch.setattr(sc_mod, "_warned_skill_collisions", {}, raising=False)
+        monkeypatch.setattr(sc_mod, "_skill_commands_by_key", {})
+        monkeypatch.setattr(sc_mod, "_skill_commands_sig_by_key", {})
+        clear_skill_collision_warnings()
+
+        shared_ext = tmp_path / "shared_ext"
+        _make_skill(shared_ext, "handoff", body="Shared colliding skill.")
+        first_slug = shared_ext / "a-first"
+        first_slug.mkdir(parents=True)
+        (first_slug / "SKILL.md").write_text(
+            "---\nname: git_helper\ndescription: First.\n---\nBody.\n", encoding="utf-8"
+        )
+        second_slug = shared_ext / "z-second"
+        second_slug.mkdir(parents=True)
+        (second_slug / "SKILL.md").write_text(
+            "---\nname: git-helper\ndescription: Second.\n---\nBody.\n", encoding="utf-8"
+        )
+
+        profile_a = tmp_path / "profile_a"
+        profile_b = tmp_path / "profile_b"
+        for prof in (profile_a, profile_b):
+            (prof / "skills").mkdir(parents=True)
+            (prof / "config.yaml").write_text(
+                f"skills:\n  external_dirs:\n    - {shared_ext}\n",
+                encoding="utf-8",
+            )
+        repo_1 = tmp_path / "repo_1"
+        repo_2 = tmp_path / "repo_2"
+        repo_1.mkdir()
+        repo_2.mkdir()
+
+        skill_utils._external_dirs_cache_clear()
+        clear_skills_cache()
+
+        with caplog.at_level(_logging.DEBUG, logger="agent.skill_commands"):
+            # Scan across multiple profiles, platforms, project roots, and dir signature invalidations
+            for idx, (prof, plat, repo) in enumerate(
+                [
+                    (profile_a, "telegram", repo_1),
+                    (profile_b, "telegram", repo_1),
+                    (profile_a, "discord", repo_2),
+                    (profile_b, "discord", repo_2),
+                ]
+            ):
+                monkeypatch.setenv("HERMES_PLATFORM", plat)
+                home_tok = set_hermes_home_override(prof)
+                cwd_tok = set_session_cwd(str(repo))
+                try:
+                    clear_skills_cache()
+                    get_skill_commands()
+                    # Trigger a dir signature change on profile_a and rescan
+                    if idx == 2:
+                        _make_skill(prof / "skills", "extra-non-colliding")
+                        clear_skills_cache()
+                        get_skill_commands()
+                finally:
+                    reset_session_cwd(cwd_tok)
+                    reset_hermes_home_override(home_tok)
+
+            # Site 3: _scan_plugin_skill_commands duplicate plugin key collision
+            plugin_md = tmp_path / "plugin_skill" / "SKILL.md"
+            plugin_md.parent.mkdir()
+            plugin_md.write_text("---\nname: demo:dup\ndescription: Demo.\n---\nBody.\n", encoding="utf-8")
+
+            class _FakePluginManager:
+                def find_plugin_skill(self, qualified):
+                    return plugin_md
+
+            dup_metadata = [{"name": "demo:dup"}, {"name": "demo:dup"}]
+            _scan_plugin_skill_commands(_FakePluginManager(), dup_metadata, ("home-a", ("demo:dup",)))
+            _scan_plugin_skill_commands(_FakePluginManager(), dup_metadata, ("home-b", ("demo:dup",)))
+
+            # Site 4: _merge_interactive_skill_commands collision
+            fs_cmds = {"/demo:clash": {"name": "fs-owner", "description": "FS"}}
+            pl_cmds = {"/demo:clash": {"name": "demo:clash", "description": "Plugin"}}
+            _merge_interactive_skill_commands(fs_cmds, pl_cmds)
+            _merge_interactive_skill_commands(fs_cmds, pl_cmds)
+
+        core_warns = [
+            r for r in caplog.records
+            if r.levelno == _logging.WARNING and "collides with a core Hermes command" in r.getMessage()
+        ]
+        core_debugs = [
+            r for r in caplog.records
+            if r.levelno == _logging.DEBUG and "collides with a core Hermes command" in r.getMessage()
+        ]
+        slug_warns = [
+            r for r in caplog.records
+            if r.levelno == _logging.WARNING and "already claimed by" in r.getMessage()
+        ]
+        slug_debugs = [
+            r for r in caplog.records
+            if r.levelno == _logging.DEBUG and "already claimed by" in r.getMessage()
+        ]
+        plugin_core_warns = [
+            r for r in caplog.records
+            if r.levelno == _logging.WARNING and "collides with an existing slash command" in r.getMessage()
+        ]
+        plugin_core_debugs = [
+            r for r in caplog.records
+            if r.levelno == _logging.DEBUG and "collides with an existing slash command" in r.getMessage()
+        ]
+        plugin_merge_warns = [
+            r for r in caplog.records
+            if r.levelno == _logging.WARNING and "keeping the first" in r.getMessage() and "Plugin skill" in r.getMessage()
+        ]
+        plugin_merge_debugs = [
+            r for r in caplog.records
+            if r.levelno == _logging.DEBUG and "keeping the first" in r.getMessage() and "Plugin skill" in r.getMessage()
+        ]
+
+        assert len(core_warns) == 1
+        assert len(core_debugs) >= 4
+        assert len(slug_warns) == 1
+        assert len(slug_debugs) >= 4
+        assert len(plugin_core_warns) == 1
+        assert len(plugin_core_debugs) == 1
+        assert len(plugin_merge_warns) == 1
+        assert len(plugin_merge_debugs) == 1
+
+    def test_reload_skills_resets_collision_warning_deduplication(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        import logging as _logging
+        import agent.skill_commands as sc_mod
+        from agent.skill_commands import (
+            clear_skill_collision_warnings,
+            reload_skills,
+            scan_skill_commands,
+        )
+        from tools.skills_tool import clear_skills_cache
+
+        monkeypatch.setattr(sc_mod, "_warned_skill_collisions", {}, raising=False)
+        monkeypatch.setattr(sc_mod, "get_plugin_skill_commands", dict)
+        _make_skill(tmp_path, "handoff", body="Colliding handoff.")
+
+        with (
+            patch("tools.skills_tool.SKILLS_DIR", tmp_path),
+            caplog.at_level(_logging.DEBUG, logger="agent.skill_commands"),
+        ):
+            clear_skills_cache()
+            clear_skill_collision_warnings()
+            scan_skill_commands()
+            scan_skill_commands()
+
+            warns_before_reload = [
+                r for r in caplog.records
+                if r.levelno == _logging.WARNING and "collides with a core Hermes command" in r.getMessage()
+            ]
+            assert len(warns_before_reload) == 1
+
+            reload_skills()
+            warns_after_reload = [
+                r for r in caplog.records
+                if r.levelno == _logging.WARNING and "collides with a core Hermes command" in r.getMessage()
+            ]
+            assert len(warns_after_reload) == 2
+
+            scan_skill_commands()
+            warns_after_extra_scan = [
+                r for r in caplog.records
+                if r.levelno == _logging.WARNING and "collides with a core Hermes command" in r.getMessage()
+            ]
+            assert len(warns_after_extra_scan) == 2
