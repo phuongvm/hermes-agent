@@ -81,7 +81,7 @@ def test_catalog_discovery_failure_warning_outranks_the_collision_note(monkeypat
 def _reset_visibility_caches(monkeypatch) -> None:
     import cli
     import agent.skill_commands as sc_mod
-    import agent.skill_utils as skill_utils
+    from agent import skill_utils
     from tools import skills_tool
 
     skill_utils._raw_config_cache_clear()

@@ -399,7 +399,8 @@ def _skill_command_aliases() -> dict[str, Optional[str]]:
     try:
         from agent.skill_utils import get_skill_command_aliases
         return get_skill_command_aliases()
-    except Exception:
+    except (ImportError, OSError, ValueError, RuntimeError):
+        logger.debug("Failed to read skills.command_aliases", exc_info=True)
         return {}
 
 

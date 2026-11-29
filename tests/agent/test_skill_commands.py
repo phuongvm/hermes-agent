@@ -862,7 +862,7 @@ class TestSkillCommandAliases:
 
     def test_get_skill_command_aliases_normalizes_strings_and_opt_outs(self, tmp_path):
         from pathlib import Path
-        import agent.skill_utils as skill_utils
+        from agent import skill_utils
         from agent.skill_utils import get_skill_command_aliases
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -900,7 +900,7 @@ class TestSkillCommandAliases:
         }
 
     def test_get_skill_command_aliases_ignores_malformed_shapes_safely(self, tmp_path):
-        import agent.skill_utils as skill_utils
+        from agent import skill_utils
         from agent.skill_utils import get_skill_command_aliases
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -943,7 +943,7 @@ class TestSkillCommandAliases:
         assert aliases == {"handoff": "handoff-doc"}
 
     def test_resolve_skill_command_slug_handles_aliases_opt_out_and_case_insensitivity(self, tmp_path):
-        import agent.skill_utils as skill_utils
+        from agent import skill_utils
         from agent.skill_commands import resolve_skill_command_slug
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -976,7 +976,7 @@ class TestSkillCommandAliases:
         import json
         import logging as _logging
         import agent.skill_commands as sc_mod
-        import agent.skill_utils as skill_utils
+        from agent import skill_utils
         from agent.skill_commands import (
             build_skill_invocation_message,
             get_skill_commands,
@@ -1043,7 +1043,7 @@ class TestSkillCommandAliases:
         import json
         import logging as _logging
         import agent.skill_commands as sc_mod
-        import agent.skill_utils as skill_utils
+        from agent import skill_utils
         from agent.skill_commands import (
             build_preloaded_skills_prompt,
             get_skill_commands,
@@ -1092,7 +1092,7 @@ class TestSkillCommandAliases:
         self, tmp_path, caplog
     ):
         import logging as _logging
-        import agent.skill_utils as skill_utils
+        from agent import skill_utils
         from agent.skill_commands import scan_skill_commands, skill_command_collision_note
         from hermes_cli.commands import resolve_command
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -1137,7 +1137,7 @@ class TestSkillCommandAliases:
     ):
         import os
         import agent.skill_commands as sc_mod
-        import agent.skill_utils as skill_utils
+        from agent import skill_utils
         from agent.skill_commands import get_skill_commands
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
         from tools.skills_tool import clear_skills_cache
@@ -1193,7 +1193,7 @@ class TestCollisionWarningDeduplication:
     ):
         import logging as _logging
         import agent.skill_commands as sc_mod
-        import agent.skill_utils as skill_utils
+        from agent import skill_utils
         from agent.runtime_cwd import reset_session_cwd, set_session_cwd
         from agent.skill_commands import (
             _merge_interactive_skill_commands,
