@@ -97,7 +97,7 @@ class SidebarCacheTests(unittest.TestCase):
         self.assertEqual(results, [{"profile": "default", "rows": []}] * workers)
 
     def test_expires(self):
-        clock = iter((100.0, 100.0, 100.0, 106.0, 106.0, 106.0))
+        now = [100.0]
         calls = 0
 
         @profiles._sidebar_singleflight_cache
@@ -106,10 +106,115 @@ class SidebarCacheTests(unittest.TestCase):
             calls += 1
             return {"generation": calls}
 
-        with mock.patch.object(profiles.time, "monotonic", side_effect=clock):
+        with mock.patch.object(profiles.time, "monotonic", side_effect=lambda: now[0]):
             self.assertEqual(scan(), {"generation": 1})
+            now[0] = 104.0
+            self.assertEqual(scan(), {"generation": 1})
+            # Past fresh TTL (5.0s): triggers refresh and updates to generation 2
+            now[0] = 106.0
             self.assertEqual(scan(), {"generation": 2})
         self.assertEqual(calls, 2)
+
+    def test_distinct_keys_do_not_serialize_and_stale_refresh_respects_soft_deadline_and_retains_clean_on_error(self):
+        now = [500.0]
+        slow_entered = threading.Event()
+        slow_release = threading.Event()
+        refresh_entered = threading.Event()
+        refresh_release = threading.Event()
+        refresh_stored = threading.Event()
+        mode = {"b": "v1"}
+        counts = {"a": 0, "b": 0}
+        lock = threading.Lock()
+
+        @profiles._sidebar_singleflight_cache
+        def scan(profile="all"):
+            with lock:
+                counts[profile] = counts.get(profile, 0) + 1
+            if profile == "a":
+                slow_entered.set()
+                self.assertTrue(slow_release.wait(timeout=3.0))
+                return {"errors": [], "profile": "a"}
+            if mode["b"] == "slow-v2":
+                refresh_entered.set()
+                self.assertTrue(refresh_release.wait(timeout=3.0))
+                refresh_stored.set()
+                return {"errors": [], "profile": "b", "ver": 2}
+            if mode["b"] == "err":
+                return {"errors": [{"profile": "b", "error": "locked"}], "profile": "b", "ver": -1}
+            return {"errors": [], "profile": "b", "ver": 1}
+
+        try:
+            with (
+                mock.patch.object(profiles, "_SIDEBAR_SWR_SOFT_DEADLINE_S", 0.08),
+                mock.patch.object(profiles.time, "monotonic", side_effect=lambda: now[0]),
+                ThreadPoolExecutor(max_workers=4) as pool,
+            ):
+                fut_a = pool.submit(scan, "a")
+                self.assertTrue(slow_entered.wait(timeout=1.5))
+
+                # Distinct parameter key executes immediately without blocking on key "a"
+                t0 = time.perf_counter()
+                res_b1 = scan("b")
+                self.assertLess((time.perf_counter() - t0) * 1000.0, 500.0)
+                self.assertEqual(res_b1, {"errors": [], "profile": "b", "ver": 1})
+
+                slow_release.set()
+                self.assertEqual(fut_a.result(timeout=2.0), {"errors": [], "profile": "a"})
+
+                # Stale refresh exceeding soft deadline returns prior clean snapshot within deadline
+                now[0] = 507.0
+                mode["b"] = "slow-v2"
+                t1 = time.perf_counter()
+                stale_b = scan("b")
+                self.assertLess(time.perf_counter() - t1, 0.35)
+                self.assertEqual(stale_b["ver"], 1)
+                self.assertTrue(refresh_entered.wait(timeout=1.0))
+
+                refresh_release.set()
+                self.assertTrue(refresh_stored.wait(timeout=1.5))
+                for c in list(profiles._SESSIONS_SWR_CACHES):
+                    c.wait_idle(timeout_s=2.0)
+                self.assertEqual(scan("b")["ver"], 2)
+
+                # Stale refresh returning errors retains prior clean snapshot without resetting ts=507.0
+                now[0] = 515.0
+                mode["b"] = "err"
+                self.assertEqual(scan("b")["ver"], 2)
+                now[0] = 530.0  # 530 - 507 = 23s <= 30s max_stale
+                self.assertEqual(scan("b")["ver"], 2)
+                now[0] = 539.0  # 539 - 507 = 32s > 30s max_stale -> evicted, cold error returned
+                cold_err = scan("b")
+                self.assertEqual(cold_err["errors"][0]["error"], "locked")
+        finally:
+            slow_release.set()
+            refresh_release.set()
+
+    def test_cold_timeout_raises_504_and_invalidation_clears_cached_entries(self):
+        from fastapi import HTTPException
+
+        release = threading.Event()
+        calls = 0
+
+        @profiles._sidebar_singleflight_cache
+        def maybe_slow(slow=False):
+            nonlocal calls
+            calls += 1
+            if slow:
+                release.wait(timeout=2.0)
+            return {"calls": calls}
+
+        try:
+            with mock.patch.object(profiles, "_SIDEBAR_COLD_TIMEOUT_S", 0.1):
+                with self.assertRaises(HTTPException) as ctx:
+                    maybe_slow(slow=True)
+                self.assertEqual(ctx.exception.status_code, 504)
+        finally:
+            release.set()
+
+        self.assertEqual(maybe_slow(slow=False), {"calls": 2})
+        self.assertEqual(maybe_slow(slow=False), {"calls": 2})
+        profiles.invalidate_profiles_sessions_caches()
+        self.assertEqual(maybe_slow(slow=False), {"calls": 3})
 
     def test_does_not_cache_failures(self):
         calls = 0

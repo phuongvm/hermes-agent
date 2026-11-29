@@ -4,8 +4,8 @@
     {
       "id": "crew",
       "packageName": "crew",
-      "sha256": "16f6163d2116cfec80e581edd734bb0ccfeaac60cca8f93b16691330f6faf6c7",
-      "syncedAtMs": 1795504104645,
+      "sha256": "98a9403a25ddcff21637325d8a68201f90bac103331c82f50b449ce9b57ff775",
+      "syncedAtMs": 1795941818337,
       "sourceHint": "crew/desktop/plugin.js"
     },
     {
@@ -18,8 +18,8 @@
     {
       "id": "radar",
       "packageName": "radar",
-      "sha256": "bbe5eeab6814824a24432aae4d226793d9ba2efbc283159db77037842b3f82ed",
-      "syncedAtMs": 1793550198735,
+      "sha256": "42e1761dcc985b880eaea9dbcf6a32717b718acc65adeec5ded439fce5989a16",
+      "syncedAtMs": 1795944025160,
       "sourceHint": "radar/desktop/plugin.js"
     },
     {

@@ -293,6 +293,35 @@ def get_disabled_skill_names(platform: str | None = None) -> set[str]:
     return disabled - ESSENTIAL_SKILLS
 
 
+def get_skill_command_aliases() -> dict[str, Optional[str]]:
+    """Normalized ``skills.command_aliases`` mapping from config.yaml:
+    ``skill_name -> stripped_alias_str`` (leading '/' removed) or ``None``
+    when the operator explicitly opts out (null/false/empty string)."""
+    raw = _skills_cfg_get("command_aliases")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        logger.debug("Ignoring non-mapping skills.command_aliases: %s", type(raw).__name__)
+        return {}
+    result: dict[str, Optional[str]] = {}
+    for raw_key, raw_val in raw.items():
+        if not isinstance(raw_key, str):
+            logger.debug("Ignoring non-string skills.command_aliases key: %r", raw_key)
+            continue
+        key = raw_key.strip()
+        if not key:
+            logger.debug("Ignoring empty skills.command_aliases key")
+            continue
+        if raw_val is None or raw_val is False:
+            result[key] = None
+        elif isinstance(raw_val, str):
+            cleaned = raw_val.strip().lstrip("/").strip()
+            result[key] = cleaned or None
+        else:
+            logger.debug("Ignoring malformed skills.command_aliases[%r] value: %r", key, raw_val)
+    return result
+
+
 def parse_config_string_list(value) -> list[str]:
     """Normalize a config value that may hold a JSON-array string into a list.
     ``hermes config set`` stores lists as quoted JSON/Python-literal strings;

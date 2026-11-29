@@ -361,9 +361,85 @@ def _scaffold_header(
 
 
 _SCAN_SKIP_PARTS = {'.git', '.github', '.hub', '.archive', '.locks'}
+_UNSET = object()
+_MAX_WARNED_COLLISIONS = 256
+_warned_skill_collisions: dict[tuple, None] = {}
 
 
-def skill_command_collision_note(name: str) -> Optional[str]:
+def clear_skill_collision_warnings() -> None:
+    """Clear intra-process collision warning deduplication (invoked by ``reload_skills()`` and tests)."""
+    with _publish_lock:
+        _warned_skill_collisions.clear()
+
+
+def _warn_collision_once(dedup_key: tuple, message: str, *args: Any) -> bool:
+    """Emit ``logger.warning`` on the first encounter of *dedup_key* and ``logger.debug`` on repeats.
+
+    Uses an LRU-bounded dict guarded by ``_publish_lock`` (released before logging I/O).
+    Returns ``True`` when logged at ``WARNING``, ``False`` when demoted to ``DEBUG``.
+    """
+    with _publish_lock:
+        already_warned = dedup_key in _warned_skill_collisions
+        if already_warned:
+            _warned_skill_collisions.pop(dedup_key, None)
+            _warned_skill_collisions[dedup_key] = None
+        else:
+            _warned_skill_collisions[dedup_key] = None
+            while len(_warned_skill_collisions) > _MAX_WARNED_COLLISIONS:
+                _warned_skill_collisions.pop(next(iter(_warned_skill_collisions)), None)
+    if already_warned:
+        logger.debug(message, *args)
+        return False
+    logger.warning(message, *args)
+    return True
+
+
+def _skill_command_aliases() -> dict[str, Optional[str]]:
+    """Normalized ``skills.command_aliases`` from config (empty dict when unreadable)."""
+    try:
+        from agent.skill_utils import get_skill_command_aliases
+        return get_skill_command_aliases()
+    except (ImportError, OSError, ValueError, RuntimeError):
+        logger.debug("Failed to read skills.command_aliases", exc_info=True)
+        return {}
+
+
+def resolve_skill_command_slug(
+    name: str,
+    aliases: Mapping[str, Optional[str]] | None = None,
+) -> Optional[str]:
+    """Resolve the slash command slug (without leading ``/``) for skill *name*,
+    or ``None`` when the operator explicitly opted out or the slug is empty."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    resolved_aliases = _skill_command_aliases() if aliases is None else aliases
+    val: Any = _UNSET
+    if resolved_aliases:
+        val = resolved_aliases.get(name, _UNSET)
+        if val is _UNSET:
+            lowered = name.lower()
+            val = resolved_aliases.get(lowered, _UNSET)
+            if val is _UNSET:
+                for raw_key, raw_val in resolved_aliases.items():
+                    if isinstance(raw_key, str) and raw_key.strip().lower() == lowered:
+                        val = raw_val
+                        break
+    if val is _UNSET:
+        return slugify_skill_name(name) or None
+    if val is None or val is False:
+        return None
+    if isinstance(val, str):
+        cleaned = val.strip().lstrip("/").strip()
+        if not cleaned:
+            return None
+        return slugify_skill_name(cleaned) or None
+    return slugify_skill_name(name) or None
+
+
+def skill_command_collision_note(
+    name: str,
+    aliases: Mapping[str, Optional[str]] | None = None,
+) -> Optional[str]:
     """User-facing note when *name*'s slash slug is a core command (name or alias), else None.
 
     The single source of the collision predicate: ``scan_skill_commands`` uses it to skip
@@ -372,14 +448,20 @@ def skill_command_collision_note(name: str) -> Optional[str]:
     the skipped skill is explained where the user looks, not only in the log.
     """
     from hermes_cli.commands import resolve_command, retired_command
-    cmd_name = slugify_skill_name(name)
+    cmd_name = resolve_skill_command_slug(name, aliases=aliases)
     # A retired name stays reserved: it answers its rename notice on every surface.
     if not cmd_name or (resolve_command(cmd_name) is None and retired_command(cmd_name) is None):
         return None
     return f"slash command /{cmd_name} unavailable — name taken by built-in; use /skill {name}"
 
 
-def _scan_skill_md(skill_md: Path, disabled: set, seen_names: set, commands: dict[str, dict[str, Any]]) -> None:
+def _scan_skill_md(
+    skill_md: Path,
+    disabled: set,
+    seen_names: set,
+    commands: dict[str, dict[str, Any]],
+    aliases: Mapping[str, Optional[str]] | None = None,
+) -> None:
     """Register one SKILL.md in *commands* (no-op when filtered or colliding)."""
     from tools.skills_tool import _parse_frontmatter, skill_matches_apps, skill_matches_platform, skill_matches_environment
     if any(part in _SCAN_SKIP_PARTS for part in skill_md.parts):
@@ -396,21 +478,28 @@ def _scan_skill_md(skill_md: Path, disabled: set, seen_names: set, commands: dic
         '',
     )
     seen_names.add(name)
-    cmd_name = slugify_skill_name(name)
+    cmd_name = resolve_skill_command_slug(name, aliases=aliases)
     if not cmd_name:
         return
     # A collision with a core command (name or alias) skips auto-registration; the skill stays
     # loadable via /skill <name>. The same predicate feeds the /skills + palette notes.
-    if skill_command_collision_note(name) is not None:
-        logger.warning("Skill %r generates slash command '/%s' which collides with a core Hermes command; "
-                       "skipping auto-registration. Use '/skill %s' instead.", name, cmd_name, name)
+    if skill_command_collision_note(name, aliases=aliases) is not None:
+        _warn_collision_once(
+            ("core", str(skill_md), name, cmd_name),
+            "Skill %r generates slash command '/%s' which collides with a core Hermes command; "
+            "skipping auto-registration. Use '/skill %s' instead.",
+            name, cmd_name, name,
+        )
         return
     # Dedup on the slug too: "git_helper" and "git-helper" normalize the same.
     # First-wins preserves project > local > external precedence.
     cmd_key = f"/{cmd_name}"
     if cmd_key in commands:
-        logger.warning("Skill %r maps to slash command %s already claimed by %r; keeping the first and skipping this one.",
-                       name, cmd_key, commands[cmd_key]["name"])
+        _warn_collision_once(
+            ("slug", str(skill_md), name, cmd_key, commands[cmd_key]["name"]),
+            "Skill %r maps to slash command %s already claimed by %r; keeping the first and skipping this one.",
+            name, cmd_key, commands[cmd_key]["name"],
+        )
         return
     commands[cmd_key] = {"name": name, "description": description or f"Invoke the {name} skill",
                          "skill_md_path": str(skill_md), "skill_dir": str(skill_md.parent)}
@@ -435,6 +524,7 @@ def scan_skill_commands() -> dict[str, dict[str, Any]]:
     try:
         from tools.skills_tool import _get_disabled_skill_names, _skill_catalog
         disabled = _get_disabled_skill_names()
+        aliases = _skill_command_aliases()
         seen_names: set = set()
         # Only names skill_view resolves to exactly this file get a /command: the shared catalog applies
         # project > local > create_dir > external precedence (live profile dir, #67277) and leaves
@@ -442,7 +532,7 @@ def scan_skill_commands() -> dict[str, dict[str, Any]]:
         for entry in _skill_catalog():
             if entry["status"] == "unique":
                 try:
-                    _scan_skill_md(Path(entry["path"]), disabled, seen_names, commands)
+                    _scan_skill_md(Path(entry["path"]), disabled, seen_names, commands, aliases=aliases)
                 except Exception:
                     continue
     except Exception:
@@ -514,14 +604,18 @@ def published_scopes_signature() -> tuple:
 
 def _skill_dirs_signature() -> Optional[tuple]:
     """Stat-cheap change signature of every skill root (the catalog's own: the mtime and child names of
-    every directory the catalog walks, depth-bounded, plus the disabled set and the platform). None when
+    every directory the catalog walks, depth-bounded, plus the disabled set, the platform, and
+    normalized ``skills.command_aliases``). None when
     it cannot be computed (a root that cannot be stat'ed), which keeps the published map rather than
     rescanning on every lookup. Any other error raises: the catalog scan itself takes the same signature
     unguarded (``tools.skills_tool._skill_catalog``), and a swallowed bug would pin a stale map silently."""
     from tools.skills_tool import _get_disabled_skill_names, skill_search_dirs, _skills_scan_signature
     try:
         roots, _active = skill_search_dirs()
-        return _skills_scan_signature([d for _tier, d in roots], _get_disabled_skill_names())
+        base_sig = _skills_scan_signature([d for _tier, d in roots], _get_disabled_skill_names())
+        aliases = _skill_command_aliases()
+        alias_sig = tuple((k, aliases[k]) for k in sorted(aliases))
+        return (*base_sig, alias_sig)
     except OSError:
         logger.debug("Skill dir signature failed", exc_info=True)
         return None
@@ -610,6 +704,7 @@ def _scan_plugin_skill_commands(manager, metadata: list, tag: tuple) -> dict[str
         skill_matches_platform,
     )
 
+    aliases = _skill_command_aliases()
     commands: dict[str, dict[str, Any]] = {}
     for entry in metadata:
         qualified = str(entry.get("name") or "").strip()
@@ -626,8 +721,12 @@ def _scan_plugin_skill_commands(manager, metadata: list, tag: tuple) -> dict[str
         if not (skill_matches_platform(parsed) and skill_matches_environment(parsed) and skill_matches_apps(parsed)):
             continue
         key = f"/{qualified.lower()}"
-        if skill_command_collision_note(qualified) is not None or key in commands:
-            logger.warning("Plugin skill %r collides with an existing slash command; skipping", qualified)
+        if skill_command_collision_note(qualified, aliases=aliases) is not None or key in commands:
+            _warn_collision_once(
+                ("plugin-core", qualified, key),
+                "Plugin skill %r collides with an existing slash command; skipping",
+                qualified,
+            )
             continue
         commands[key] = {
             "name": qualified, "description": str(parsed.get("description") or entry.get("description")
@@ -647,7 +746,11 @@ def _merge_interactive_skill_commands(
     commands = dict(filesystem_commands)
     for command, info in plugin_commands.items():
         if command in commands:
-            logger.warning("Plugin skill %r collides with %r; keeping the first", command, commands[command]["name"])
+            _warn_collision_once(
+                ("plugin-merge", command, commands[command]["name"]),
+                "Plugin skill %r collides with %r; keeping the first",
+                command, commands[command]["name"],
+            )
         else:
             commands[command] = info
     return commands
@@ -707,6 +810,7 @@ def reload_skills() -> dict[str, Any]:
         # platform/profile combination, so every cached identity must rescan.
         _skill_commands_by_key.clear()
         _skill_commands_sig_by_key.clear()
+    clear_skill_collision_warnings()
     from tools.skills_tool import clear_skills_cache
     clear_skills_cache()  # the scan reads the shared catalog; an explicit reload must not hit its TTL
     invalidate_plugin_skill_commands()

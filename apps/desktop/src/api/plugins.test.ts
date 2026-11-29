@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { setApiRequestConnection, setApiRequestProfile } from '@/hermes'
 import { RECONNECT_ATTEMPT_TIMEOUT_MS } from '@/lib/with-timeout'
 
-import { activeConnection, pluginSocket } from './plugins'
+import { activeConnection, pluginRest, pluginSocket } from './plugins'
 
 // desktop.getConnection/getConnectionFor are IPC round-trips into the main
 // process with no timeout of their own (#93454). A wedged main-process
@@ -426,7 +426,7 @@ describe('pluginSocket credentials and refusals (PLG-1)', () => {
     }
 
     expect(FakeSocket.all).toHaveLength(5)
-    expect(delays).toEqual([250, 500, 1000, 2000])
+    expect(delays).toEqual([375, 750, 1500, 3000])
     dispose()
   })
 
@@ -443,5 +443,74 @@ describe('pluginSocket credentials and refusals (PLG-1)', () => {
     expect(mint).toHaveBeenCalledTimes(2)
     expect(FakeSocket.all).toHaveLength(1)
     dispose()
+  })
+})
+
+describe('pluginRest GET coalescing and per-route backoff', () => {
+  afterEach(() => {
+    setApiRequestConnection(null)
+    setApiRequestProfile(null)
+    Reflect.deleteProperty(window, 'hermesDesktop')
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('coalesces concurrent identical pluginRest GET polls and throttles timed-out routes without blocking healthy routes', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-29T01:00:00Z'))
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    setApiRequestProfile('default')
+
+    let resolveRadar: (val: unknown) => void = () => undefined
+
+    const apiMock = vi.fn(({ path, method }: { method?: string; path: string }) => {
+      if (path === '/api/plugins/radar/board.json' && (!method || method === 'GET')) {
+        return new Promise(resolve => {
+          resolveRadar = resolve
+        })
+      }
+
+      if (path === '/api/plugins/crew/board.json' && (!method || method === 'GET')) {
+        return Promise.reject(new Error('Timed out connecting to Hermes backend after 30000ms'))
+      }
+
+      return Promise.resolve({ ok: true })
+    })
+
+    Object.defineProperty(window, 'hermesDesktop', {
+      configurable: true,
+      value: { api: apiMock }
+    })
+
+    // 4 concurrent Radar callers coalesce into 1 IPC call
+    const r1 = pluginRest('radar', '/board.json')
+    const r2 = pluginRest('radar', 'board.json')
+    const r3 = pluginRest('radar', '/board.json')
+    const r4 = pluginRest('radar', '/board.json')
+    expect(apiMock).toHaveBeenCalledTimes(1)
+
+    resolveRadar({ ok: true, lanes: [] })
+    await expect(Promise.all([r1, r2, r3, r4])).resolves.toEqual([
+      { ok: true, lanes: [] },
+      { ok: true, lanes: [] },
+      { ok: true, lanes: [] },
+      { ok: true, lanes: [] }
+    ])
+
+    // Crew timeout triggers per-route backoff on /api/plugins/crew/board.json
+    await expect(pluginRest('crew', '/board.json')).rejects.toThrow('Timed out connecting to Hermes backend')
+    expect(apiMock).toHaveBeenCalledTimes(2)
+
+    // Repeat background poll is suppressed locally without opening another IPC request
+    await expect(pluginRest('crew', '/board.json')).rejects.toMatchObject({
+      code: 'ERR_PLUGIN_ROUTE_BACKOFF'
+    })
+    expect(apiMock).toHaveBeenCalledTimes(2)
+
+    // Foreground bypassBackoff or POST mutation clears the cooldown
+    await expect(pluginRest('crew', '/action/ack', { body: { id: '1' }, method: 'POST' })).resolves.toEqual({
+      ok: true
+    })
+    expect(apiMock).toHaveBeenCalledTimes(3)
   })
 })

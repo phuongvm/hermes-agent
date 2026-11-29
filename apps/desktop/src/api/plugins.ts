@@ -5,6 +5,7 @@ import { hostHas } from '@/lib/host-capabilities'
 import { RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 
 import { $apiRequestScope, getApiRequestConnection, getApiRequestProfile, hermesApi, profileScoped } from './client'
+import { executePluginRead } from './plugin-read-throttle'
 
 /** Resolve the ACTIVE backend's connection descriptor, (connectionId,
  *  profile)-scoped — mirroring how store/profile resolves $connection: a
@@ -48,6 +49,8 @@ export interface PluginRestOptions {
   /** Single-file multipart upload (see HermesApiRequest.upload). */
   upload?: { filename: string; contentType?: string; bytes: ArrayBuffer }
   timeoutMs?: number
+  /** Foreground manual refresh opt-in to bypass an active route backoff window. */
+  bypassBackoff?: boolean
 }
 
 // Normalize `path` to a leading-slash suffix relative to `/api/plugins/<id>`.
@@ -76,15 +79,24 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
   }
 
   const suffix = pluginPathSuffix('pluginRest', path)
+  const method = opts.method ?? (opts.upload ? 'POST' : 'GET')
 
-  return hermesApi<T>({
-    path: `/api/plugins/${pluginId}${suffix}`,
-    method: opts.method,
-    body: opts.body,
-    upload: opts.upload,
-    timeoutMs: opts.timeoutMs,
-    ...profileScoped()
-  })
+  return executePluginRead<T>(
+    requestScopeKey(),
+    pluginId,
+    suffix,
+    method,
+    () =>
+      hermesApi<T>({
+        path: `/api/plugins/${pluginId}${suffix}`,
+        method: opts.method,
+        body: opts.body,
+        upload: opts.upload,
+        timeoutMs: opts.timeoutMs,
+        ...profileScoped()
+      }),
+    { bypassBackoff: opts.bypassBackoff }
+  )
 }
 
 /** Refusals in a row that do not clear by themselves before the socket stops for its current

@@ -248,6 +248,9 @@ def _corrupt_profile_stores(targets) -> dict[str, str]:
 # Sidebar scan cache TTL: short enough that the UI never shows meaningfully stale data, long
 # enough to coalesce the desktop's reconnect/focus/change poll bursts into one scan.
 _SIDEBAR_CACHE_TTL_SECONDS = 5.0
+_SIDEBAR_SWR_SOFT_DEADLINE_S = 2.0
+_SIDEBAR_COLD_TIMEOUT_S = 10.0
+_SIDEBAR_MAX_STALE_S = 30.0
 _SIDEBAR_CACHE_MAX_ENTRIES = 32
 _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES = 256
 _SIDEBAR_PROFILE_CACHE = OrderedDict()
@@ -329,29 +332,65 @@ def _profiles_failed(errors: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
     }
 
 
-def _sidebar_singleflight_cache(func):
-    """Coalesce concurrent sidebar scans and briefly reuse their response.
+from weakref import WeakSet as _WeakSet
+from hermes_cli.swr_cache import SingleflightSWRCache
 
-    Every uncached refresh opens every profile database; desktop poll bursts overlap identical
-    scans in AnyIO worker threads, starving the uvicorn loop for the GIL. The TTL bounds UI
-    staleness; the single-flight lock guarantees one expensive scan at a time. Cached values
-    are copied on store and hit so serialization or a caller cannot mutate shared state.
+_SESSIONS_SWR_CACHES: "_WeakSet[SingleflightSWRCache[Any]]" = _WeakSet()
+_SESSIONS_SWR_CACHES_LOCK = threading.Lock()
+
+
+def _register_sessions_swr_cache(cache: SingleflightSWRCache[Any]) -> SingleflightSWRCache[Any]:
+    with _SESSIONS_SWR_CACHES_LOCK:
+        _SESSIONS_SWR_CACHES.add(cache)
+    return cache
+
+
+def _sessions_swr_scope_key(
+    bound_args: tuple[tuple[str, Any], ...],
+) -> tuple[str, Optional[str], tuple[tuple[str, Any], ...]]:
+    from hermes_constants import get_hermes_home
+    from hermes_cli.isolated_scope import isolated_launch_profile
+
+    return (str(get_hermes_home()), isolated_launch_profile(), bound_args)
+
+
+def _should_cache_sessions_payload(result: Any) -> bool:
+    # A 200 carrying errors[] is a FAILED profile scan, not a successful empty page.
+    # Never cache it on cold misses, and never overwrite a clean stale snapshot with it.
+    return not (isinstance(result, dict) and result.get("errors"))
+
+
+def invalidate_profiles_sessions_caches() -> int:
+    """Invalidate cached sidebar, project-tree, and aggregated profile-sessions SWR snapshots."""
+    _sidebar_profile_cache_clear()
+    with _SESSIONS_SWR_CACHES_LOCK:
+        caches = list(_SESSIONS_SWR_CACHES)
+    total = 0
+    for cache in caches:
+        total += cache.invalidate()
+    return total
+
+
+def _sidebar_singleflight_cache(func):
+    """Coalesce concurrent sidebar/project-tree scans per parameter key with 4-state SWR.
+
+    Delegates to :class:`SingleflightSWRCache` keyed by
+    ``(str(get_hermes_home()), isolated_launch_profile(), bound_args)`` with a 5.0s fresh TTL,
+    2.0s SWR soft deadline, 10.0s cold timeout (HTTP 504), and 30.0s max-stale ceiling.
     """
     signature = inspect.signature(func)
-    cache = OrderedDict()
-    cache_lock = threading.Lock()
-    refresh_lock = threading.Lock()
-    miss = object()
-
-    def _lookup(key):
-        now = time.monotonic()
-        with cache_lock:
-            item = cache.get(key)
-            if item is None or now >= item[0]:
-                cache.pop(key, None)
-                return miss
-            cache.move_to_end(key)
-            return copy.deepcopy(item[1])
+    swr = _register_sessions_swr_cache(
+        SingleflightSWRCache(
+            name=func.__name__,
+            ttl_s=_SIDEBAR_CACHE_TTL_SECONDS,
+            cold_timeout_s=_SIDEBAR_COLD_TIMEOUT_S,
+            swr_soft_deadline_s=_SIDEBAR_SWR_SOFT_DEADLINE_S,
+            max_stale_s=_SIDEBAR_MAX_STALE_S,
+            max_entries=_SIDEBAR_CACHE_MAX_ENTRIES,
+            max_workers=2,
+            clock=lambda: time.monotonic(),
+        )
+    )
 
     @functools.wraps(func)
     def wrapped(*args, **kwargs):
@@ -361,34 +400,20 @@ def _sidebar_singleflight_cache(func):
 
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        key = tuple(bound.arguments.items())
-        cached = _lookup(key)
-        if cached is not miss:
-            return cached
-
-        # A plain Lock is intentional: FastAPI executes this sync handler in the AnyIO
-        # worker pool, so contenders sleep without holding the GIL.
-        with refresh_lock:
-            cached = _lookup(key)
-            if cached is not miss:
-                return cached
-            result = func(*args, **kwargs)
-            # A 200 carrying errors[] is a FAILED profile scan, not a successful empty page.
-            # Caching it would hold the empty recents in front of a store that has already
-            # recovered, for the whole TTL.
-            if isinstance(result, dict) and result.get("errors"):
-                return result
-            try:
-                snapshot = copy.deepcopy(result)
-            except Exception:
-                _log.exception("sidebar response could not be cached")
-                return result
-            with cache_lock:
-                cache[key] = (time.monotonic() + ttl, snapshot)
-                cache.move_to_end(key)
-                while len(cache) > _SIDEBAR_CACHE_MAX_ENTRIES:
-                    cache.popitem(last=False)
-            return result
+        key = _sessions_swr_scope_key(tuple(bound.arguments.items()))
+        return swr.get_or_compute(
+            key,
+            lambda _cancel: func(*args, **kwargs),
+            should_cache=_should_cache_sessions_payload,
+            ttl_s=ttl,
+            swr_soft_deadline_s=_SIDEBAR_SWR_SOFT_DEADLINE_S,
+            cold_timeout_s=_SIDEBAR_COLD_TIMEOUT_S,
+            max_stale_s=_SIDEBAR_MAX_STALE_S,
+            cold_timeout_error=lambda: HTTPException(
+                status_code=504,
+                detail=f"{func.__name__} timed out",
+            ),
+        )
 
     return wrapped
 
@@ -397,23 +422,33 @@ def _csv_list(value: Optional[str]) -> list[str]:
     return [s.strip() for s in (value or "").split(",") if s.strip()]
 
 
-@sessions_router.get("/api/profiles/sessions")
-def get_profiles_sessions(
-    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
-    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
-    # over-fetches ``limit + offset``.
-    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
-    archived: str = "exclude", order: str = "recent", profile: str = "all",
-    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False):
-    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
-    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
-    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
-    projection as ``/api/sessions``."""
-    if archived not in ("exclude", "only", "include"):
-        raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
-    if order not in ("created", "recent"):
-        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+_PROFILES_SESSIONS_SWR_CACHE = _register_sessions_swr_cache(
+    SingleflightSWRCache(
+        name="get_profiles_sessions",
+        ttl_s=_SIDEBAR_CACHE_TTL_SECONDS,
+        cold_timeout_s=_SIDEBAR_COLD_TIMEOUT_S,
+        swr_soft_deadline_s=_SIDEBAR_SWR_SOFT_DEADLINE_S,
+        max_stale_s=_SIDEBAR_MAX_STALE_S,
+        max_entries=_SIDEBAR_CACHE_MAX_ENTRIES,
+        max_workers=2,
+        clock=lambda: time.monotonic(),
+    )
+)
 
+
+def _compute_profiles_sessions(
+    *,
+    limit: int,
+    offset: int,
+    min_messages: int,
+    archived: str,
+    order: str,
+    profile: str,
+    source: str | None,
+    sources: str | None,
+    exclude_sources: str | None,
+    full: bool,
+) -> dict[str, Any]:
     targets = ([_cron_profile_home(profile)] if profile and profile != "all"
                else _profile_targets("GET /api/profiles/sessions"))
 
@@ -467,6 +502,68 @@ def get_profiles_sessions(
     return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
             "limit": limit, "offset": offset, "errors": errors,
             "storage": _corrupt_profile_stores(targets)}
+
+
+@sessions_router.get("/api/profiles/sessions")
+def get_profiles_sessions(
+    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
+    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
+    # over-fetches ``limit + offset``.
+    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
+    archived: str = "exclude", order: str = "recent", profile: str = "all",
+    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False):
+    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
+    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
+    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
+    projection as ``/api/sessions``."""
+    if archived not in ("exclude", "only", "include"):
+        raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
+    if order not in ("created", "recent"):
+        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+
+    resolved_limit = int(limit.default if hasattr(limit, "default") and not isinstance(limit, int) else limit)
+    resolved_offset = int(offset.default if hasattr(offset, "default") and not isinstance(offset, int) else offset)
+    normalized_profile = (profile or "all").strip() or "all"
+    normalized_source = (source or "").strip() or None
+    normalized_sources_tuple = tuple(_csv_list(sources))
+    normalized_exclude_tuple = tuple(_csv_list(exclude_sources))
+    bound_args = (
+        ("limit", resolved_limit),
+        ("offset", resolved_offset),
+        ("min_messages", int(min_messages)),
+        ("archived", archived),
+        ("order", order),
+        ("profile", normalized_profile),
+        ("source", normalized_source),
+        ("sources", normalized_sources_tuple),
+        ("exclude_sources", normalized_exclude_tuple),
+        ("full", bool(full)),
+    )
+    key = _sessions_swr_scope_key(bound_args)
+    return _PROFILES_SESSIONS_SWR_CACHE.get_or_compute(
+        key,
+        lambda _cancel: _compute_profiles_sessions(
+            limit=resolved_limit,
+            offset=resolved_offset,
+            min_messages=int(min_messages),
+            archived=archived,
+            order=order,
+            profile=normalized_profile,
+            source=normalized_source,
+            sources=",".join(normalized_sources_tuple) if normalized_sources_tuple else None,
+            exclude_sources=",".join(normalized_exclude_tuple) if normalized_exclude_tuple else None,
+            full=bool(full),
+        ),
+        should_cache=_should_cache_sessions_payload,
+        ttl_s=_SIDEBAR_CACHE_TTL_SECONDS,
+        swr_soft_deadline_s=_SIDEBAR_SWR_SOFT_DEADLINE_S,
+        cold_timeout_s=_SIDEBAR_COLD_TIMEOUT_S,
+        max_stale_s=_SIDEBAR_MAX_STALE_S,
+        cold_timeout_error=lambda: HTTPException(
+            status_code=504,
+            detail="GET /api/profiles/sessions timed out",
+        ),
+    )
 
 
 @sessions_router.get("/api/profiles/sessions/sidebar")
@@ -930,6 +1027,7 @@ _PROFILES_SWR_CACHE = _ProfilesSWRCache()
 
 def invalidate_profiles_cache() -> int:
     """Invalidate cached ``GET /api/profiles`` snapshots across generations."""
+    invalidate_profiles_sessions_caches()
     return _PROFILES_SWR_CACHE.invalidate()
 
 

@@ -715,6 +715,7 @@ class GatewayStartupMixin:
             ("_loop_liveness_watchdog", "stop", "stop gateway loop liveness watchdog"),
             ("_loop_floor_timer_handle", "cancel", "cancel gateway loop floor timer"),
             ("_loop_heartbeat_task", "cancel", "cancel gateway loop heartbeat task"),
+            ("_loop_lag_monitor_stop", "__call__", "stop gateway loop lag monitor"),
         ):
             guard = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -860,11 +861,20 @@ class GatewayStartupMixin:
         return await asyncio.to_thread(methods_groups.stop_hosted_room_service, timeout=timeout)
 
     def _start_loop_heartbeat_task(self) -> None:
-        """Start the loop-liveness heartbeat task (idempotent, best-effort). An asyncio task so a
-        frozen loop stops refreshing ``state/gateway.heartbeat``; cancelled with the others in stop().
+        """Start the loop-liveness heartbeat task and call_later lag monitor (idempotent, best-effort).
+        An asyncio task so a frozen loop stops refreshing ``state/gateway.heartbeat``; cancelled with
+        the others in stop().
 
         See #66892.
         """
+        with _log_suppressed(logging.DEBUG, "Failed to start gateway loop lag monitor", exc_info=True):
+            from tui_gateway.ws import install_loop_lag_monitor
+            self._loop_lag_monitor_stop = install_loop_lag_monitor(
+                asyncio.get_running_loop(),
+                logger=logger,
+                interval_s=2.0,
+                stall_threshold_s=5.0,
+            )
         with _log_suppressed(logging.DEBUG, "Failed to start gateway loop heartbeat", exc_info=True):
             _existing_hb = getattr(self, "_loop_heartbeat_task", None)
             if _existing_hb is not None and not _existing_hb.done():

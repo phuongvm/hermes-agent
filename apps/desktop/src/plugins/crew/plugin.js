@@ -3419,7 +3419,7 @@ function Splash({ api }) {
     ] }),
     /* @__PURE__ */ jsxs17("div", { className: "sp-foot", children: [
       "crew.forgecoreai.com \xB7 v",
-      "0.10.10"
+      "0.11.0"
     ] })
   ] });
 }
@@ -3784,6 +3784,12 @@ function kanbanRowSwitch(ctx) {
   return row;
 }
 var WATCH_MS = 5e3;
+function isDocumentHidden() {
+  if (typeof document === "undefined") return false;
+  if (document.visibilityState === "hidden") return true;
+  if (document.visibilityState === "prerender") return false;
+  return Boolean(document.hidden);
+}
 function watchBlocked(ctx, api) {
   const host3 = sdk3.host;
   if (!host3?.notify || typeof ctx.setInterval !== "function") return;
@@ -3801,10 +3807,17 @@ function watchBlocked(ctx, api) {
     } catch {
     }
   });
-  void tick();
-  ctx.setInterval(() => {
-    void tick();
-  }, WATCH_MS);
+  let inFlight = false;
+  const poll = () => {
+    if (inFlight || isDocumentHidden()) return;
+    inFlight = true;
+    void tick().finally(() => {
+      inFlight = false;
+    });
+  };
+  poll();
+  const stop = ctx.setInterval(poll, WATCH_MS);
+  if (typeof stop === "function" && typeof ctx.onDispose === "function") ctx.onDispose(stop);
 }
 var CARD_LINKS = "__crewCardLinks";
 var MD_BLOCK = ".aui-md, .stub-md, .md";

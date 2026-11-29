@@ -1427,18 +1427,14 @@ def _on_server_started(
     # Loop heartbeat watchdog (CF-1): a 2s call_later tick whose drift equals
     # any GIL stall, so a stalled-loop WS drop is diagnosable from the log.
     # call_later (not a task) dies with the loop — nothing to cancel.
-    _hb_interval = 2.0
-    _hb_stall_threshold = 5.0
-    _hb_loop = asyncio.get_running_loop()
+    from tui_gateway.ws import install_loop_lag_monitor
 
-    def _loop_heartbeat(expected: float) -> None:
-        now = _hb_loop.time()
-        drift = now - expected
-        if drift > _hb_stall_threshold:
-            _log.warning("event loop stalled %.1fs (GIL pressure suspected)", drift)
-        _hb_loop.call_later(_hb_interval, _loop_heartbeat, now + _hb_interval)
-
-    _hb_loop.call_later(_hb_interval, _loop_heartbeat, _hb_loop.time() + _hb_interval)
+    install_loop_lag_monitor(
+        asyncio.get_running_loop(),
+        logger=_log,
+        interval_s=2.0,
+        stall_threshold_s=5.0,
+    )
     set_startup_ready(True)
 
 

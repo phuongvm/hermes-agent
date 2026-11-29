@@ -552,6 +552,73 @@ def _owning_search_dir(skill_md: Path, all_dirs) -> Optional[Path]:
     return max(owners, key=lambda d: len(d.parts), default=None)
 
 
+def _find_archived_skill(
+    name: str, local_category_name: Optional[str], roots
+) -> Optional[tuple[Path, str, str]]:
+    """Locate a retired skill under the active local skills ``.archive/`` directory when active
+    lookup misses. Mirrors ``tools.skill_usage.restore_skill`` candidate order (exact path/name,
+    14-digit UTC collision suffix ``<name>-YYYYMMDDHHMMSS``, then frontmatter ``name:``) so
+    prefix lookalikes (``git`` vs ``git-helpers``) and support subdirectories never match."""
+    from agent.skill_utils import TIER_LOCAL, iter_skill_index_files
+    from tools.path_security import validate_within_dir
+    from tools.skill_usage import _archive_dir, read_skill_name
+
+    if skill_lookup_path_error(name):
+        return None
+    local_dir = next((Path(d) for t, d in roots if t == TIER_LOCAL), _skills_dir())
+    archive_root = (
+        _archive_dir()
+        if local_dir == get_hermes_home() / "skills"
+        else local_dir / _archive_dir().name
+    )
+    if not archive_root.is_dir():
+        return None
+
+    def _result(skill_md: Path, fallback_name: str) -> tuple[Path, str, str]:
+        base = local_dir if skill_md.is_relative_to(local_dir) else archive_root.parent
+        rel = skill_md.relative_to(base).as_posix() if skill_md.is_relative_to(base) else skill_md.as_posix()
+        return skill_md, read_skill_name(skill_md, fallback=fallback_name), rel
+
+    for rel in filter(None, (name, local_category_name)):
+        cand = archive_root / rel / "SKILL.md"
+        if (
+            cand.is_file()
+            and validate_within_dir(cand, archive_root) is None
+            and not _is_skill_support_path(cand.relative_to(archive_root), root=archive_root)
+        ):
+            return _result(cand, PurePosixPath(rel.replace("\\", "/")).name)
+    archived_mds = [
+        p for p in iter_skill_index_files(archive_root, "SKILL.md")
+        if validate_within_dir(p, archive_root) is None
+    ]
+    if not archived_mds:
+        return None
+    targets = list(dict.fromkeys(filter(None, (
+        name,
+        PurePosixPath((local_category_name or name).replace("\\", "/")).name,
+    ))))
+    for target in targets:
+        prefix = f"{target}-"
+        hit = (
+            next((p for p in archived_mds if p.parent.name == target), None)
+            or next(iter(sorted(
+                (p for p in archived_mds
+                 if p.parent.name.startswith(prefix)
+                 and len(p.parent.name) - len(prefix) == 14
+                 and p.parent.name[len(prefix):].isdigit()),
+                reverse=True,
+            )), None)
+            or next(
+                (p for p in archived_mds
+                 if read_skill_name(p, fallback=p.parent.name) == target),
+                None,
+            )
+        )
+        if hit is not None:
+            return _result(hit, target)
+    return None
+
+
 def locate_skill(name: str, local_category_name: Optional[str], roots):
     """Unique on-disk skill for *name* over ``(tier, dir)`` *roots*: cross-tier precedence
     (project > local > create_dir > external, shadowed copies logged), same-tier collision refusal,
@@ -602,6 +669,18 @@ def locate_skill(name: str, local_category_name: Optional[str], roots):
                 "`hermes skills untrust`."), None, None
     if not skill_md or not skill_md.exists():
         available = [s["name"] for s in sort_skills(find_all_skills())[:20]]
+        if archived := _find_archived_skill(name, local_category_name, roots):
+            archived_md, archived_name, archived_rel = archived
+            return _fail(
+                f"Skill '{name}' not found in active skills (archived at {archived_rel}).",
+                archived=True,
+                archived_path=str(archived_md),
+                hint=(
+                    f"Restore it with `hermes curator restore {archived_name}` if still needed, "
+                    "or remove the stale skill reference; use skills_list to see active skills."
+                ),
+                available_skills=available,
+            ), None, None
         return _fail(f"Skill '{name}' not found.", available_skills=available,
                      hint="Use skills_list to see all available skills"), None, None
     return None, skill_dir, skill_md
