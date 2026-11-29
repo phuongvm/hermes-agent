@@ -458,23 +458,28 @@ function watchRadarEvents(ctx, api, mute) {
   const notify = (ctx && ctx.host && ctx.host.notify) || (host && host.notify)
   if (typeof notify !== 'function' || typeof ctx.setInterval !== 'function') return null
   const seen = { baselined: false, events: new Set(), alerts: new Set() }
+  let inFlight = false
   const tick = async () => {
-    let board
+    if (inFlight) return
+    if (typeof document !== 'undefined' && document && document.hidden) return
+    inFlight = true
     try {
-      board = await api.board()
+      const board = await api.board()
+      const toasts = diffAlerts(board, seen) // always advance the memory, even while muted
+      if (mute.get()) return
+      for (const toast of toasts) {
+        notify({
+          id: toast.id,
+          kind: toast.kind,
+          title: toast.title,
+          message: toast.message,
+          action: { label: 'Open Radar', onClick: () => navigateTo(ctx, RADAR_ROUTE) }
+        })
+      }
     } catch (e) {
       return
-    }
-    const toasts = diffAlerts(board, seen) // always advance the memory, even while muted
-    if (mute.get()) return
-    for (const toast of toasts) {
-      notify({
-        id: toast.id,
-        kind: toast.kind,
-        title: toast.title,
-        message: toast.message,
-        action: { label: 'Open Radar', onClick: () => navigateTo(ctx, RADAR_ROUTE) }
-      })
+    } finally {
+      inFlight = false
     }
   }
   void tick()

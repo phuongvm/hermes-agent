@@ -37,18 +37,27 @@ const currentScopeKey = () => {
   return `${current.connectionId ?? ''}\n${current.profile ?? ''}`
 }
 
-let observedScopeKey = currentScopeKey()
+let scopeListenerAttached = false
+let observedScopeKey = ''
 
-$apiRequestScope.listen(() => {
-  const next = currentScopeKey()
-
-  if (next === observedScopeKey) {
+function ensureScopeListener(): void {
+  if (scopeListenerAttached) {
     return
   }
 
-  observedScopeKey = next
-  backoffByRoute.clear()
-})
+  scopeListenerAttached = true
+  observedScopeKey = currentScopeKey()
+  $apiRequestScope.listen(() => {
+    const next = currentScopeKey()
+
+    if (next === observedScopeKey) {
+      return
+    }
+
+    observedScopeKey = next
+    backoffByRoute.clear()
+  })
+}
 
 function buildRouteKey(scopeKey: string, pluginId: string, suffix: string): string {
   return `${scopeKey}\0${pluginId}\0${suffix}`
@@ -123,6 +132,7 @@ function computeBackoffDelayMs(consecutiveFailures: number): number {
 }
 
 export function resetPluginReadThrottle(): void {
+  ensureScopeListener()
   inFlightByRoute.clear()
   backoffByRoute.clear()
   observedScopeKey = currentScopeKey()
@@ -136,6 +146,7 @@ export function executePluginRead<T>(
   run: () => Promise<T>,
   opts?: PluginReadOptions
 ): Promise<T> {
+  ensureScopeListener()
   const normalizedMethod = String(method || 'GET').trim().toUpperCase()
 
   if (normalizedMethod !== 'GET') {
