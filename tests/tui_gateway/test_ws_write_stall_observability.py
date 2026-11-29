@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.waiting import async_wait_until, wait_until
 from tui_gateway import ws as ws_mod
 
 
@@ -70,27 +71,28 @@ def test_loop_lag_unmonitored_snapshot_and_live_stall_warning(caplog: pytest.Log
 
         def _block_loop() -> None:
             stall_entered.set()
-            time.sleep(0.25)
-            release_stall.set()
+            release_stall.wait(timeout=2.0)
 
         loop.call_soon_threadsafe(_block_loop)
         assert stall_entered.wait(timeout=2.0)
 
-        # Poll from off-loop thread while loop is blocked >= 0.12s
-        time.sleep(0.14)
+        # Wait on condition (not wall-clock sleep) until live tick age exceeds threshold + interval
+        wait_until(
+            lambda: (ws_mod.get_loop_lag_snapshot(loop)["loop_tick_age_s"] or 0.0) >= 0.16,
+            timeout=2.0,
+            what="loop_tick_age_s >= 0.16 while event loop is stalled",
+        )
         mid_snap = ws_mod.get_loop_lag_snapshot(loop)
         assert mid_snap["monitored"] is True
         assert mid_snap["loop_tick_age_s"] is not None
         assert mid_snap["loop_tick_age_s"] >= 0.1
 
-        assert release_stall.wait(timeout=2.0)
-        # Allow the overdue call_later callback to fire on the resumed loop
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            after_snap = ws_mod.get_loop_lag_snapshot(loop)
-            if after_snap["stall_count"] >= 1:
-                break
-            time.sleep(0.01)
+        release_stall.set()
+        wait_until(
+            lambda: ws_mod.get_loop_lag_snapshot(loop)["stall_count"] >= 1,
+            timeout=2.0,
+            what="overdue call_later stall tick to fire",
+        )
 
         after_snap = ws_mod.get_loop_lag_snapshot(loop)
         assert after_snap["stall_count"] >= 1
@@ -227,12 +229,8 @@ def _stop_background_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thr
 
 
 def _wait_until(pred, timeout: float = 2.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(0.005)
-    return bool(pred())
+    wait_until(pred, timeout=timeout)
+    return True
 
 
 def test_stall_stage_loop_queued_and_secret_non_leakage(
@@ -254,10 +252,7 @@ def test_stall_stage_loop_queued_and_secret_non_leakage(
     loop, loop_thread = _start_background_loop("ws-loop-queued")
     stop_lag = None
     try:
-        stop_lag = asyncio.run_coroutine_threadsafe(
-            asyncio.coroutine(lambda: None)() if False else _coro_install_lag(loop),
-            loop,
-        ).result(timeout=2.0)
+        stop_lag = asyncio.run_coroutine_threadsafe(_coro_install_lag(loop), loop).result(timeout=2.0)
         transport = ws_mod.WSTransport(_FastWS(), loop, peer="127.0.0.1:53849")
 
         block_entered = threading.Event()
@@ -269,7 +264,11 @@ def test_stall_stage_loop_queued_and_secret_non_leakage(
 
         loop.call_soon_threadsafe(_freeze_loop)
         assert block_entered.wait(timeout=2.0)
-        time.sleep(0.06)  # ensure loop_tick_age_s accumulates
+        wait_until(
+            lambda: (ws_mod.get_loop_lag_snapshot(loop)["loop_tick_age_s"] or 0.0) >= 0.02,
+            timeout=2.0,
+            what="loop_tick_age_s >= 0.02 while loop is frozen",
+        )
 
         write_result: list[bool] = []
 
@@ -509,7 +508,7 @@ def test_drain_telemetry_post_stall_failure_and_closed_outcomes(
     caplog.clear()
     loop_c, thread_c = _start_background_loop("ws-cancel-after-stall")
     try:
-        import agent.async_utils as async_utils
+        from agent import async_utils
 
         captured_c: list = []
         orig_sched_c = async_utils.safe_schedule_threadsafe
@@ -559,7 +558,7 @@ def test_diagnostics_ring_buffer_bounded_at_32_and_handle_ws_summary(
 
     class _SlightlySlowWS:
         async def send_text(self, payload: str) -> None:
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.02)  # health: allow HX013 -- simulated slow socket send exceeding _WS_WRITE_TIMEOUT_S
 
     try:
         transport = ws_mod.WSTransport(_SlightlySlowWS(), loop, peer="127.0.0.1:9003")
@@ -580,10 +579,15 @@ def test_diagnostics_ring_buffer_bounded_at_32_and_handle_ws_summary(
     # Verify handle_ws `ws closed` disconnect summary carries slow_writes / drained_after_stall / failed_after_stall / dropped_best_effort
     caplog.clear()
     inbound = iter([json.dumps({"jsonrpc": "2.0", "id": "slow-1", "method": "probe.slow", "params": {}})])
+    ev_slow_release: asyncio.Event | None = None
+    ev_slow_drained: asyncio.Event | None = None
+
     def _probe_slow_handler(rid: object, _params: dict) -> dict:
         t = server.current_transport()
         assert t is not None
         t.write({"jsonrpc": "2.0", "method": "event", "params": {"type": "tool.start", "id": "ev-slow"}})
+        assert ev_slow_release is not None
+        t._loop.call_soon_threadsafe(ev_slow_release.set)
         return {"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}
 
     monkeypatch.setitem(server._methods, "probe.slow", _probe_slow_handler)
@@ -592,17 +596,27 @@ def test_diagnostics_ring_buffer_bounded_at_32_and_handle_ws_summary(
         client = type("Client", (), {"host": "127.0.0.1", "port": 53849})()
 
         async def accept(self) -> None:
-            pass
+            nonlocal ev_slow_release, ev_slow_drained
+            ev_slow_release = asyncio.Event()
+            ev_slow_drained = asyncio.Event()
 
         async def send_text(self, line: str) -> None:
             if '"ev-slow"' in line:
-                await asyncio.sleep(0.025)
+                assert ev_slow_release is not None and ev_slow_drained is not None
+                await asyncio.wait_for(ev_slow_release.wait(), timeout=2.0)
+                ev_slow_drained.set()
 
         async def receive_text(self) -> str:
             try:
                 return next(inbound)
             except StopIteration:
-                await asyncio.sleep(0.05)
+                assert ev_slow_drained is not None
+                await asyncio.wait_for(ev_slow_drained.wait(), timeout=2.0)
+                await async_wait_until(
+                    lambda: any("ws write drained after stall" in r.getMessage() for r in caplog.records),
+                    timeout=2.0,
+                    what="post-stall drain callback before disconnect",
+                )
                 raise ws_mod._WebSocketDisconnect()
 
         async def close(self, **_kw: object) -> None:
@@ -770,7 +784,7 @@ def test_release_once_only_on_pre_start_cancellation_and_closed_loop(
 
         # Cancel all pending tasks on the loop before they can step by scheduling a task-canceller
         # ahead of or during loop wake, AND test concurrent.futures.Future.cancel() directly:
-        import agent.async_utils as async_utils
+        from agent import async_utils
         captured_futs: list = []
         orig_sched = async_utils.safe_schedule_threadsafe
 

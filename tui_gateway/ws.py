@@ -159,15 +159,15 @@ class _LoopLagMonitor:
     """
 
     __slots__ = (
-        "loop_ref",
-        "logger",
         "interval_s",
-        "stall_threshold_s",
-        "last_tick_at",
         "last_lag_s",
+        "last_stall_at",
+        "last_tick_at",
+        "logger",
+        "loop_ref",
         "max_lag_s",
         "stall_count",
-        "last_stall_at",
+        "stall_threshold_s",
         "stopped",
     )
 
@@ -198,7 +198,7 @@ class _LoopLagMonitor:
     @staticmethod
     def _set_handle(loop: asyncio.AbstractEventLoop, handle: asyncio.TimerHandle | None) -> None:
         with contextlib.suppress(AttributeError):
-            setattr(loop, "_hermes_loop_lag_handle", handle)
+            loop._hermes_loop_lag_handle = handle  # type: ignore[attr-defined]
 
     def _arm_initial(self) -> None:
         if self.stopped:
@@ -234,8 +234,7 @@ class _LoopLagMonitor:
         with _loop_lag_lock:
             self.last_tick_at = now
             self.last_lag_s = drift
-            if drift > self.max_lag_s:
-                self.max_lag_s = drift
+            self.max_lag_s = max(self.max_lag_s, drift)
             if stalled:
                 self.stall_count += 1
                 self.last_stall_at = now
@@ -373,20 +372,20 @@ class _WriteBatchTrace:
     """Lifecycle and 3-stage stall trace for one outbound WebSocket send batch."""
 
     __slots__ = (
-        "method",
-        "event_type",
-        "req_id",
-        "caller_thread",
-        "batch_len",
         "batch_bytes",
+        "batch_len",
         "best_effort",
+        "caller_thread",
         "enqueued_at",
         "entered_loop_at",
-        "lock_acquired_at",
-        "finished_at",
-        "outcome",
         "error_type",
+        "event_type",
+        "finished_at",
+        "lock_acquired_at",
+        "method",
+        "outcome",
         "released",
+        "req_id",
         "stall_stage_at_timeout",
     )
 
@@ -515,6 +514,7 @@ class WSTransport:
         self._recent_stalls: collections.deque[_WriteBatchTrace] = collections.deque(
             maxlen=_WS_RECENT_STALL_TRACES_MAX,
         )
+        self._in_flight_tasks: set[asyncio.Task[None]] = set()
         # Socket writes need an async boundary: several batches can queue on the loop during a stall.
         self._send_lock = asyncio.Lock()
         self._abort_requested = False
@@ -567,10 +567,67 @@ class WSTransport:
 
     def _finalize_detached_write(self, fut_or_task: Any, trace: _WriteBatchTrace) -> None:
         """Done-callback for fire-and-forget tasks/futures: guarantee once-only release and reap exceptions."""
+        if isinstance(fut_or_task, asyncio.Task):
+            self._in_flight_tasks.discard(fut_or_task)
         self._release_in_flight(trace)
         if not fut_or_task.cancelled():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+            with contextlib.suppress(asyncio.CancelledError, concurrent.futures.CancelledError, Exception):
                 fut_or_task.exception()
+
+    def _schedule_on_loop_task(self, batch: list[str], trace: _WriteBatchTrace) -> bool:
+        """Create and retain an on-loop ``_safe_send_many`` task, releasing *trace* cleanly if closed."""
+        coro = self._safe_send_many(batch, trace=trace)
+        try:
+            task = self._loop.create_task(coro)
+        except RuntimeError:
+            coro.close()
+            self._release_in_flight(trace)
+            return False
+        self._in_flight_tasks.add(task)
+        task.add_done_callback(lambda t, tr=trace: self._finalize_detached_write(t, tr))
+        return True
+
+    def _enqueue_batch_locked(
+        self,
+        line: str,
+        obj: dict,
+        *,
+        best_effort: bool,
+        on_loop: bool,
+    ) -> tuple[str, _WriteBatchTrace, concurrent.futures.Future | None, tuple[int, int] | None]:
+        """Acquire in-flight budget and schedule ``_safe_send_many`` under ``self._token_lock``."""
+        from agent.async_utils import safe_schedule_threadsafe
+        method, event_type, req_id = _describe_ws_frame(obj)
+        candidate_len = len(self._pending_tokens) + 1
+        candidate_bytes = sum(_utf8_byte_len(item) for item in self._pending_tokens) + _utf8_byte_len(line)
+        trace = _WriteBatchTrace(
+            method=method,
+            event_type=event_type,
+            req_id=req_id,
+            caller_thread=threading.current_thread().name,
+            batch_len=candidate_len,
+            batch_bytes=candidate_bytes,
+            best_effort=best_effort,
+        )
+        decision, cur_batches, cur_bytes = self._try_acquire_in_flight(trace, best_effort=best_effort)
+        if decision != "ok":
+            if decision == "abort_backpressure":
+                self._closed = True
+                self._pending_tokens.clear()
+            return (decision, trace, None, (cur_batches, cur_bytes))
+        self._pending_tokens.append(line)
+        batch, self._pending_tokens = self._pending_tokens, []
+        if on_loop:
+            if not self._schedule_on_loop_task(batch, trace):
+                self._closed = True
+                return ("schedule_failed", trace, None, None)
+            return ("scheduled_on_loop", trace, None, None)
+        fut = safe_schedule_threadsafe(self._safe_send_many(batch, trace=trace), self._loop)
+        if fut is None:
+            self._release_in_flight(trace)
+            self._closed = True
+            return ("schedule_failed", trace, None, None)
+        return ("scheduled_off_loop", trace, fut, None)
 
     def _on_post_stall_done(self, fut: concurrent.futures.Future, trace: _WriteBatchTrace) -> None:
         """Completion callback attached ONLY when an off-loop ``write()`` timed out."""
@@ -587,8 +644,6 @@ class WSTransport:
                 if trace.outcome is None:
                     trace.outcome = "cancelled"
                     trace.error_type = "CancelledError"
-            except Exception as exc:  # pragma: no cover - defensive future error read
-                fut_exc = exc
         if fut_exc is not None:
             trace.outcome = "failed"
             trace.error_type = type(fut_exc).__name__
@@ -627,8 +682,7 @@ class WSTransport:
                 self._drained_after_stall += 1
             else:
                 self._failed_after_stall += 1
-            if total_ms > self._max_drain_ms:
-                self._max_drain_ms = total_ms
+            self._max_drain_ms = max(self._max_drain_ms, total_ms)
 
     def write_diagnostics(self) -> dict[str, Any]:
         """Return a defensive JSON-serializable snapshot of transport write health and recent stalls."""
@@ -667,47 +721,17 @@ class WSTransport:
         # Non-streaming frame: append behind any buffered tokens and flush the whole batch NOW so it
         # can never overtake them. The send is scheduled INSIDE the lock so wire order matches buffer
         # order even if the coalesce timer fires on the loop at the same moment.
-        from agent.async_utils import safe_schedule_threadsafe
-        method, event_type, req_id = _describe_ws_frame(obj)
-        caller_thread = threading.current_thread().name
-        aborted_snapshot: tuple[int, int] | None = None
         with self._token_lock:
             if self._closed:
                 return False
-            candidate_len = len(self._pending_tokens) + 1
-            candidate_bytes = sum(_utf8_byte_len(item) for item in self._pending_tokens) + _utf8_byte_len(line)
-            trace = _WriteBatchTrace(
-                method=method,
-                event_type=event_type,
-                req_id=req_id,
-                caller_thread=caller_thread,
-                batch_len=candidate_len,
-                batch_bytes=candidate_bytes,
-                best_effort=False,
+            status, trace, fut, aborted_snapshot = self._enqueue_batch_locked(
+                line, obj, best_effort=False, on_loop=on_loop,
             )
-            decision, cur_batches, cur_bytes = self._try_acquire_in_flight(trace, best_effort=False)
-            if decision == "abort_backpressure":
-                self._closed = True
-                self._pending_tokens.clear()
-                aborted_snapshot = (cur_batches, cur_bytes)
-            else:
-                self._pending_tokens.append(line)
-                batch, self._pending_tokens = self._pending_tokens, []
-                if on_loop:
-                    try:
-                        task = self._loop.create_task(self._safe_send_many(batch, trace=trace))
-                    except Exception:
-                        self._release_in_flight(trace)
-                        self._closed = True
-                        return False
-                    task.add_done_callback(lambda t, tr=trace: self._finalize_detached_write(t, tr))
-                    return True
-                fut = safe_schedule_threadsafe(self._safe_send_many(batch, trace=trace), self._loop)
-                if fut is None:
-                    self._release_in_flight(trace)
-                    self._closed = True
-                    return False
-        if aborted_snapshot is not None:
+            if status == "schedule_failed":
+                return False
+            if status == "scheduled_on_loop":
+                return True
+        if status == "abort_backpressure" and aborted_snapshot is not None:
             _log.warning(
                 "ws write backpressure cap exceeded peer=%s method=%s event_type=%s req_id=%s "
                 "batch_len=%d batch_bytes=%d in_flight_batches=%d in_flight_bytes=%d — aborting with 1011",
@@ -716,6 +740,7 @@ class WSTransport:
             )
             self.abort()
             return False
+        assert fut is not None
         try:
             fut.result(timeout=_WS_WRITE_TIMEOUT_S)
             return not self._closed
@@ -761,46 +786,19 @@ class WSTransport:
             return False
         line = serialize_frame(obj, self._peer, _log)
         on_loop = self._on_loop()
-        from agent.async_utils import safe_schedule_threadsafe
-        method, event_type, req_id = _describe_ws_frame(obj)
-        caller_thread = threading.current_thread().name
-        dropped_snapshot: tuple[int, int] | None = None
         with self._token_lock:
             if self._closed:
                 return False
-            candidate_len = len(self._pending_tokens) + 1
-            candidate_bytes = sum(_utf8_byte_len(item) for item in self._pending_tokens) + _utf8_byte_len(line)
-            trace = _WriteBatchTrace(
-                method=method,
-                event_type=event_type,
-                req_id=req_id,
-                caller_thread=caller_thread,
-                batch_len=candidate_len,
-                batch_bytes=candidate_bytes,
-                best_effort=True,
+            status, trace, fut, dropped_snapshot = self._enqueue_batch_locked(
+                line, obj, best_effort=True, on_loop=on_loop,
             )
-            decision, cur_batches, cur_bytes = self._try_acquire_in_flight(trace, best_effort=True)
-            if decision == "drop_best_effort":
-                dropped_snapshot = (cur_batches, cur_bytes)
-            else:
-                self._pending_tokens.append(line)
-                batch, self._pending_tokens = self._pending_tokens, []
-                if on_loop:
-                    try:
-                        task = self._loop.create_task(self._safe_send_many(batch, trace=trace))
-                    except Exception:
-                        self._release_in_flight(trace)
-                        self._closed = True
-                        return False
-                    task.add_done_callback(lambda t, tr=trace: self._finalize_detached_write(t, tr))
-                    return not self._closed
-                fut = safe_schedule_threadsafe(self._safe_send_many(batch, trace=trace), self._loop)
-                if fut is None:
-                    self._release_in_flight(trace)
-                    self._closed = True
-                    return False
+            if status == "schedule_failed":
+                return False
+            if status == "scheduled_on_loop":
+                return not self._closed
+            if status == "scheduled_off_loop" and fut is not None:
                 fut.add_done_callback(lambda f, tr=trace: self._finalize_detached_write(f, tr))
-        if dropped_snapshot is not None:
+        if status == "drop_best_effort" and dropped_snapshot is not None:
             _log.debug(
                 "ws best-effort write dropped (backpressure) peer=%s method=%s event_type=%s "
                 "in_flight_batches=%d in_flight_bytes=%d",
@@ -832,12 +830,7 @@ class WSTransport:
                     best_effort=False,
                 )
                 self._acquire_in_flight_unbounded(trace)
-                try:
-                    task = self._loop.create_task(self._safe_send_many(batch, trace=trace))
-                except Exception:
-                    self._release_in_flight(trace)
-                    return
-                task.add_done_callback(lambda t, tr=trace: self._finalize_detached_write(t, tr))
+                self._schedule_on_loop_task(batch, trace)
 
     @property
     def closed(self) -> bool:
