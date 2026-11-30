@@ -2,6 +2,7 @@
 
 
 import json
+import sqlite3
 import threading
 from collections import OrderedDict
 
@@ -84,6 +85,31 @@ def local_conversation_ids(conn, session_id):
     return list(dict.fromkeys([owner, *(sid for sid in lineage if isinstance(sid, str))]))
 
 
+def _local_lineage_rows(conn):
+    """Multi-segment local policy receipts. Literal ``GLOB 'gateway.local_policy.v1:*'`` lets SQLite
+    prove the ``idx_state_meta_local_lineage`` partial-index predicate at prepare time (a bound ``?``
+    cannot, scanning every single-segment receipt blob instead); ``INDEXED BY`` keeps that choice
+    under stale ``sqlite_stat1``, and a read-only pre-index store falls back to the unpinned scan."""
+    if POLICY_PREFIX != 'gateway.local_policy.v1:':
+        return conn.execute(
+            "SELECT value FROM state_meta WHERE key GLOB ? AND json_valid(value) "
+            "AND json_array_length(value, '$.lineage') > 1",
+            (POLICY_PREFIX + '*',),
+        ).fetchall()
+    predicate = (
+        "WHERE key GLOB 'gateway.local_policy.v1:*' AND json_valid(value) "
+        "AND json_array_length(value, '$.lineage') > 1"
+    )
+    try:
+        return conn.execute(
+            "SELECT value FROM state_meta INDEXED BY idx_state_meta_local_lineage " + predicate
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if 'no such index' not in str(exc).lower():
+            raise
+        return conn.execute("SELECT value FROM state_meta " + predicate).fetchall()
+
+
 def local_lineage_index(conn):
     """``(superseded, heads)`` for listing a local conversation as one row, as
     ``acp_adapter.catalog`` does: a canonical reset keeps the creation id as the owner and moves the
@@ -92,8 +118,7 @@ def local_lineage_index(conn):
     reset segment to ``(owner, lineage)`` for the row that represents the conversation. A delete
     of that row removes the whole lineage (``hermes_state_mutation_guards.delete_targets``)."""
     superseded, heads = set(), {}
-    rows = conn.execute("SELECT value FROM state_meta WHERE key GLOB ? AND json_valid(value) "
-                        "AND json_array_length(value, '$.lineage') > 1", (POLICY_PREFIX + '*',)).fetchall()
+    rows = _local_lineage_rows(conn)
     for (raw,) in rows:
         receipt = json.loads(raw)
         owner, lineage = receipt.get('session_id'), receipt.get('lineage')

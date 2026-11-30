@@ -597,6 +597,15 @@ CREATE INDEX IF NOT EXISTS idx_sessions_effective_activity
 CREATE INDEX IF NOT EXISTS idx_sessions_local_created_started
     ON sessions(created_source, started_at DESC)
     WHERE source = 'local';
+-- Multi-segment local reset lineages are rare, while single-segment gateway.local_policy.v1:*
+-- receipts can total hundreds of MB of request_json blobs. Indexing only multi-segment keys
+-- keeps local_lineage_index() off the main state_meta overflow pages; lives here rather than
+-- SCHEMA_SQL so browse-time additive catch-up never builds it inside its short read budget.
+CREATE INDEX IF NOT EXISTS idx_state_meta_local_lineage
+    ON state_meta(key)
+    WHERE key GLOB 'gateway.local_policy.v1:*'
+      AND json_valid(value)
+      AND json_array_length(value, '$.lineage') > 1;
 """
 
 
