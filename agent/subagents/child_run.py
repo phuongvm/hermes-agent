@@ -1050,7 +1050,7 @@ class _ChildRun:
         via a Future done-callback (``close_deferred=True``) — closing here would race its still-unwinding finally
         path.
         """
-        from tools.daemon_pool import DaemonThreadPoolExecutor
+        from agent.daemon_pool import DaemonThreadPoolExecutor
         child, task_index = self.child, self.task_index
         child_timeout = _get_child_timeout()
         raw_slice_timeout = getattr(child, "_delegate_timeout_s", None)
@@ -1349,10 +1349,10 @@ class _ChildRun:
 
         # Restore the parent's tool names so the process-global is correct for
         # any subsequent execute_code calls or other consumers.
-        import model_tools
+        from tools import schemas as tool_schemas
         saved_tool_names = getattr(child, "_delegate_saved_tool_names", None)
         if isinstance(saved_tool_names, list):
-            model_tools._last_resolved_tool_names = list(saved_tool_names)
+            tool_schemas._last_resolved_tool_names = list(saved_tool_names)
 
         _detach_child(self.parent_agent, child)
 
