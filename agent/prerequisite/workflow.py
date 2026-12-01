@@ -259,7 +259,7 @@ def retire_proposal_turn() -> None:
 
 
 def _child_targets_planning_home(task_id: str, planning_home: str) -> bool:
-    from tools.terminal_scope import TerminalPolicyUnavailable, terminal_env
+    from terminal_backends.terminal_scope import TerminalPolicyUnavailable, terminal_env
     from tools.terminal_tool import get_session_cwd
 
     if not task_id:

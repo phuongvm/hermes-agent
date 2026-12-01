@@ -64,7 +64,7 @@ def wac():
 
 
 def _stage(payload, summary="demo"):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     return wa.stage_write(wa.SKILLS, payload, summary=summary, origin="foreground")
 
@@ -334,7 +334,7 @@ def test_effective_status_is_a_valid_governance_enum(wac):
 
 
 def test_memory_subsystem_is_not_gated(home, wac, monkeypatch):
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     calls = []
     _install_eval(monkeypatch, wac, lambda d: calls.append(d))
@@ -408,7 +408,7 @@ def test_real_layer0_gate_blocks_overlong_description_and_admits_valid_skill(hom
     assert res["layer0_verdict"]["passed"] is False and res["layer0_verdict"]["effective_desc_length"] > 60
     assert _snapshot(home, bad) == before
 
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     wa.discard_pending(wa.SKILLS, bad["id"])
     good = _stage(_create_payload(GOOD_SKILL))

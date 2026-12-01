@@ -106,7 +106,7 @@ def test_import_origin_resolves_inside_this_checkout() -> None:
     import tools.skill_manager_batch as smb
     import tools.skill_manager_guards as smg
     import tools.skill_manager_tool as smt
-    import tools.write_approval as wa
+    import approval.write_approval as wa
 
     for mod in (su, br, smg, smb, smt, wa):
         mod_path = Path(mod.__file__).resolve()
@@ -120,7 +120,7 @@ def test_read_only_dirs_preserve_create_dir_writability_and_external_ownership(
 ) -> None:
     from agent import skill_utils as su
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     ws_skill = _make_skill(admission_env["create_dir"], "workspace-owned")
     ro_skill = _make_skill(admission_env["ro_dir"], "mattpocock-tdd")
@@ -167,7 +167,7 @@ def test_read_only_external_blocks_all_background_review_mutations_including_lin
     admission_env: dict[str, Path],
 ) -> None:
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     ro_skill = _make_skill(admission_env["ro_dir"], "code-review")
     (ro_skill / "references").mkdir(exist_ok=True)
@@ -231,7 +231,7 @@ def test_read_only_external_allows_foreground_edits(
     admission_env: dict[str, Path],
 ) -> None:
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     _make_skill(admission_env["ro_dir"], "code-review")
 
@@ -269,7 +269,7 @@ def test_delete_preflight_refuses_bare_autonomous_delete_before_staging(
     use_batch_shape: bool,
 ) -> None:
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     _make_curator_managed_local_skill(admission_env["local_dir"], "curator-alpha")
 
@@ -301,7 +301,7 @@ def test_delete_preflight_refuses_missing_or_self_umbrella_before_staging(
     use_batch_shape: bool,
 ) -> None:
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     _make_curator_managed_local_skill(admission_env["local_dir"], "curator-alpha")
 
@@ -339,7 +339,7 @@ def test_delete_preflight_stages_valid_umbrella_consolidation_and_keeps_foregrou
     admission_env: dict[str, Path],
 ) -> None:
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     _make_curator_managed_local_skill(admission_env["local_dir"], "curator-alpha")
     _make_curator_managed_local_skill(admission_env["local_dir"], "curator-beta")
@@ -378,7 +378,7 @@ def test_delete_preflight_stages_valid_umbrella_consolidation_and_keeps_foregrou
 def test_pending_skill_targets_and_duplicate_lookup_cover_flat_and_batch_records(
     admission_env: dict[str, Path],
 ) -> None:
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     r1 = wa.stage_write(
         wa.SKILLS,
@@ -413,7 +413,7 @@ def test_cross_skill_background_review_batch_splits_into_per_target_records(
     admission_env: dict[str, Path],
 ) -> None:
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     _make_skill(admission_env["local_dir"], "alpha", "Alpha step 1.")
     _make_skill(admission_env["local_dir"], "beta", "Beta step 1.")
@@ -474,7 +474,7 @@ def test_single_skill_and_foreground_cross_skill_batches_stage_as_single_record(
     admission_env: dict[str, Path],
 ) -> None:
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     with _as_background_review():
         single = json.loads(
@@ -521,7 +521,7 @@ def test_duplicate_pending_fence_blocks_single_target_background_review_and_allo
 ) -> None:
     from utils import atomic_json_write
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     _make_skill(admission_env["create_dir"], "openspec-apply-change")
     atomic_json_write(
@@ -591,7 +591,7 @@ def test_split_cross_skill_batch_skips_duplicate_targets_and_fails_when_all_dupl
 ) -> None:
     from utils import atomic_json_write
     from tools import skill_manager_tool as smt
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     _make_skill(admission_env["local_dir"], "alpha")
     _make_skill(admission_env["local_dir"], "beta")
@@ -659,7 +659,7 @@ def test_review_prompts_and_spawned_advisory_align_with_admission_guards(
     from types import SimpleNamespace
 
     import agent.background_review as br
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     for base_prompt in (br._SKILL_REVIEW_PROMPT, br._COMBINED_REVIEW_PROMPT):
         assert "read_only_dirs" in base_prompt

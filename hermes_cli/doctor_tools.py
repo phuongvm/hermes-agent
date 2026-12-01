@@ -14,7 +14,7 @@ from hermes_cli.doctor_report import Finding, _fail_and_issue, check_bool, check
 from hermes_cli.vercel_auth import describe_vercel_auth
 from hermes_constants import is_termux as _is_termux
 from hermes_platform.resolver.git import inspect_git
-from tools.environments.docker import docker_runtime_name, docker_runtime_start_hint, find_docker
+from terminal_backends.docker import docker_runtime_name, docker_runtime_start_hint, find_docker
 
 
 def _safe_which(cmd: str) -> str | None:
@@ -274,7 +274,7 @@ def _check_daytona_backend(issues: list[str]) -> None:
 
 
 def _check_vercel_backend(issues: list[str]) -> None:
-    from tools.terminal_tool_backends import _SUPPORTED_VERCEL_RUNTIMES
+    from terminal_backends.backends import _SUPPORTED_VERCEL_RUNTIMES
     runtime = os.getenv("TERMINAL_VERCEL_RUNTIME", "node24").strip() or "node24"
     supported = ", ".join(_SUPPORTED_VERCEL_RUNTIMES)
     _require(runtime in _SUPPORTED_VERCEL_RUNTIMES, ("Vercel runtime", f"({runtime})"),
@@ -377,7 +377,7 @@ def _check_chromium(should_fix: bool) -> None:
 def _check_lightpanda() -> None:
     """Lightpanda engine (browser.engine); browser_exec spawns ``lightpanda serve`` itself."""
     try:
-        from tools.browser_lightpanda import (
+        from browser.lightpanda import (
             LIGHTPANDA_INSTALL_HINT, find_lightpanda_binary, lightpanda_engine_status, using_lightpanda_engine)
     except ImportError:  # a broken browser module is surfaced by the tool-availability rows
         return

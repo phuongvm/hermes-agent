@@ -40,8 +40,8 @@ from persistence.conversation.messages import ConversationRequest, NewMessage, T
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import Persistence, close_stores_under, open_persistence, profile_scope
 from tests.waiting import wait_until
-from tools.process_registry import process_registry
-from tools.process_registry_awaiting import release as release_awaiting, take_ready
+from terminal_backends.process_registry import process_registry
+from agent.completion_notices.awaiting import release as release_awaiting, take_ready
 from tui_gateway import server
 
 _HANDOFF_API_KEY = "test-handoff-api-key-0123456789"

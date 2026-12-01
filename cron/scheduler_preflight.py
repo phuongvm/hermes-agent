@@ -14,6 +14,7 @@ import logging
 import os
 from typing import Optional
 
+from cron import inbox as _inbox
 from cron.env_settings import cron_env_setting
 
 # Log-record parity with the origin module.
@@ -366,6 +367,8 @@ def _preflight_check_delivery(job: dict) -> Optional[str]:
                 continue
             if _delivery.parse_room_deliver_token(part) is not None:
                 continue  # Group Chat posts write the room store directly; no adapter needed.
+            if _inbox.is_inbox_token(part):
+                continue  # Filing marks the run's own session row; no adapter needed.
             for token in _delivery._expand_routing_tokens(part):
                 # A dry run of delivery: the same resolver names the install exactly when delivery would.
                 target, error = _delivery.resolve_cron_destination(job, token, from_broadcast=part.lower() in _delivery._ROUTING_TOKENS)
@@ -470,7 +473,7 @@ def _empty_requested_mcp_toolsets(job: dict, cfg: dict) -> Optional[str]:
         return None
     from hermes_cli.tools_config import enabled_mcp_server_names
     from toolsets import resolve_toolset
-    from tools.mcp_tool_discovery import mcp_server_reconnecting
+    from tools.mcp.discovery import mcp_server_reconnecting
     missing = [name for name in requested
                if name in enabled_mcp_server_names(cfg) and not resolve_toolset(name)]
     # A server that worked in this process and is parked/self-probing after a network blip
@@ -505,6 +508,29 @@ def _empty_requested_mcp_toolsets(job: dict, cfg: dict) -> Optional[str]:
         "the check re-runs on every dispatch and the job resumes once the server reconnects. "
         "If the name is wrong or belongs to another profile, fix the server or remove it from "
         "the job's toolsets.")
+
+
+def prepare_no_agent_delivery(job: dict, job_id: str) -> None:
+    """Get a no_agent job's delivery ready before its script runs.
+
+    Loads the profile ``.env`` so auto-delivery can resolve ``*_HOME_CHANNEL`` (the agent path's
+    per-run dotenv reload never runs for no_agent jobs; existing values win), then dry-runs the
+    destination resolver the way agent preflight does. That dry run discovers plugins and loads the
+    target-resolution code now, on the tree this process booted on: left for after the script, a
+    run spanning an in-place ``hermes update`` imported it from the new tree and the finished run
+    was recorded as ``delivery_failed`` with an ImportError. Its verdict is ignored: no_agent jobs
+    are not gated by preflight.
+    """
+    try:
+        from hermes_cli.env_loader import load_hermes_dotenv
+
+        load_hermes_dotenv(hermes_home=_sched._get_hermes_home())
+    except Exception:
+        logger.debug("Job '%s': no_agent .env reload failed", job_id, exc_info=True)
+    try:
+        _preflight_check_delivery(job)
+    except Exception:
+        logger.debug("Job '%s': no_agent delivery dry run failed", job_id, exc_info=True)
 
 
 def _preflight_job_config(job: dict, cfg: dict) -> Optional[str]:

@@ -442,8 +442,8 @@ def capture_verified_pin(
 
 def _ensure_local_host_backend(task_id: str | None) -> None:
     try:
-        from tools import file_tools_paths
-        from tools.environments import sandbox_scope
+        from terminal_backends import workspace_paths as file_tools_paths
+        from terminal_backends import hosted_scope as sandbox_scope
     except ImportError as exc:
         raise BoundedReadError(
             "unsupported_backend",

@@ -108,7 +108,7 @@ def test_db_only_continue_uses_legacy_guard(paired_progress, tmp_path):
     import json
     from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel, _spawn
     from tests.tools.test_delegate_resumable import _forget_process_state
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     system, manager = paired_progress
     model = _ScriptedModel(first_complete=False)

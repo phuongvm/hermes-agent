@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import List, Optional
 
-from tools import write_approval as wa
+from approval import write_approval as wa
 
 
 GOVERNANCE_VERDICTS = frozenset({"APPROVE", "REJECT", "CONSOLIDATE", "REVISE", "NOT_EVALUATED"})

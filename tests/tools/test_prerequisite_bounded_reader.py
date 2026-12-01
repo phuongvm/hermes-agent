@@ -676,8 +676,8 @@ def test_changed_parameters_and_revocation_before_and_in_flight(env_fixture):
 
 
 def test_tenant_sandbox_and_remote_backend_rejected_without_fallback(env_fixture, monkeypatch):
-    from tools import file_tools_paths
-    from tools.environments import sandbox_scope
+    from terminal_backends import workspace_paths as file_tools_paths
+    from terminal_backends import hosted_scope as sandbox_scope
 
     target = env_fixture.target
     args = {"path": str(target), "offset": 1, "limit": 10}
@@ -713,7 +713,7 @@ def test_tenant_sandbox_and_remote_backend_rejected_without_fallback(env_fixture
     real_import = builtins.__import__
 
     def block_backend_import(name, *a, **kw):
-        if name in {"tools.file_tools_paths", "tools.environments"}:
+        if name in {"terminal_backends", "terminal_backends.workspace_paths", "terminal_backends.hosted_scope"}:
             raise ImportError("missing host backend module")
         return real_import(name, *a, **kw)
 

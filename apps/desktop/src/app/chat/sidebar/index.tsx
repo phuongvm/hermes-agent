@@ -22,7 +22,7 @@ import { cn } from '@/lib/utils'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $activeConnectionId } from '@/store/connections'
 import { $cronJobs } from '@/store/cron'
-import { $interfaceMode, $showsAdvancedChrome, shownInMode } from '@/store/interface-mode'
+import { $interfaceMode, $showsAdvancedChrome } from '@/store/interface-mode'
 import { $bindings } from '@/store/keybinds'
 import {
   $dismissedAutoProjectIds,
@@ -72,7 +72,7 @@ import {
   type AgentProfileRoute,
   ALL_PROFILES,
   messagingTotalsKey,
-  normalizeProfileKey,
+  normalizeProfileKey
 } from '@/store/profile'
 import { $profileRailVisible } from '@/store/profile-rail-prefs'
 import { $projectScope, ALL_PROJECTS, exitProjectScope } from '@/store/project-scope'
@@ -123,15 +123,11 @@ import { $workingSessionIds } from '@/store/session-states'
 import { ackAllSessionsRead } from '@/store/session-unread'
 import { markSessionUnread } from '@/store/session-unread-remote'
 import { $archivedSessions, loadArchivedSessions } from '@/store/sidebar-archive'
-import { applySidebarNavPrefs, SIDEBAR_NAV_PREFS_AREA } from '@/store/sidebar-nav'
+import { SIDEBAR_NAV_PREFS_AREA } from '@/store/sidebar-nav'
 import { $sidebarSessionRankIds } from '@/store/sidebar-sort'
 
 import {
   type AppView,
-  ARTIFACTS_ROUTE,
-  CAPABILITIES_ROUTE,
-  CRON_ROUTE,
-  MESSAGING_ROUTE,
   SETTINGS_ROUTE,
   SIDEBAR_NAV_AREA,
   type SidebarNavContribution,
@@ -145,6 +141,7 @@ import { SidebarCronJobsSection } from './cron-jobs-section'
 import { SidebarFilterMenu } from './filter-menu'
 import { buildGatewaySessionGroups, scopeGatewaySessionGroups, useGatewaySessionGroups } from './gateway-group-model'
 import { SidebarLoadMoreRow } from './load-more-row'
+import { useSidebarNavItems } from './nav-items'
 import { SidebarNavigation, SidebarTools } from './navigation'
 import { orderByIds, reconcileOrderIds, resolveManualSessionOrderIds, sameIds } from './order'
 import { filterSessionsByProfileScope } from './profile-scope'
@@ -195,50 +192,6 @@ const NON_SESSION_LOAD_STEP = 10
 // the grouped view. Long enough that the flat list — the thing actually on
 // screen — has the connection to itself first.
 const PROJECT_TREE_WARM_MS = 2_000
-
-// A row's `tier` is the one mode it belongs to (Simple keeps the setup rows,
-// Advanced adds the readouts); the list filters once, nothing is passed down.
-const SIDEBAR_NAV: SidebarNavItem[] = [
-  {
-    id: 'new-session',
-    label: '',
-    icon: props => <Codicon name="robot" {...props} />,
-    action: 'new-session',
-    keybindActionId: 'session.new'
-  },
-  {
-    id: 'capabilities',
-    label: '',
-    icon: props => <Codicon name="symbol-misc" {...props} />,
-    route: CAPABILITIES_ROUTE,
-    keybindActionId: 'nav.capabilities'
-  },
-  {
-    id: 'messaging',
-    label: '',
-    icon: props => <Codicon name="comment" {...props} />,
-    route: MESSAGING_ROUTE,
-    keybindActionId: 'nav.messaging'
-  },
-  // Artifacts and Scheduled jobs are outputs of running Hermes the developer
-  // way; Capabilities and Messaging are how anyone sets it up.
-  {
-    id: 'artifacts',
-    label: '',
-    icon: props => <Codicon name="files" {...props} />,
-    route: ARTIFACTS_ROUTE,
-    keybindActionId: 'nav.artifacts',
-    tier: 'advanced'
-  },
-  {
-    id: 'cron',
-    label: '',
-    icon: props => <Codicon name="watch" {...props} />,
-    route: CRON_ROUTE,
-    keybindActionId: 'nav.cron',
-    tier: 'advanced'
-  }
-]
 
 // Two modes via the `compact` height variant (styles.css):
 //   tall    → each section is shrink-0, capped, its own scroller; Sessions is flex-1.
@@ -440,31 +393,27 @@ export function ChatSidebar({
   // disposes its contribution and the rows come straight back.
   const navPrefs = useContributions(SIDEBAR_NAV_PREFS_AREA)
 
-  const navItems = useMemo(
-    () =>
-      applySidebarNavPrefs(
-        [
-          ...SIDEBAR_NAV,
-          {
-            id: 'settings',
-            label: t.commandCenter.settings,
-            icon: (props: { className?: string }) => <Codicon name="settings-gear" {...props} />,
-            route: SETTINGS_ROUTE,
-            keybindActionId: 'nav.settings'
-          },
-          {
-            id: 'webhooks',
-            label: t.shell.statusbar.webhooks,
-            icon: (props: { className?: string }) => <Codicon name="link" {...props} />,
-            route: WEBHOOKS_ROUTE,
-            tier: 'advanced' as const
-          },
-          ...contributedNav
-        ].filter(shownInMode(interfaceMode)),
-        navPrefs
-      ),
-    [contributedNav, interfaceMode, navPrefs, t]
+  const extendedContributedNav = useMemo<SidebarNavItem[]>(
+    () => [
+      {
+        id: 'settings',
+        label: t.commandCenter.settings,
+        icon: (props: { className?: string }) => <Codicon name="settings-gear" {...props} />,
+        route: SETTINGS_ROUTE,
+        keybindActionId: 'nav.settings'
+      },
+      {
+        id: 'webhooks',
+        label: t.shell.statusbar.webhooks,
+        icon: (props: { className?: string }) => <Codicon name="link" {...props} />,
+        route: WEBHOOKS_ROUTE,
+        tier: 'advanced' as const
+      },
+      ...contributedNav
+    ],
+    [contributedNav, t]
   )
+  const navItems = useSidebarNavItems(extendedContributedNav, interfaceMode, navPrefs)
 
   const panesFlipped = useStore($panesFlipped)
   const grouping = useStore($sidebarGrouping)

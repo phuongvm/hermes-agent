@@ -12,7 +12,7 @@ import pytest
 from agent import skill_utils as su
 from hermes_cli import write_approval_commands as wac
 from tools import skill_manager_tool as smt
-from tools import write_approval as wa
+from approval import write_approval as wa
 
 
 def _write_skill(root: Path, rel_path: str, *, description: str = "Demo categorized skill", extra: str = "") -> Path:

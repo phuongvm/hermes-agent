@@ -49,7 +49,7 @@ def test_validate_slice_timeout_accepts_bounded_and_rejects_monolithic():
 
 
 def test_delegate_task_rejects_timeout_above_1800_at_preflight():
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     assert delegate_tool.MAX_SLICE_TIMEOUT_S == 1800
     parent = mock.MagicMock()
     parent._delegate_depth = 0
@@ -61,7 +61,7 @@ def test_delegate_task_rejects_timeout_above_1800_at_preflight():
 
 
 def test_delegate_task_task_level_timeout_above_1800_rejected():
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     parent = mock.MagicMock()
     parent._delegate_depth = 0
     tasks = [{"goal": "a sufficiently long and self-contained goal for the batch gate", "timeout_s": 7200}]
@@ -103,7 +103,7 @@ def test_slice_manifest_rejects_non_canonical_slice_id(tmp_path: Path):
 
 
 def test_child_run_checkpoint_writes_manifest_before_return(tmp_path: Path):
-    from tools import delegate_tool_child_run as cr
+    from agent.subagents import child_run as cr
     child = mock.MagicMock()
     child._delegate_slice_id = "slice2"
     child._delegate_manifest_dir = str(tmp_path)
@@ -125,7 +125,7 @@ def test_child_run_checkpoint_writes_manifest_before_return(tmp_path: Path):
 
 
 def test_child_run_checkpoint_noop_without_slice_id(tmp_path: Path):
-    from tools import delegate_tool_child_run as cr
+    from agent.subagents import child_run as cr
     child = mock.MagicMock(spec=[])  # no _delegate_slice_id attribute
     run = cr._ChildRun(child, mock.MagicMock(), 0, "goal", None, None)
     entry = {"status": "completed"}
@@ -227,7 +227,7 @@ def test_web_server_exports_probe_offload_seam():
 
 
 def test_checkpoint_slice_manifest_fails_closed_on_error(tmp_path: Path):
-    from tools import delegate_tool_child_run as cr
+    from agent.subagents import child_run as cr
     child = mock.MagicMock()
     child._delegate_slice_id = "slice3"
     child._delegate_manifest_dir = str(tmp_path)
@@ -241,7 +241,7 @@ def test_checkpoint_slice_manifest_fails_closed_on_error(tmp_path: Path):
 
 
 def test_child_run_times_out_on_slice_deadline(tmp_path: Path):
-    from tools import delegate_tool_child_run as cr
+    from agent.subagents import child_run as cr
     child = mock.MagicMock()
     child._delegate_slice_id = "slice1"
     child._delegate_timeout_s = 0.05
@@ -255,14 +255,14 @@ def test_child_run_times_out_on_slice_deadline(tmp_path: Path):
 
 
 def test_delegate_task_forwards_slice_id_and_timeout():
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     parent = mock.MagicMock()
     parent._delegate_depth = 0
     creds = {"model": "m", "provider": "ai-router", "base_url": "http://x", "api_key": "k", "api_mode": "chat_completions"}
     with mock.patch.object(delegate_tool, "is_spawn_paused", return_value=False), \
-         mock.patch("tools.delegate_tool._routes_for", return_value=([mock.MagicMock(error=None, creds=creds, routing_cfg={})], None)), \
-         mock.patch("tools.delegate_tool._build_child_preserving_parent_tools") as mock_build, \
-         mock.patch("tools.delegate_tool._run_batch", return_value="{}"):
+         mock.patch("agent.subagents.spawn._routes_for", return_value=([mock.MagicMock(error=None, creds=creds, routing_cfg={})], None)), \
+         mock.patch("agent.subagents.spawn._build_child_preserving_parent_tools") as mock_build, \
+         mock.patch("agent.subagents.spawn._run_batch", return_value="{}"):
         built_child = mock.MagicMock()
         mock_build.return_value = built_child
         delegate_tool.delegate_task(

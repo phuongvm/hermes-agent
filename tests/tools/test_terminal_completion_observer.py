@@ -10,7 +10,7 @@ import pytest
 
 from hermes_cli import lifecycle
 from model_tools import _CallIds, _approval_observability, _emit_post_tool_call_hook
-from tools.environments.base import BaseEnvironment
+from terminal_backends.environment import BaseEnvironment
 from tools.terminal_tool_result import confirms_foreground_completion, finalize_foreground_result
 
 

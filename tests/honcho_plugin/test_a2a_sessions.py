@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 from plugins.memory.honcho import HonchoMemoryProvider
 from plugins.memory.honcho.client import HonchoClientConfig
 from plugins.memory.honcho.session import HonchoSessionManager
-from tools.bot_relay import delivery_turn_author
+from bots.relay import delivery_turn_author
 
 BOT_AUTHOR = {"id": "bot:coder", "name": "coder", "is_bot": True}
 HUMAN_AUTHOR = {"id": "111222", "name": "Alice", "is_bot": False}
@@ -183,7 +183,7 @@ class TestRelayedDmFromALoggedInClient:
 
     @classmethod
     def setup_class(cls):
-        from tools.bot_relay import relaying_principal_author
+        from bots.relay import relaying_principal_author
         cls.RELAY = relaying_principal_author("principal:dashboard:0123456789abcdef0123456789abcdef")
 
     def test_turn_lands_in_its_own_a2a_session_never_the_humans(self):

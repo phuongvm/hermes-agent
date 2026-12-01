@@ -23,6 +23,7 @@ import { openRouteTile } from '@/store/route-tiles'
 
 import { type NewSessionSplitHandler, startNewSessionDrag } from '../new-session-drag'
 
+import { navItemActive, NavItemTrailing } from './nav-items'
 import { CONTEXT_SPLIT_KIT, SplitSubmenu } from './split-submenu'
 
 interface SidebarNavigationProps {
@@ -52,14 +53,9 @@ export function SidebarNavigation({
         const isInteractive = Boolean(item.action) || Boolean(item.route)
 
         const active =
-          (item.id === 'capabilities' && currentView === 'capabilities') ||
-          (item.id === 'messaging' && currentView === 'messaging') ||
-          (item.id === 'artifacts' && currentView === 'artifacts') ||
-          (item.id === 'cron' && currentView === 'cron') ||
+          navItemActive(item, currentView, pathname) ||
           (item.id === 'settings' && currentView === 'settings') ||
-          (item.id === 'webhooks' && currentView === 'webhooks') ||
-          // Contributed rows light up at their own route.
-          (currentView === 'extension' && Boolean(item.route) && pathname === item.route)
+          (item.id === 'webhooks' && currentView === 'webhooks')
 
         const isNewSession = item.id === 'new-session'
 
@@ -138,6 +134,7 @@ export function SidebarNavigation({
             <span className="min-w-0 truncate" data-tip-arrow-only="" data-tour={`sidebar-nav-${item.id}`}>
               {s.nav[item.id] ?? item.label}
             </span>
+            <NavItemTrailing item={item} />
             {isNewSession && (
               <KbdGroup
                 className={cn('ml-auto opacity-55', newSessionKbdFlash && 'opacity-100!')}

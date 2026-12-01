@@ -219,7 +219,7 @@ _ADVISORY_KEYS = ("lint_warnings", "lint_hint")
 def _stage_split_background_batch(operations, names, tool_error):
     """Split cross-skill background_review batches per target skill at staging time."""
     try:
-        from tools import write_approval as wa
+        from approval import write_approval as wa
     except ImportError:
         return None
     if wa.current_origin() != "background_review":

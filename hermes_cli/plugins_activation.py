@@ -286,8 +286,8 @@ def _go_live(name: str) -> Optional[dict[str, Any]]:
 def _reconcile_deactivated_portable_mcp(name: str) -> None:
     """Disconnect portable MCP servers dropped by a disabled/removed plugin and refresh open chats."""
     try:
-        from tools.mcp_oauth import suppress_interactive_oauth
-        from tools.mcp_tool_discovery import reconcile_mcp_servers_with_config
+        from tools.mcp.oauth import suppress_interactive_oauth
+        from tools.mcp.discovery import reconcile_mcp_servers_with_config
         with suppress_interactive_oauth():
             reconcile_mcp_servers_with_config()
     except Exception:
