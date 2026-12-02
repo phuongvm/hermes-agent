@@ -39,6 +39,7 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     """``board.json`` merged over defaults, plus ``slug`` and ``db_path``. Never
     raises — a missing/malformed file yields the synthesized entry."""
     slug = _kb._slug_or_default(board)
+    default_auto_decompose = False if slug == "crew" else None
     meta: dict[str, Any] = {
         "slug": slug,
         "name": _default_board_display_name(slug),
@@ -48,6 +49,7 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
         "default_workdir": None,
         # Project scope: new tasks inherit it (deterministic worktree + branch).
         "project_id": None,
+        "auto_decompose": default_auto_decompose,
         "created_at": None,
         "archived": False,
     }
@@ -62,6 +64,8 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
                 meta.update(raw)
     except (OSError, json.JSONDecodeError):
         pass
+    if not isinstance(meta.get("auto_decompose"), bool):
+        meta["auto_decompose"] = default_auto_decompose
     meta["db_path"] = str(_kb.kanban_db_path(slug))
     return meta
 
@@ -70,6 +74,7 @@ def write_board_metadata(
     board: Optional[str], *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, archived: Optional[bool] = None,
     default_workdir: Optional[str] = None, project_id: Optional[str] = None,
+    auto_decompose: Optional[bool] = None,
 ) -> dict:
     """Create/update ``board.json``; unmentioned fields are preserved, ``created_at``
     set on first write. ``project_id``/``default_workdir``: ``None`` = unchanged,
@@ -86,6 +91,8 @@ def write_board_metadata(
             meta[key] = str(value)
     if archived is not None:
         meta["archived"] = bool(archived)
+    if auto_decompose is not None:
+        meta["auto_decompose"] = bool(auto_decompose)
     for key, value in (("default_workdir", default_workdir), ("project_id", project_id)):
         if value is not None:
             meta[key] = str(value) if value else None
@@ -187,6 +194,9 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
             color=prior_meta.get("color"),
             default_workdir=prior_meta.get("default_workdir"),
             project_id=prior_meta.get("project_id"),
+            auto_decompose=prior_meta.get("auto_decompose")
+            if isinstance(prior_meta.get("auto_decompose"), bool)
+            else None,
             archived=True,
         )
         return {"slug": normed, "action": "archived", "new_path": str(target)}

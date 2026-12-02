@@ -21,6 +21,7 @@ from typing import Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_triage_guard import guard_triage_task_on_active_board
 
 from utils import env_int
 
@@ -56,6 +57,11 @@ Rules:
   - If the original idea is already detailed, preserve its substance and
     just reformat into the sections above.
   - Never add invented requirements the user didn't hint at.
+  - NEVER rewrite or specify a Hermes Crew contract card (any card carrying
+    Crew contract headers such as Role:, Verify:, proof command:, or Lands at:,
+    or governed by Crew coordinator decisions) or a card escalated with
+    block_loop_detected unless explicitly forced by a human operator on a
+    non-Crew card. Preserve Crew contracts untouched for crew_coordinator.
   - No preamble, no closing remarks, no code fences around the JSON.
   - Output only the JSON object and nothing else.
 """
@@ -192,6 +198,7 @@ def specify_task(
     *,
     author: Optional[str] = None,
     timeout: Optional[int] = None,
+    force: bool = False,
 ) -> SpecifyOutcome:
     """Specify one triage task and promote it to ``todo``. Expected failures
     (not in triage, no aux client, API error, malformed reply) surface as
@@ -199,6 +206,9 @@ def specify_task(
     task, reason = _load_triage_task(task_id)
     if task is None:
         return SpecifyOutcome(task_id, False, reason)
+    guarded, guard_reason = guard_triage_task_on_active_board(task, force=force)
+    if guarded:
+        return SpecifyOutcome(task_id, False, f"guarded: {guard_reason}")
 
     raw, reason = _call_aux(
         "specify", task_id, aux_task="triage_specifier", system=_SYSTEM_PROMPT,

@@ -70,6 +70,8 @@ def _triage_sweep_args(verb: str, Verb: str, noun: str):
         _arg("--tenant", help="When used with --all, restrict the sweep to this tenant"),
         _arg("--author",
              help=f"Author name recorded on the audit comment (default: $HERMES_PROFILE or '{noun}')"),
+        _arg("--force", action="store_true",
+             help=f"Override non-Crew block_loop_detected triage hold when running {verb} (never overrides Crew contracts)"),
         _json_flag(help="Emit one JSON object per task on stdout"),
     )
 

@@ -337,6 +337,10 @@ class _KanbanDispatcher:
         try:
             from hermes_cli import kanban_decompose as _decomp
             from hermes_cli.kanban_db import scoped_current_board
+            from hermes_cli.kanban_triage_guard import (
+                board_allows_auto_decompose,
+                is_crew_contract_or_loop_guarded,
+            )
         except Exception as exc:  # pragma: no cover
             logger.warning("kanban auto-decompose: import failed (%s); skipping", exc)
             return 0
@@ -347,6 +351,9 @@ class _KanbanDispatcher:
             for slug in self._board_slugs():
                 if attempted >= auto_decompose_per_tick:
                     break
+                meta = _kb.read_board_metadata(slug)
+                if not board_allows_auto_decompose(meta, global_enabled=True):
+                    continue
                 # The decomposer connects with no board kwarg. Pin the board for this context only: an
                 # env pin is process-wide, so for the whole aux-LLM call every gateway turn, kanban tool
                 # and spawned subprocess that names no board would resolve this one instead.
@@ -356,9 +363,28 @@ class _KanbanDispatcher:
                     except Exception as exc:
                         logger.debug("kanban auto-decompose: list_triage_ids failed on board %s (%s)", slug, exc)
                         triage_ids = []
+                    has_db = _kb.kanban_db_path(slug).exists()
                     for tid in triage_ids:
                         if attempted >= auto_decompose_per_tick:
                             break
+                        if has_db:
+                            try:
+                                with _kbc().connect_closing(board=slug) as conn:
+                                    task_row = _kb.get_task(conn, tid)
+                                    events = _kb.list_events(conn, tid) if task_row is not None else []
+                            except Exception:
+                                task_row, events = None, []
+                            if task_row is not None:
+                                guarded, reason = is_crew_contract_or_loop_guarded(
+                                    task_row,
+                                    events=events,
+                                    board_meta=meta,
+                                    global_auto_decompose=True,
+                                    force=False,
+                                )
+                                if guarded:
+                                    logger.debug("kanban auto-decompose [%s]: %s guarded: %s", slug, tid, reason)
+                                    continue
                         attempted += 1
                         successes += self._decompose_one(_decomp, slug, tid)
         return successes

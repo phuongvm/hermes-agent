@@ -30,6 +30,7 @@ from hermes_cli.kanban_specify import (
     _call_aux, _extract_json_blob, _load_triage_task, _task_prompt_fields, _title_body,
 )
 from hermes_cli.kanban_specify import _profile_author as _specify_author
+from hermes_cli.kanban_triage_guard import guard_triage_task_on_active_board
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,11 @@ Rules:
     and the system will route to the default_assignee.
   - Each child task body is what a fresh worker will read with no other
     context — be specific about goal, approach, and acceptance criteria.
+  - NEVER rewrite, tighten, or fan out a Hermes Crew contract card (any card
+    carrying Crew contract headers such as Role:, Verify:, proof command:, or
+    Lands at:, or governed by Crew coordinator decisions) or a card escalated
+    with block_loop_detected unless explicitly forced by a human operator on a
+    non-Crew card. Crew contracts must be preserved intact for crew_coordinator.
 
 When the task is genuinely a single unit of work (no useful decomposition),
 return:
@@ -218,8 +224,18 @@ def _load_routing(*, root_assignee: Optional[str] = None) -> _Routing:
     )
 
 
-def _apply_single(task: kb.Task, parsed: dict, routing: _Routing, author: str) -> DecomposeOutcome:
+def _apply_single(
+    task: kb.Task,
+    parsed: dict,
+    routing: _Routing,
+    author: str,
+    *,
+    force: bool = False,
+) -> DecomposeOutcome:
     """``fanout=false``: single-task spec promotion (same effect as specify)."""
+    guarded, guard_reason = guard_triage_task_on_active_board(task, force=force)
+    if guarded:
+        return DecomposeOutcome(task.id, False, f"guarded: {guard_reason}")
     title_val, body_val = _title_body(parsed)
     assignee_val = None
     if not task.assignee:
@@ -271,7 +287,20 @@ def _clean_children(task_id: str, raw_tasks: list, routing: _Routing) -> tuple[l
     return children, ""
 
 
-def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) -> DecomposeOutcome:
+def _apply_fanout(
+    task_id: str,
+    parsed: dict,
+    routing: _Routing,
+    author: str,
+    *,
+    force: bool = False,
+) -> DecomposeOutcome:
+    with kbc.connect_closing() as conn:
+        task_row = kb.get_task(conn, task_id)
+    if task_row is not None:
+        guarded, guard_reason = guard_triage_task_on_active_board(task_row, force=force)
+        if guarded:
+            return DecomposeOutcome(task_id, False, f"guarded: {guard_reason}")
     raw_tasks = parsed.get("tasks") or []
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return DecomposeOutcome(task_id, False, "decomposer returned fanout=true with empty tasks list")
@@ -305,6 +334,7 @@ def decompose_task(
     *,
     author: Optional[str] = None,
     timeout: Optional[int] = None,
+    force: bool = False,
 ) -> DecomposeOutcome:
     """Decompose a triage task into a graph of child tasks. Expected failures
     (not in triage, no aux client, API error, malformed/empty reply) surface
@@ -312,6 +342,9 @@ def decompose_task(
     task, reason = _load_triage_task(task_id)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
+    guarded, guard_reason = guard_triage_task_on_active_board(task, force=force)
+    if guarded:
+        return DecomposeOutcome(task_id, False, f"guarded: {guard_reason}")
 
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(
@@ -332,8 +365,8 @@ def decompose_task(
 
     audit_author = author or _profile_author()
     if not parsed.get("fanout"):
-        return _apply_single(task, parsed, routing, audit_author)
-    return _apply_fanout(task_id, parsed, routing, audit_author)
+        return _apply_single(task, parsed, routing, audit_author, force=force)
+    return _apply_fanout(task_id, parsed, routing, audit_author, force=force)
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:

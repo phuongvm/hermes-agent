@@ -139,3 +139,62 @@ def test_cli_specify_tenant_filter(kanban_home, capsys):
         assert kb.get_task(conn, inside).status in {"todo", "ready"}
 
 
+
+def test_specify_guards_crew_contracts_and_supports_cli_force_on_non_crew_loops(kanban_home, capsys):
+    assert "Crew" in spec._SYSTEM_PROMPT
+    assert "block_loop_detected" in spec._SYSTEM_PROMPT
+
+    with kbc.connect() as conn:
+        crew_sig_tid = kb.create_task(
+            conn,
+            title="crew contract",
+            body="Verify: independent\nproof command: pytest -q\n",
+            triage=True,
+        )
+        crew_ev_tid = kb.create_task(
+            conn,
+            title="crew event card",
+            body="Goal: plain text\nDone when: confirmed\n",
+            triage=True,
+        )
+        kb._append_event(conn, crew_ev_tid, "proof_confirm", {"by": "owner"})
+        conn.commit()
+
+        plain_tid = kb.create_task(
+            conn,
+            title="plain non-crew",
+            body="Goal: add helper\nBudget: 25000\n",
+            triage=True,
+        )
+
+        loop_tid = kb.create_task(conn, title="looped non-crew", assignee="coder")
+        assert kb.block_task(conn, loop_tid, reason="err 1", kind="transient") is True
+        assert kb.unblock_task(conn, loop_tid) is True
+        assert kb.block_task(conn, loop_tid, reason="err 2", kind="transient") is True
+        assert kb.get_task(conn, loop_tid).status == "triage"
+
+    content = jsonlib.dumps({"title": "Specified task", "body": "**Goal**\nConcrete."})
+    p, mock_llm = _patch_aux_client(content)
+    with p:
+        # Crew contract & proof_confirm cards refuse even with CLI --force
+        assert _run_cli("specify", crew_sig_tid, "--force", "--json") == 1
+        assert _run_cli("specify", crew_ev_tid, "--force", "--json") == 1
+        assert mock_llm.call_count == 0
+
+        # Plain Goal + Budget non-Crew card passes without --force
+        out_plain = spec.specify_task(plain_tid, author="ace")
+        assert out_plain.ok is True
+        assert mock_llm.call_count == 1
+
+        # Non-Crew block_loop_detected card refuses without --force, succeeds with --force
+        assert _run_cli("specify", loop_tid, "--json") == 1
+        assert mock_llm.call_count == 1
+
+        assert _run_cli("specify", loop_tid, "--force", "--json") == 0
+        assert mock_llm.call_count == 2
+
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, crew_sig_tid).status == "triage"
+        assert kb.get_task(conn, crew_ev_tid).status == "triage"
+        assert kb.get_task(conn, plain_tid).status in {"todo", "ready"}
+        assert kb.get_task(conn, loop_tid).status in {"todo", "ready"}

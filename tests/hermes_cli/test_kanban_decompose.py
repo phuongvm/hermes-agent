@@ -250,3 +250,89 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
     assert outcome.ok is False
 
 
+
+def test_decompose_guards_crew_contracts_and_supports_force_only_on_non_crew_loops(kanban_home, capsys):
+    import argparse
+    from hermes_cli import kanban as kanban_cli
+
+    def _run_cli(*argv: str) -> int:
+        root = argparse.ArgumentParser()
+        subp = root.add_subparsers(dest="cmd")
+        kanban_cli.build_parser(subp)
+        ns = root.parse_args(["kanban", *argv])
+        return kanban_cli.kanban_command(ns)
+
+    assert "Crew" in decomp._SYSTEM_PROMPT
+    assert "block_loop_detected" in decomp._SYSTEM_PROMPT
+
+    with kbc.connect() as conn:
+        crew_tid = kb.create_task(
+            conn,
+            title="crew card",
+            body="Role: worker\nVerify: independent\nGOAL: do work\nDone when: rc=0\n",
+            triage=True,
+        )
+        plain_goal_tid = kb.create_task(
+            conn,
+            title="plain goal card",
+            body="Goal: write helper\nDone when: unit test passes\n",
+            triage=True,
+        )
+        loop_tid = kb.create_task(conn, title="looped non-crew card", assignee="orchestrator")
+        assert kb.block_task(conn, loop_tid, reason="stall 1", kind="transient") is True
+        assert kb.unblock_task(conn, loop_tid) is True
+        assert kb.block_task(conn, loop_tid, reason="stall 2", kind="transient") is True
+        assert kb.get_task(conn, loop_tid).status == "triage"
+
+    llm_single = jsonlib.dumps({
+        "fanout": False,
+        "rationale": "single unit",
+        "title": "Tightened task",
+        "body": "**Goal**\nShip it.",
+        "assignee": "orchestrator",
+    })
+    mock_llm = MagicMock(return_value=_fake_aux_response(llm_single))
+
+    patches = _patch_list_profiles(["orchestrator"])
+    for p in patches:
+        p.start()
+    try:
+        with patch("agent.auxiliary_client.call_llm", mock_llm):
+            # Crew card is guarded even with force=True (and via _apply_single / _apply_fanout)
+            out_crew = decomp.decompose_task(crew_tid, author="me", force=True)
+            assert out_crew.ok is False
+            assert "crew_contract_guarded" in out_crew.reason
+            assert mock_llm.call_count == 0
+
+            with kbc.connect() as conn:
+                crew_row = kb.get_task(conn, crew_tid)
+            routing = decomp._load_routing(root_assignee="orchestrator")
+            assert decomp._apply_single(crew_row, {"title": "x", "body": "y"}, routing, "me", force=True).ok is False
+            assert decomp._apply_fanout(
+                crew_tid,
+                {"tasks": [{"title": "c1", "body": "b1", "assignee": "orchestrator", "parents": []}]},
+                routing,
+                "me",
+                force=True,
+            ).ok is False
+
+            # Plain Goal + Done when card is NOT falsely blocked
+            out_plain = decomp.decompose_task(plain_goal_tid, author="me")
+            assert out_plain.ok is True
+            assert mock_llm.call_count == 1
+
+            # Non-Crew block_loop_detected card refuses default CLI decompose, succeeds with --force
+            rc_no_force = _run_cli("decompose", loop_tid, "--json")
+            assert rc_no_force == 1
+            assert mock_llm.call_count == 1
+
+            rc_force = _run_cli("decompose", loop_tid, "--force", "--json")
+            assert rc_force == 0
+            assert mock_llm.call_count == 2
+    finally:
+        for p in patches:
+            p.stop()
+
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, crew_tid).status == "triage"
+        assert kb.get_task(conn, loop_tid).status in {"todo", "ready"}
