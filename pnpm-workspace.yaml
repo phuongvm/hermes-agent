@@ -37,6 +37,7 @@ minimumReleaseAgeExclude:
   - pele@1.13.0  # the desktop diagram swap was parity-checked on it (math labels need 1.8.0+)
   - cross-spawn@7.1.2  # GHSA-ghv9-86vm-4v8m (critical): Windows batch command injection in <7.1.0
   - react-router@8.5.3  # GHSA-2rq8-3rm6-2w8f, GHSA-qhgm-jj2j-75wj (high): SSR DoS & turbo-stream prototype pollution in <8.5.1
+  - tar@8.0.4  # GHSA-25mm-r35j-6hgm (high): node-tar UnpackSync PEND/UNPEND imbalance in <8.0.0
 
 overrides:
   '@electron/osx-sign>isbinaryfile': 5.0.7
@@ -55,13 +56,14 @@ overrides:
   joi: 18.3.1
   postcss: 8.5.29
   postcss-selector-parser: 7.1.6
-  tar: 7.5.22
+  tar: 8.0.4
   source-map-js: 1.2.2
   yaml: 2.9.1
   vitest: 4.1.12
   '@vitest/mocker': 4.1.12
   cross-spawn@^7: 7.1.2
   react-router@^8: 8.5.3
+  ws@^8: 8.23.0
 
 allowBuilds:
   unicode-animations: false
