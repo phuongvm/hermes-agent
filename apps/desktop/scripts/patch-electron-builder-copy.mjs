@@ -4,8 +4,10 @@ import { createRequire, registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 
 const require = createRequire(import.meta.url)
-const builderUtil = createRequire(require.resolve('app-builder-lib')).resolve('builder-util')
+const appBuilderLib = require.resolve('app-builder-lib')
+const builderUtil = createRequire(appBuilderLib).resolve('builder-util')
 const fsUrl = pathToFileURL(path.join(path.dirname(builderUtil), 'fs.js')).href
+const nsisToolsetUrl = pathToFileURL(path.join(path.dirname(appBuilderLib), 'toolsets', 'nsis.js')).href
 
 const patches = [
   [
@@ -27,18 +29,45 @@ const patches = [
   ]
 ]
 
-// Transform builder-util in memory only; an upstream shape change must fail the build, not drop files again.
+// cross-spawn >=7.1.0 escapes embedded double quotes as "" for .cmd batch files (GHSA-ghv9-86vm-4v8m),
+// breaking makensis -XOutFile "..." arguments when invoked via makensis.cmd. Invoke windows/makensis.exe
+// directly with NSISDIR set so argv bypasses cmd.exe entirely.
+const nsisPatch = [
+  `    const entrypointBundle = (bundlePath) => {
+        // the entrypoint script auto-sets NSISDIR
+        return { path: path.resolve(bundlePath, process.platform === "win32" ? "makensis.cmd" : "makensis") };
+    };`,
+  `    const entrypointBundle = (bundlePath) => {
+        if (process.platform === "win32") {
+            const nsisDir = path.resolve(bundlePath, "windows");
+            return { path: path.resolve(nsisDir, "makensis.exe"), env: { NSISDIR: nsisDir } };
+        }
+        return { path: path.resolve(bundlePath, "makensis") };
+    };`
+]
+
+// Transform builder-util & app-builder-lib in memory only; an upstream shape change must fail the build, not drop files again.
 registerHooks({
   load(url, context, nextLoad) {
     const loaded = nextLoad(url, context)
-    if (url !== fsUrl) return loaded
-    let source = loaded.source.toString()
-    for (const [needle, replacement] of patches) {
-      if (!source.includes(needle)) {
-        throw new Error('builder-util copy shape changed; revalidate patch-electron-builder-copy.mjs')
+    if (url === fsUrl) {
+      let source = loaded.source.toString()
+      for (const [needle, replacement] of patches) {
+        if (!source.includes(needle)) {
+          throw new Error('builder-util copy shape changed; revalidate patch-electron-builder-copy.mjs')
+        }
+        source = source.replace(needle, replacement)
       }
-      source = source.replace(needle, replacement)
+      return { ...loaded, source }
     }
-    return { ...loaded, source }
+    if (url === nsisToolsetUrl) {
+      const source = loaded.source.toString()
+      const [needle, replacement] = nsisPatch
+      if (!source.includes(needle)) {
+        throw new Error('app-builder-lib nsis toolset shape changed; revalidate patch-electron-builder-copy.mjs')
+      }
+      return { ...loaded, source: source.replace(needle, replacement) }
+    }
+    return loaded
   }
 })
