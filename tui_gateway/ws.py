@@ -11,9 +11,12 @@ import contextlib
 import concurrent.futures
 import json
 import logging
+import os
 import socket
+import sys
 import threading
 import time
+import types
 import weakref
 from typing import Any, Callable
 
@@ -148,23 +151,65 @@ _loop_lag_lock = threading.Lock()
 _loop_lag_monitors: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopLagMonitor] = (
     weakref.WeakKeyDictionary()
 )
+_LOOP_STACK_MAX_FRAMES = 8
+_LOOP_SAMPLER_MAX_SLEEP_S = 0.2
+_WS_REPO_ROOT_PREFIX = (
+    os.path.normcase(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))).rstrip("\\/") + os.sep
+)
+
+
+def _format_loop_frame(frame: types.FrameType) -> str:
+    raw_file = frame.f_code.co_filename or "<unknown>"
+    norm_file = os.path.normcase(os.path.abspath(raw_file)) if raw_file and not raw_file.startswith("<") else ""
+    if norm_file.startswith(_WS_REPO_ROOT_PREFIX):
+        rel = os.path.abspath(raw_file)[len(_WS_REPO_ROOT_PREFIX):].replace("\\", "/")
+    else:
+        rel = os.path.basename(raw_file.replace("\\", "/")) or raw_file
+    return f"{rel}:{frame.f_lineno}:{frame.f_code.co_name}"
+
+
+def _capture_thread_stack(thread_id: int, *, max_frames: int = _LOOP_STACK_MAX_FRAMES) -> str | None:
+    """Format the innermost *max_frames* of *thread_id* as ``caller -> ... -> callee``.
+
+    Clears ``FrameType`` locals before returning so ``f_locals`` on the event-loop stack
+    can never retain a strong reference to the ``AbstractEventLoop``.
+    """
+    frame = sys._current_frames().get(thread_id)
+    if frame is None:
+        return None
+    cur: types.FrameType | None = frame
+    try:
+        frames: list[str] = []
+        while cur is not None and len(frames) < max_frames:
+            frames.append(_format_loop_frame(cur))
+            cur = cur.f_back
+        frames.reverse()
+        return " -> ".join(frames) if frames else None
+    finally:
+        frame = None
+        cur = None
 
 
 class _LoopLagMonitor:
-    """Per-loop ``call_later`` drift watchdog and live tick-age tracker.
+    """Per-loop ``call_later`` drift watchdog, live tick-age tracker, and mid-stall stack sampler.
 
-    Callable as its own idempotent stop handle. Never stores ``TimerHandle`` on
-    ``self`` because ``TimerHandle._loop`` holds a strong reference to ``loop``,
-    which would pin keys in ``_loop_lag_monitors`` (``WeakKeyDictionary``) forever.
+    Callable as its own idempotent stop handle. Never stores ``TimerHandle`` or a strong
+    ``loop`` reference on ``self`` because ``TimerHandle._loop`` holds a strong reference
+    to ``loop``, which would pin keys in ``_loop_lag_monitors`` (``WeakKeyDictionary``) forever.
     """
 
     __slots__ = (
+        "_sampled_stack",
+        "_sampled_tick_at",
+        "_sampler_thread",
+        "_stop_event",
         "interval_s",
         "last_lag_s",
         "last_stall_at",
         "last_tick_at",
         "logger",
         "loop_ref",
+        "loop_thread_id",
         "max_lag_s",
         "stall_count",
         "stall_threshold_s",
@@ -179,7 +224,11 @@ class _LoopLagMonitor:
         interval_s: float,
         stall_threshold_s: float,
     ) -> None:
-        self.loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] = weakref.ref(loop)
+        stop_event = threading.Event()
+        self._stop_event = stop_event
+        self.loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] = weakref.ref(
+            loop, lambda _ref, ev=stop_event: ev.set(),
+        )
         self.logger = logger
         self.interval_s = float(interval_s)
         self.stall_threshold_s = float(stall_threshold_s)
@@ -188,6 +237,10 @@ class _LoopLagMonitor:
         self.max_lag_s = 0.0
         self.stall_count = 0
         self.last_stall_at: float | None = None
+        self.loop_thread_id: int | None = None
+        self._sampled_tick_at: float | None = None
+        self._sampled_stack: str | None = None
+        self._sampler_thread: threading.Thread | None = None
         self.stopped = False
 
     @property
@@ -195,10 +248,65 @@ class _LoopLagMonitor:
         loop = self.loop_ref()
         return getattr(loop, "_hermes_loop_lag_handle", None) if loop is not None else None
 
+    @property
+    def sampler_thread(self) -> threading.Thread | None:
+        with _loop_lag_lock:
+            return self._sampler_thread
+
     @staticmethod
     def _set_handle(loop: asyncio.AbstractEventLoop, handle: asyncio.TimerHandle | None) -> None:
         with contextlib.suppress(AttributeError):
             loop._hermes_loop_lag_handle = handle  # type: ignore[attr-defined]
+
+    def _loop_state_for_sampler(self) -> tuple[bool, int | None]:
+        """Return ``(alive, loop_thread_id)`` without leaving *loop* on the caller's stack."""
+        loop = self.loop_ref()
+        if loop is None or loop.is_closed():
+            return (False, None)
+        running_tid = getattr(loop, "_thread_id", None)
+        return (True, running_tid if isinstance(running_tid, int) else self.loop_thread_id)
+
+    def _watch_loop(self) -> None:
+        sample_after_s = max(self.stall_threshold_s, self.interval_s)
+        try:
+            while not self._stop_event.is_set():
+                alive, tid = self._loop_state_for_sampler()
+                if not alive:
+                    with _loop_lag_lock:
+                        self.stopped = True
+                    self._stop_event.set()
+                    return
+                now = time.monotonic()
+                should_sample = False
+                tick_snapshot = 0.0
+                wait_s = _LOOP_SAMPLER_MAX_SLEEP_S
+                with _loop_lag_lock:
+                    if self.stopped:
+                        return
+                    tick_snapshot = self.last_tick_at
+                    age_s = max(0.0, now - tick_snapshot)
+                    if self._sampled_tick_at != tick_snapshot:
+                        if age_s >= sample_after_s:
+                            should_sample = True
+                        else:
+                            wait_s = min(
+                                max(0.001, sample_after_s - age_s),
+                                _LOOP_SAMPLER_MAX_SLEEP_S,
+                            )
+                    else:
+                        wait_s = min(max(0.005, self.interval_s), _LOOP_SAMPLER_MAX_SLEEP_S)
+                if should_sample and tid is not None:
+                    stack = _capture_thread_stack(tid)
+                    with _loop_lag_lock:
+                        if not self.stopped and self.last_tick_at == tick_snapshot:
+                            self._sampled_tick_at = tick_snapshot
+                            self._sampled_stack = stack
+                    continue
+                self._stop_event.wait(timeout=wait_s)
+        finally:
+            with _loop_lag_lock:
+                if self._sampler_thread is threading.current_thread():
+                    self._sampler_thread = None
 
     def _arm_initial(self) -> None:
         if self.stopped:
@@ -206,16 +314,38 @@ class _LoopLagMonitor:
         loop = self.loop_ref()
         if loop is None or loop.is_closed():
             self.stopped = True
+            self._stop_event.set()
             return
         now = time.monotonic()
+        running_tid = getattr(loop, "_thread_id", None)
+        tid = running_tid if isinstance(running_tid, int) else threading.get_ident()
+        sampler_to_start: threading.Thread | None = None
         with _loop_lag_lock:
+            if self.stopped:
+                return
             self.last_tick_at = now
+            self.loop_thread_id = tid
+            self._sampled_tick_at = None
+            self._sampled_stack = None
+            if self._sampler_thread is None:
+                sampler_to_start = threading.Thread(  # health: allow HX012 -- frame sampler needs no profile ContextVars and must not retain caller context across loop GC
+                    target=self._watch_loop,
+                    name="hermes-loop-lag-sampler",
+                    daemon=True,
+                )
+                self._sampler_thread = sampler_to_start
         try:
             handle = loop.call_later(self.interval_s, self._tick, now + self.interval_s)
             self._set_handle(loop, handle)
         except RuntimeError:
-            self.stopped = True
+            with _loop_lag_lock:
+                self.stopped = True
+                self._sampler_thread = None
+            self._stop_event.set()
             self._set_handle(loop, None)
+            return
+        if sampler_to_start is not None:
+            sampler_to_start.start()
 
     def _tick(self, expected: float) -> None:
         if self.stopped:
@@ -223,22 +353,38 @@ class _LoopLagMonitor:
         loop = self.loop_ref()
         if loop is None or loop.is_closed():
             self.stopped = True
+            self._stop_event.set()
             if loop is not None:
                 self._set_handle(loop, None)
             return
         now = time.monotonic()
         drift = max(0.0, now - expected)
         stalled = drift > self.stall_threshold_s
+        sampled_stack: str | None = None
         if stalled:
-            self.logger.warning("event loop stalled %.1fs (GIL pressure suspected)", drift)
+            with _loop_lag_lock:
+                if self._sampled_tick_at == self.last_tick_at:
+                    sampled_stack = self._sampled_stack
+            if sampled_stack:
+                self.logger.warning(
+                    "event loop stalled %.1fs (GIL pressure suspected) | loop_stack=%s",
+                    drift,
+                    sampled_stack,
+                )
+            else:
+                self.logger.warning("event loop stalled %.1fs (GIL pressure suspected)", drift)
         with _loop_lag_lock:
+            self.loop_thread_id = threading.get_ident()
             self.last_tick_at = now
+            self._sampled_tick_at = None
+            self._sampled_stack = None
             self.last_lag_s = drift
             self.max_lag_s = max(self.max_lag_s, drift)
             if stalled:
                 self.stall_count += 1
                 self.last_stall_at = now
         if self.stopped or loop.is_closed():
+            self._stop_event.set()
             self._set_handle(loop, None)
             return
         try:
@@ -246,17 +392,25 @@ class _LoopLagMonitor:
             self._set_handle(loop, handle)
         except RuntimeError:
             self.stopped = True
+            self._stop_event.set()
             self._set_handle(loop, None)
 
     def stop(self) -> None:
         loop = self.loop_ref()
         with _loop_lag_lock:
             self.stopped = True
+            sampler = self._sampler_thread
+            self._sampler_thread = None
+            self._sampled_tick_at = None
+            self._sampled_stack = None
             handle = getattr(loop, "_hermes_loop_lag_handle", None) if loop is not None else None
             if loop is not None:
                 self._set_handle(loop, None)
                 if _loop_lag_monitors.get(loop) is self:
                     _loop_lag_monitors.pop(loop, None)
+        self._stop_event.set()
+        if sampler is not None and sampler is not threading.current_thread() and sampler.is_alive():
+            sampler.join(timeout=0.5)
         if handle is None:
             return
         if loop is None or loop.is_closed():

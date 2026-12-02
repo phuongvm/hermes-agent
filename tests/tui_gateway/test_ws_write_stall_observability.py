@@ -1007,3 +1007,113 @@ def test_global_broadcast_and_skin_change_watcher_use_best_effort_with_write_fal
         server._live_transports.update(saved_live)
         _stop_background_loop(loop1, thread1)
         _stop_background_loop(loop2, thread2)
+
+
+# ── Issue #3: Mid-Stall Event-Loop Stack Attribution & Sampler Lifecycle ──────
+
+
+def test_loop_lag_stall_warning_includes_mid_stall_loop_stack(caplog: pytest.LogCaptureFixture) -> None:
+    """Scenario: A real blocked event loop (`time.sleep` inside a named helper on the loop thread)
+    emits `event loop stalled ... (GIL pressure suspected) | loop_stack=...` naming the helper
+    function and file:line, while keeping `get_loop_lag_snapshot()` keys backward-compatible."""
+    loop, thread = _start_background_loop("test-lag-stack-attr")
+    log = logging.getLogger("test.loop_lag_stack")
+    caplog.set_level(logging.WARNING, logger="test.loop_lag_stack")
+    expected_keys = {"monitored", "loop_tick_age_s", "last_lag_s", "max_lag_s", "stall_count"}
+    sleep_lineno: list[int] = []
+    stop_handle = None
+    try:
+        async def _install() -> object:
+            return ws_mod.install_loop_lag_monitor(
+                loop, logger=log, interval_s=0.03, stall_threshold_s=0.08,
+            )
+
+        stop_handle = asyncio.run_coroutine_threadsafe(_install(), loop).result(timeout=2.0)
+        assert set(ws_mod.get_loop_lag_snapshot(loop).keys()) == expected_keys
+
+        def _blocking_sync_stall_helper() -> None:
+            frame = inspect.currentframe()
+            assert frame is not None
+            sleep_lineno.append(frame.f_lineno + 1)
+            time.sleep(0.20)  # health: allow HX013 -- real blocking sleep on the event loop IS the stall under test
+
+        loop.call_soon_threadsafe(_blocking_sync_stall_helper)
+        wait_until(
+            lambda: ws_mod.get_loop_lag_snapshot(loop)["stall_count"] >= 1,
+            timeout=2.0,
+            what="overdue call_later stall tick to fire with sampled stack",
+        )
+
+        after_snap = ws_mod.get_loop_lag_snapshot(loop)
+        assert set(after_snap.keys()) == expected_keys
+        assert after_snap["stall_count"] == 1
+
+        stall_warnings = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.levelno == logging.WARNING and "event loop stalled" in rec.getMessage()
+        ]
+        assert len(stall_warnings) == 1, f"Expected 1 stall warning, got {stall_warnings!r}"
+        msg = stall_warnings[0]
+        assert re.search(
+            r"^event loop stalled \d+\.\ds \(GIL pressure suspected\) \| loop_stack=",
+            msg,
+        ), f"Expected loop_stack suffix on stall warning, got: {msg!r}"
+        assert sleep_lineno, "Helper should have recorded sleep line number"
+        expected_frame = f"test_ws_write_stall_observability.py:{sleep_lineno[0]}:_blocking_sync_stall_helper"
+        assert expected_frame in msg, f"Expected {expected_frame!r} in warning: {msg!r}"
+    finally:
+        if callable(stop_handle):
+            stop_handle()
+        _stop_background_loop(loop, thread)
+
+
+def test_loop_lag_stop_terminates_sampler_thread_cleanly() -> None:
+    """Scenario: `stop()` signals the daemon sampler thread and exits cleanly without hanging."""
+    loop, thread = _start_background_loop("test-lag-stop-sampler")
+    try:
+        async def _install() -> object:
+            return ws_mod.install_loop_lag_monitor(loop, interval_s=0.05, stall_threshold_s=5.0)
+
+        stop_handle = asyncio.run_coroutine_threadsafe(_install(), loop).result(timeout=2.0)
+        mon = ws_mod._loop_lag_monitors.get(loop)
+        assert mon is not None
+        sampler = mon.sampler_thread
+        assert sampler is not None and sampler.is_alive()
+        assert sampler.daemon is True
+
+        stop_handle()
+        sampler.join(timeout=0.5)
+        assert not sampler.is_alive(), "Sampler thread remained alive after stop()"
+    finally:
+        _stop_background_loop(loop, thread)
+
+
+def test_loop_lag_ephemeral_unstopped_closed_loop_exits_sampler_and_gcs() -> None:
+    """Scenario: An ephemeral monitored loop closed without calling `stop()` neither leaks a strong
+    loop reference nor leaves the sampler thread running."""
+    def _create_and_close_unstopped() -> tuple[
+        weakref.ReferenceType[asyncio.AbstractEventLoop],
+        threading.Thread,
+    ]:
+        ephemeral = asyncio.new_event_loop()
+
+        async def _arm_on_loop() -> threading.Thread:
+            ws_mod.install_loop_lag_monitor(ephemeral, interval_s=5.0, stall_threshold_s=10.0)
+            mon = ws_mod._loop_lag_monitors.get(ephemeral)
+            assert mon is not None
+            assert mon.sampler_thread is not None and mon.sampler_thread.is_alive()
+            return mon.sampler_thread
+
+        sampler = ephemeral.run_until_complete(_arm_on_loop())
+        ephemeral.close()
+        return weakref.ref(ephemeral), sampler
+
+    loop_ref, sampler_thread = _create_and_close_unstopped()
+    gc.collect()
+    assert loop_ref() is None, "Sampler or monitor kept a strong reference to closed ephemeral loop"
+    wait_until(
+        lambda: not sampler_thread.is_alive(),
+        timeout=1.5,
+        what="sampler thread to exit automatically after unstopped loop close/GC",
+    )
