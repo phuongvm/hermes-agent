@@ -546,8 +546,8 @@ class GatewayModelCommandsMixin:
             async def _on_model_selected(_chat_id: str, model_id: str, provider_slug: str) -> str:
                 if profile_home is None:
                     return await _picker_switch(model_id, provider_slug)
-                from gateway.run import _profile_runtime_scope
-                with _profile_runtime_scope(profile_home):
+                from gateway.run import _async_profile_runtime_scope
+                async with _async_profile_runtime_scope(profile_home):
                     return await _picker_switch(model_id, provider_slug)
 
             if await self._send_model_picker(event, ctx.source, adapter, ctx.session_key, listing_kwargs, _on_model_selected):
@@ -823,8 +823,8 @@ class GatewayModelCommandsMixin:
         if profile_home is None:
             reply = await _switch()
         else:
-            from gateway.run import _profile_runtime_scope
-            with _profile_runtime_scope(profile_home):
+            from gateway.run import _async_profile_runtime_scope
+            async with _async_profile_runtime_scope(profile_home):
                 reply = await _switch()
         after = self._session_model_overrides.get(session_key)
         switched = after is not None and after is not before and after.get("provider") == "nous"
@@ -1062,8 +1062,8 @@ class GatewayModelCommandsMixin:
             if profile_home is None:
                 return _apply()
             # Picker taps arrive after the command's profile scope has exited.
-            from gateway.run import _profile_runtime_scope
-            with _profile_runtime_scope(profile_home):
+            from gateway.run import _async_profile_runtime_scope
+            async with _async_profile_runtime_scope(profile_home):
                 return _apply()
 
         picker_sent = await self._try_send_choice_picker(

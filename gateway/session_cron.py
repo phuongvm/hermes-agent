@@ -292,7 +292,7 @@ def _run_identified(run_job, job, execution_id, **kwargs):
 
 async def execute(authority, ref, row, policy):
     from cron.scheduler import run_job
-    from gateway.run import _profile_runtime_scope
+    from gateway.run import _async_profile_runtime_scope
     data = json.loads(policy.request_json)
     if (row['payload'] != {'text': data['extra_prompt'] or ''}
             or row['request_id'] != data['request_id']
@@ -316,13 +316,13 @@ async def execute(authority, ref, row, policy):
         from cron.cancellation import CancelRequest, _CombinedCancelEvent
 
         from agent.runtime_scope import bind_turn, claim_fence
-        with (_profile_runtime_scope(authority_persistence(authority).scope.profile_dir),
-              bind_turn(ref.session_id, row['admission_id'], claim_fence(row))):
-            # The forwarded ``cron.cancel`` carries no reason, so the operator's marker is read here
-            # first: a stopped agent run reports "cancelled on request", not a lost fire claim.
-            stop = _CombinedCancelEvent(CancelRequest(execution_id), cancel)
-            result = await asyncio.to_thread(_run_identified, run_job, job, execution_id,
-                                             extra_prompt=data['extra_prompt'], cancel_event=stop)
+        async with _async_profile_runtime_scope(authority_persistence(authority).scope.profile_dir):
+            with bind_turn(ref.session_id, row['admission_id'], claim_fence(row)):
+                # The forwarded ``cron.cancel`` carries no reason, so the operator's marker is read here
+                # first: a stopped agent run reports "cancelled on request", not a lost fire claim.
+                stop = _CombinedCancelEvent(CancelRequest(execution_id), cancel)
+                result = await asyncio.to_thread(_run_identified, run_job, job, execution_id,
+                                                 extra_prompt=data['extra_prompt'], cancel_event=stop)
         # run_job stamps run-side verdicts on ITS job copy (quota hold, unreachable model); the
         # firing scheduler's bookkeeping reads them off its own dict, so they ride the result.
         flags = {key: job[key] for key in RUN_JOB_FLAGS if key in job}

@@ -40,7 +40,7 @@ async def _heartbeat(connection, ref, params, action):
     rules; a resumed heartbeat re-registers with the gateway's poller, a cleared one leaves it."""
     from pathlib import Path
     from gateway.platforms.base import MessageEvent
-    from gateway.run import _profile_runtime_scope
+    from gateway.run import _async_profile_runtime_scope
     from gateway.session_busy_controls import authorize
     from gateway.session_local import authorize_local_source
     from hermes_cli.loops import heartbeat_control_output
@@ -52,7 +52,7 @@ async def _heartbeat(connection, ref, params, action):
     authority._require_admission_open()
     runner = authority.runner
     word = _HEARTBEAT_ACTIONS[action]
-    with _profile_runtime_scope(Path(authority.profile_id)):
+    async with _async_profile_runtime_scope(Path(authority.profile_id)):
         mgr, entry = await runner._get_heartbeat_manager_for_event(MessageEvent(text='/loop', source=live.source))
         if mgr is None or not mgr.has_heartbeat():
             return {'type': 'exec', 'output': 'No active loop.'}
@@ -70,7 +70,7 @@ async def _subgoal(connection, ref, params, action, args):
     from pathlib import Path
     from agent.i18n import t
     from gateway.platforms.base import MessageEvent
-    from gateway.run import _profile_runtime_scope
+    from gateway.run import _async_profile_runtime_scope
     from gateway.session_busy_controls import authorize
     from gateway.session_local import authorize_local_source
     authority = connection.authority
@@ -79,7 +79,7 @@ async def _subgoal(connection, ref, params, action, args):
     if authorize_local_source(authority.runner, live.source) is not True:
         raise AuthorityRefusal('permission_denied')
     authority._require_admission_open()
-    with _profile_runtime_scope(Path(authority.profile_id)):
+    async with _async_profile_runtime_scope(Path(authority.profile_id)):
         mgr, _entry = await authority.runner._get_goal_manager_for_event(
             MessageEvent(text='/goal', source=live.source))
         if mgr is None:

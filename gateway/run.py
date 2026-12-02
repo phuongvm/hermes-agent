@@ -1669,22 +1669,21 @@ def _profile_runtime_scope(
     ``os.environ``, so subprocesses never inherit cross-profile secrets."""
     from agent.runtime_scope import bind_state, scope_for_profile
 
-    # One bind: the runtime scope first, then home override, secrets (hydrated under that home
-    # unless the caller prepared them off-loop) and the profile's COMPLETE terminal policy, never
-    # ambient TERMINAL_* a prior turn set (first-writer-wins backend leak; #68559).
+    # One bind: runtime scope, home override, secrets (hydrated unless prepared off-loop) and
+    # complete terminal policy, never ambient TERMINAL_* a prior turn set (#68559).
     tokens = bind_state(scope_for_profile(profile_home), secrets=prepared_secret_scope,
                         hydrate_secrets=hydrate_secrets, terminal_policy=prepared_terminal_scope)
     try:
         yield
     finally:
         tokens.reset()
+_profile_runtime_scope._is_default_profile_scope = True
 
 
 @_asynccontextmanager
 async def _async_profile_runtime_scope(profile_home: Path):
-    from gateway.run_profile_scope import prepare_profile_runtime_scope as prepare  # file reads off the loop (#144883)
-    secrets, terminal = await asyncio.to_thread(prepare, Path(profile_home), _load_profile_secret_scope, _profile_runtime_scope)
-    with _profile_runtime_scope(Path(profile_home), secrets, prepared_terminal_scope=terminal):
+    from gateway.run_profile_scope import enter_async_profile_runtime_scope  # file reads off the loop (#144883)
+    async with enter_async_profile_runtime_scope(profile_home, _load_profile_secret_scope, _profile_runtime_scope):
         yield
 
 
@@ -1750,7 +1749,7 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
             started = time.monotonic()
             logger.info("MCP tool discovery starting for profile '%s'", profile_name)
             try:
-                with _profile_runtime_scope(Path(profile_home)):
+                async with _async_profile_runtime_scope(Path(profile_home)):
                     await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
             except Exception:
                 logger.warning("MCP tool discovery failed for profile '%s' after %.2fs", profile_name, time.monotonic() - started, exc_info=True)

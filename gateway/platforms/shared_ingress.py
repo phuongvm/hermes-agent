@@ -157,7 +157,7 @@ async def dispatch_profile_ingress(
     forwarded = request.clone(rel_url=rel_url, client_max_size=chosen._client_max_size)
     if scoped:
         return await chosen._handle(forwarded)
-    from gateway.run import _profile_runtime_scope
+    from gateway.run import _async_profile_runtime_scope
     from hermes_cli.profiles import get_profile_dir
-    with _profile_runtime_scope(get_profile_dir(profile)):
+    async with _async_profile_runtime_scope(get_profile_dir(profile)):
         return await chosen._handle(forwarded)

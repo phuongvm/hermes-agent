@@ -1499,37 +1499,37 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         return resolve_request_profile(self, request)
 
     @staticmethod
-    def _profile_scope(profile: Optional[str]):
-        """Enter the multiplex profile runtime scope, or a no-op when unset. No prefix AND
-        multiplexing active enters the DEFAULT profile's scope (an unscoped run would raise
-        UnscopedSecretError on its first credential read); single-profile gateways no-op.
-
-        Single-profile gateways keep the no-op — ``get_secret`` falls through to ``os.environ`` there,
-        unchanged. See #61276.
-        """
+    def _scope_for_profile(profile: Optional[str], scope_factory):
         if not profile:
             with suppress(Exception):
                 from agent.secret_scope import is_multiplex_active
                 if is_multiplex_active():
-                    from gateway.run import _profile_runtime_scope
                     from hermes_constants import get_hermes_home
-                    return _profile_runtime_scope(get_hermes_home())
+                    return scope_factory(get_hermes_home())
             return nullcontext()
-        from gateway.run import _profile_runtime_scope
         from hermes_cli.profiles import get_profile_dir
-        return _profile_runtime_scope(get_profile_dir(profile))
+        return scope_factory(get_profile_dir(profile))
+
+    @staticmethod
+    def _profile_scope(profile: Optional[str]):
+        """Sync multiplex profile runtime scope (#61276 default-home fallback; single-profile no-ops)."""
+        from gateway.run import _profile_runtime_scope
+        return APIServerAdapter._scope_for_profile(profile, _profile_runtime_scope)
+    _profile_scope.__func__._is_default_profile_scope = True
+
+    def _async_profile_scope(self, profile: Optional[str]):
+        from gateway.run import _async_profile_runtime_scope
+        from gateway.run_profile_scope import enter_async_adapter_profile_scope
+        return enter_async_adapter_profile_scope(self._profile_scope, profile, lambda p: self._scope_for_profile(p, _async_profile_runtime_scope))
 
     async def _handle_profile_ingress(self, request: web.Request) -> web.StreamResponse:
-        """``/p/<profile>/<tail>`` → the served profile's shared-listener adapter (already scoped by the
-        prefix middleware); a profile with no adapter for the path is a 404, never the default's."""
+        """``/p/<profile>/<tail>`` → the served profile's shared-listener adapter (already scoped)."""
         from gateway.platforms.shared_ingress import dispatch_profile_ingress
         return await dispatch_profile_ingress(
-            self.gateway_runner, _api_request_profile.get(), request.match_info.get("tail", ""), request,
-            scoped=True)
+            self.gateway_runner, _api_request_profile.get(), request.match_info.get("tail", ""), request, scoped=True)
 
     def _make_profile_prefix_middleware(self):
-        """Reject unknown /p/<profile>/ prefixes and scope the request home."""
-
+        """Reject unknown /p/<profile>/ prefixes and scope the request home off-loop."""
         @web.middleware
         async def profile_prefix_middleware(request: web.Request, handler):
             profile = self._resolve_request_profile(request)
@@ -1538,7 +1538,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 return rejection_response(request)
             token = _api_request_profile.set(profile)
             try:
-                with self._profile_scope(profile):
+                async with self._async_profile_scope(profile):
                     return await handler(request)
             finally:
                 _api_request_profile.reset(token)

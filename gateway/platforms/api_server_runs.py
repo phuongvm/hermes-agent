@@ -763,7 +763,7 @@ async def _admit_run_to_authority(
     from gateway.session_api_turn import admit_api_turn_async
     from gateway.session_contract import SessionRef
     try:
-        with self._profile_scope(launch.request_profile):
+        async with self._async_profile_scope(launch.request_profile):
             launch.admission = await admit_api_turn_async(self, user_message=launch.user_message,
                 conversation_history=launch.conversation_history, active_run_id=run_id,
                 run_owner_scope=self._run_owners[run_id],
@@ -1163,7 +1163,7 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             served_runtime = ((usage or {}).get("runtime") if isinstance(usage, dict) else None) or (
                 result.get("runtime") if isinstance(result, dict) else None) or {}
         else:
-            with self._profile_scope(run.request_profile):
+            async with self._async_profile_scope(run.request_profile):
                 agent = self._create_agent(
                     stream_delta_callback=_text_cb, tool_progress_callback=self._make_run_event_callback(run_id, loop),
                     interim_assistant_callback=_interim_cb, **run.agent_kwargs)

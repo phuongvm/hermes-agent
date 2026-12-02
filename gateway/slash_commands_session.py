@@ -801,8 +801,8 @@ class GatewaySessionCommandsMixin:
         does not install — unscoped, /compress would raise ``UnscopedSecretError``."""
         if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
             return await self._handle_compress_command_inner(event)
-        from gateway.run import _profile_runtime_scope
-        with _profile_runtime_scope(self._resolve_profile_home_for_source(event.source)):
+        from gateway.run import _async_profile_runtime_scope
+        async with _async_profile_runtime_scope(self._resolve_profile_home_for_source(event.source)):
             return await self._handle_compress_command_inner(event)
 
     async def _compress_codex_app_server_session(self, session_key: str, session_id: str) -> str:

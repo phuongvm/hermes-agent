@@ -230,7 +230,7 @@ async def _handle_room_member_grant_refresh(
         if remaining <= 0 or requested <= 0:
             raise ValueError("room grant renewal horizon expired")
         dispatch_ttl = min(requested, MAX_DISPATCH_GRANT_TTL_SECONDS, remaining)
-        with self._profile_scope(profile):
+        async with self._async_profile_scope(profile):
             execution_policy = execution_policy_mapping(target_profile=profile)
         _require_unchanged_execution_policy(claims, execution_policy)
         token = issue_room_grant(

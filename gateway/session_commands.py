@@ -472,7 +472,7 @@ async def execute_command(connection, ref, params, *, dispatch=False):
     if params.get('profile') and not profile_matches_home(params['profile'], home):
         raise AuthorityRefusal('profile_mismatch')
 
-    from gateway.run import _profile_runtime_scope
+    from gateway.run import _async_profile_runtime_scope, _profile_runtime_scope
     def resolve():
         with _profile_runtime_scope(home):
             return _resolve_alias(name, arg)
@@ -516,9 +516,10 @@ async def execute_command(connection, ref, params, *, dispatch=False):
         await before()  # mid-run the busy dispatcher fires it once it accepts the command (``BUSY_ACCEPTED``)
     if runner_command is not None:
         from gateway.plugin_command_choice import viewer_choices
-        with (_profile_runtime_scope(home), _session_workspace(authority.runner, live.source),
-              viewer_choices(live, ref.session_id, _ask_owner(params))):
-            output = await _run_runner_command(authority.runner, live, name, arg, *runner_command)
+        async with _async_profile_runtime_scope(home):
+            with (_session_workspace(authority.runner, live.source),
+                  viewer_choices(live, ref.session_id, _ask_owner(params))):
+                output = await _run_runner_command(authority.runner, live, name, arg, *runner_command)
         return {'type': 'exec', 'output': _text(output)}
     if definition is None:
         def build():  # in the session's folder: its trusted project skills, as its catalog lists them
@@ -540,25 +541,25 @@ async def execute_command(connection, ref, params, *, dispatch=False):
     runner = authority.runner
     prompt = None
     # Use the registry's existing busy contract, not a local approximation.
-    with (_profile_runtime_scope(home), _session_workspace(runner, live.source), capture() as sink,
-          _accepting(before)):
-        if authority._handle(ref).execution_state != 'idle':
-            output = await runner._dispatch_busy_slash_command(event, definition, live.route, live.source)
-        elif canonical in _PROMPT_COMMANDS:
-            await before()  # a no-op unless the turn ended since the check above
-            handled, output = await getattr(runner, '_hm_cmd_' + canonical.replace('-', '_'))(
-                event, live.source, live.route)
-            if not handled:
-                prompt = event.text
-        else:
-            await before()
-            if canonical == 'reasoning':
-                from gateway.run_config_loaders import GatewayConfigLoadersMixin
-                from gateway.session_setting_commands import commit_reasoning_command
-                await commit_reasoning_command(authority, actor, ref,
-                                               *GatewayConfigLoadersMixin._parse_reasoning_command_args(arg))
-            handler = runner._command_handler_table((canonical,))[canonical]
-            output = await handler(event)
+    async with _async_profile_runtime_scope(home):
+        with (_session_workspace(runner, live.source), capture() as sink, _accepting(before)):
+            if authority._handle(ref).execution_state != 'idle':
+                output = await runner._dispatch_busy_slash_command(event, definition, live.route, live.source)
+            elif canonical in _PROMPT_COMMANDS:
+                await before()  # a no-op unless the turn ended since the check above
+                handled, output = await getattr(runner, '_hm_cmd_' + canonical.replace('-', '_'))(
+                    event, live.source, live.route)
+                if not handled:
+                    prompt = event.text
+            else:
+                await before()
+                if canonical == 'reasoning':
+                    from gateway.run_config_loaders import GatewayConfigLoadersMixin
+                    from gateway.session_setting_commands import commit_reasoning_command
+                    await commit_reasoning_command(authority, actor, ref,
+                                                   *GatewayConfigLoadersMixin._parse_reasoning_command_args(arg))
+                handler = runner._command_handler_table((canonical,))[canonical]
+                output = await handler(event)
     if canonical in _APPROVAL_COMMANDS:
         # Settle the answered prompt for every viewer now (`approval.settled`), as approval.respond does.
         handle = authority._handle(ref)

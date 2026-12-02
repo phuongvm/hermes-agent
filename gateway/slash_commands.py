@@ -319,8 +319,8 @@ class GatewaySlashCommandsMixin(
         if getattr(getattr(self, "config", None), "multiplex_profiles", False):
             profile_name = (getattr(source, "profile", "") or "").strip()
             try:
-                from gateway.run import _profile_runtime_scope
-                with _profile_runtime_scope(self._resolve_profile_home_for_source(source)):
+                from gateway.run import _async_profile_runtime_scope
+                async with _async_profile_runtime_scope(self._resolve_profile_home_for_source(source)):
                     display = display_hermes_home()
             except Exception:
                 display = display_hermes_home()

@@ -540,6 +540,19 @@ class WebhookAdapter(BasePlatformAdapter):
         from gateway.run import _profile_runtime_scope
         from hermes_cli.profiles import get_profile_dir
         return _profile_runtime_scope(get_profile_dir(profile))
+    _profile_scope.__func__._is_default_profile_scope = True
+
+    def _async_profile_scope(self, profile: Optional[str]):
+        """Off-loop async twin of :meth:`_profile_scope` (#144883)."""
+        def _build(resolved: Optional[str]):
+            if not resolved or not isinstance(resolved, str):
+                return nullcontext()
+            from gateway.run import _async_profile_runtime_scope
+            from hermes_cli.profiles import get_profile_dir
+            return _async_profile_runtime_scope(get_profile_dir(resolved))
+
+        from gateway.run_profile_scope import enter_async_adapter_profile_scope
+        return enter_async_adapter_profile_scope(self._profile_scope, profile, _build)
 
     async def _read_authenticated_body(self, request: web.Request, route_name: str,
                                        route_config: dict) -> tuple[Optional[bytes], Optional[web.Response]]:
@@ -626,7 +639,7 @@ class WebhookAdapter(BasePlatformAdapter):
                 # The job store (cron/jobs.json) and the run belong to the ROUTED profile, not the gateway's
                 # default home; to_thread copies contextvars so the scope follows. A cron job is a full agent
                 # run (minutes) — keep it off the gateway event loop.
-                with self._profile_scope(profile):
+                async with self._async_profile_scope(profile):
                     result = await asyncio.to_thread(execute_job_for_event, job_ref, event_context)
                 if not result.get("success"):
                     logger.warning("[webhook] cron-trigger job=%s route=%s did not complete cleanly: %s", job_ref,
@@ -719,7 +732,7 @@ class WebhookAdapter(BasePlatformAdapter):
         # Script, prompt render and skill lookup read the profile's home (skills/, config); the runner
         # only enters the routed profile's scope later around handle_message, so enter it here.
         # See #67277.
-        with self._profile_scope(profile):
+        async with self._async_profile_scope(profile):
             script = route_config.get("script")
             if script:
                 # Shells out (up to its timeout) — worker thread so the loop isn't blocked; to_thread
@@ -1067,7 +1080,7 @@ class WebhookAdapter(BasePlatformAdapter):
         # Whole leg under the routed profile's scope: the home channel comes from THAT profile's config
         # (``self.gateway_runner.config`` is the default profile's), and the adapter's send reads its
         # credentials through the profile secret scope.
-        with self._profile_scope(profile):
+        async with self._async_profile_scope(profile):
             if not chat_id:
                 home = self._delivery_config(profile).get_home_channel(target_platform)
                 if not home:
