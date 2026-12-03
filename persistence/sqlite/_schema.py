@@ -1078,6 +1078,14 @@ def _init_schema(holder: StoreHolder):
         LEGACY_REFUSAL_REPAIR_DONE, advance_legacy_refusal_repair,
     )
     cursor = holder._conn.cursor()
+    # Migrate fork's legacy partial idx_state_meta_local_lineage (ON state_meta(key) WHERE ...)
+    # to upstream's canonical expression index (ON state_meta(LOCAL_LINEAGE_LEN_EXPR)) before
+    # CREATE INDEX IF NOT EXISTS runs in SCHEMA_SQL.
+    _legacy_lineage_idx = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_state_meta_local_lineage'"
+    ).fetchone()
+    if _legacy_lineage_idx and _legacy_lineage_idx[0] and "WHERE" in _legacy_lineage_idx[0].upper():
+        cursor.execute("DROP INDEX idx_state_meta_local_lineage")
     cursor.executescript(SCHEMA_SQL)
     # Before the table rebuilds below: renaming a table re-parses every trigger, and the retired
     # index's triggers name a tokenizer this process cannot load.

@@ -456,7 +456,7 @@ def _refresh_credentials_after_401(
         and not _retry.anthropic_auth_retry_attempted
     ):
         _retry.anthropic_auth_retry_attempted = True
-        if agent._try_refresh_anthropic_client_credentials():
+        if agent._try_refresh_anthropic_client_credentials() or agent._refresh_anthropic_after_401():
             _plines(agent, "🔐 Anthropic credentials refreshed after 401. Retrying request...")
             return True
         _print_anthropic_401_diagnostics(agent, agent._anthropic_api_key)
@@ -644,9 +644,8 @@ def _usage_window_reset_context(agent) -> dict[str, float]:
     pool keeps its default bench."""
     try:
         from agent.credits_tracker import window_stop_resets_at_ms
-        from agent.plan_limits import current_model_is_top_tier
         state = getattr(agent, "_credits_state", None)
-        resets_ms = (window_stop_resets_at_ms(state, model_is_top_tier=current_model_is_top_tier(agent))
+        resets_ms = (window_stop_resets_at_ms(state)
                      if state is not None else None)
     except Exception:
         logger.debug("usage-window reset unavailable for the pool", exc_info=True)
@@ -1791,9 +1790,9 @@ def _is_genuine_nous_rate_limit(agent: Any, api_error: Exception, error_context:
     _genuine = False
     try:
         from agent.nous_rate_guard import (
-            is_genuine_nous_rate_limit, is_long_welcome_rate_limit, record_nous_rate_limit)
+            is_genuine_nous_rate_limit, is_long_welcome_rate_limit, record_turn_rate_limit)
         _err_resp = getattr(api_error, "response", None)
-        _err_hdrs = getattr(_err_resp, "headers", None) if _err_resp else None
+        _err_hdrs = getattr(_err_resp, "headers", None)
         from hermes_cli.anon_auth import is_anonymous_agent
         anonymous = is_anonymous_agent(agent)
         _classified_ctx = getattr(classified, "error_context", None) or {}
@@ -1804,7 +1803,7 @@ def _is_genuine_nous_rate_limit(agent: Any, api_error: Exception, error_context:
             or is_genuine_nous_rate_limit(headers=_err_hdrs, last_known_state=agent._rate_limit_state))
         if _genuine:
             _merged = {**(error_context if isinstance(error_context, dict) else {}), **_classified_ctx}
-            record_nous_rate_limit(headers=_err_hdrs, error_context=_merged, anonymous=anonymous)
+            record_turn_rate_limit(agent, _err_hdrs, _merged, classified, anonymous)
         else:
             logger.info(
                 "Nous 429 looks like upstream capacity "

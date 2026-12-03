@@ -7,8 +7,8 @@ from contextlib import closing
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store import local as local_module
 from persistence.sqlite.conversation._store.local import (
+    LOCAL_LINEAGE_LEN_EXPR,
     POLICY_PREFIX,
     _cached_local_lineage_index,
     local_lineage_index,
@@ -73,103 +73,155 @@ def test_read_only_legacy_database_needs_no_schema_change(tmp_path):
     finally:
         db.close()
     assert path.read_bytes() == before
+def test_local_lineage_lookup_is_served_by_the_expression_index(db):
+    """The projection must seek idx_state_meta_local_lineage instead of scanning every receipt."""
+    conn = db._conn
+    assert conn is not None
+    indexes = {row[1] for row in conn.execute("PRAGMA index_list('state_meta')")}
+    assert 'idx_state_meta_local_lineage' in indexes
+    # Enough rows that the planner's choice reflects the query shape, not a tiny table.
+    conn.executemany(
+        'INSERT INTO state_meta(key, value) VALUES(?, ?)',
+        ((POLICY_PREFIX + f'plain-{i}', json.dumps({
+            'session_id': f'plain-{i}', 'lineage': [f'plain-{i}'],
+        })) for i in range(200)),
+    )
+    conn.commit()
+    plan = ' | '.join(row[-1] for row in conn.execute(
+        f'EXPLAIN QUERY PLAN SELECT value FROM state_meta WHERE {LOCAL_LINEAGE_LEN_EXPR} > 1'
+    ))
+    assert 'USING INDEX idx_state_meta_local_lineage' in plan, plan
+    assert 'SCAN' not in plan, plan
 
 
-class _RecordingConn:
-    """Forwards ``execute`` to *conn* while capturing exact ``(sql, params)`` before parameter expansion."""
+def test_indexed_predicate_matches_the_receipt_scan_it_replaced(db):
+    """Rows and answers must stay identical to the old key-range + JSON predicate (#152507)."""
+    conn = db._conn
+    assert conn is not None
+    receipts = {
+        'two': {'session_id': 'two', 'lineage': ['two', 'three']},
+        'three': {'session_id': 'three', 'lineage': ['three', 'four', 'five']},
+        'one': {'session_id': 'one', 'lineage': ['one']},
+        'empty': {'session_id': 'empty'},
+    }
+    conn.executemany(
+        'INSERT INTO state_meta(key, value) VALUES(?, ?)',
+        ((POLICY_PREFIX + name, json.dumps(body)) for name, body in receipts.items()),
+    )
+    conn.execute('INSERT INTO state_meta(key, value) VALUES(?, ?)', (POLICY_PREFIX + 'broken', '{not json'))
+    conn.execute(
+        'INSERT INTO state_meta(key, value) VALUES(?, ?)',
+        ('gateway.api.binding.v1:x', json.dumps({'lineage': ['a', 'b']})),
+    )
+    conn.commit()
+    indexed = sorted(row[0] for row in conn.execute(
+        f'SELECT key FROM state_meta WHERE {LOCAL_LINEAGE_LEN_EXPR} > 1'
+    ))
+    scanned = sorted(row[0] for row in conn.execute(
+        "SELECT key FROM state_meta NOT INDEXED WHERE key GLOB ? AND json_valid(value) "
+        "AND json_array_length(value, '$.lineage') > 1",
+        (POLICY_PREFIX + '*',),
+    ))
+    assert indexed == scanned
+    assert indexed == [POLICY_PREFIX + name for name in ('owner', 'three', 'two')]
 
-    def __init__(self, conn):
-        self._conn = conn
-        self.calls = []
 
-    def execute(self, sql, *args):
-        params = args[0] if args else ()
-        self.calls.append((sql, params))
-        return self._conn.execute(sql, *args)
-
-
-def _lineage_query_plan(conn):
-    recorder = _RecordingConn(conn)
-    result = local_lineage_index(recorder)
-    scans = [(sql, params) for sql, params in recorder.calls if 'FROM state_meta' in sql]
-    assert len(scans) == 1, recorder.calls
-    sql, params = scans[0]
-    plan = ' '.join(str(row[-1]) for row in conn.execute('EXPLAIN QUERY PLAN ' + sql, params))
-    return result, plan
-
-
-def test_local_lineage_index_uses_partial_index_on_fresh_and_upgraded_stores(tmp_path):
+def test_writable_open_recreates_the_index_on_an_existing_store(tmp_path):
+    """An older store gains the index on open, and repeated opens do not fail (#152507)."""
     path = tmp_path / 'state.db'
-    expected = ({'owner'}, {'head': ('owner', ['owner', 'head'])})
-    with closing(StoreHolder(path)) as store:
-        create_session(store, 'owner', source='cli')
-        create_session(store, 'head', source='cli')
-        create_session(store, 'solo', source='cli')
-        assert store._conn is not None
-        store._conn.execute("UPDATE sessions SET end_reason='session_reset' WHERE id='owner'")
-        store._conn.executemany(
-            'INSERT INTO state_meta(key,value) VALUES(?,?)',
-            [
-                (POLICY_PREFIX + 'owner', json.dumps({'session_id': 'owner', 'lineage': ['owner', 'head']})),
-                (POLICY_PREFIX + 'solo', json.dumps({'session_id': 'solo', 'lineage': ['solo'], 'pad': 'x' * 4096})),
-                (POLICY_PREFIX + 'broken', 'nope'),
-            ],
-        )
-        store._conn.commit()
-        with store._read_ctx() as reader:
-            result, plan = _lineage_query_plan(reader)
-            unpinned_plan = ' '.join(
-                str(row[-1])
-                for row in reader.execute(
-                    "EXPLAIN QUERY PLAN SELECT value FROM state_meta "
-                    "WHERE key GLOB 'gateway.local_policy.v1:*' AND json_valid(value) "
-                    "AND json_array_length(value, '$.lineage') > 1"
-                )
-            )
-        assert result == expected
-        assert 'idx_state_meta_local_lineage' in plan, plan
-        assert 'idx_state_meta_local_lineage' in unpinned_plan, unpinned_plan
+    db = StoreHolder(path)
+    try:
+        create_session(db, 'owner', source='cli')
+        create_session(db, 'head', source='cli')
+        assert db._conn is not None
+        db._conn.execute("UPDATE sessions SET end_reason='session_reset' WHERE id='owner'")
+        db._conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (
+            POLICY_PREFIX + 'owner', json.dumps({'session_id': 'owner', 'lineage': ['owner', 'head']})))
+        db._conn.commit()
+    finally:
+        db.close()
+    raw = sqlite3.connect(path)
+    raw.execute('DROP INDEX idx_state_meta_local_lineage')
+    raw.commit()
+    raw.close()
+    for _ in range(2):
+        db = StoreHolder(path)
+        try:
+            assert db._conn is not None
+            indexes = {row[1] for row in db._conn.execute("PRAGMA index_list('state_meta')")}
+            assert 'idx_state_meta_local_lineage' in indexes
+            with db._read_ctx() as reader:
+                assert _cached_local_lineage_index(db, reader) == (
+                    {'owner'}, {'head': ('owner', ['owner', 'head'])})
+        finally:
+            db.close()
 
-    # Simulate a pre-index store carrying stale early ANALYZE stats, then verify drift-free read + writable upgrade.
+
+def test_writable_open_migrates_legacy_partial_local_lineage_index(tmp_path):
+    """Stores carrying the legacy partial idx_state_meta_local_lineage migrate to the expression index."""
+    path = tmp_path / 'state.db'
+    with closing(StoreHolder(path)) as db:
+        create_session(db, 'owner', source='cli')
+        create_session(db, 'head', source='cli')
+        assert db._conn is not None
+        db._conn.execute("UPDATE sessions SET end_reason='session_reset' WHERE id='owner'")
+        db._conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (
+            POLICY_PREFIX + 'owner', json.dumps({'session_id': 'owner', 'lineage': ['owner', 'head']})))
+        db._conn.commit()
     with closing(sqlite3.connect(path)) as raw:
-        raw.execute('DROP INDEX IF EXISTS idx_state_meta_local_lineage')
-        raw.execute('ANALYZE')
-        raw.executemany(
-            'INSERT INTO state_meta(key,value) VALUES(?,?)',
-            [
-                (f'{POLICY_PREFIX}bulk-{i}', json.dumps({'session_id': f's-{i}', 'lineage': [f's-{i}']}))
-                for i in range(200)
-            ],
+        raw.execute('DROP INDEX idx_state_meta_local_lineage')
+        raw.execute(
+            "CREATE INDEX idx_state_meta_local_lineage ON state_meta(key) "
+            "WHERE key GLOB 'gateway.local_policy.v1:*' AND json_valid(value) "
+            "AND json_array_length(value, '$.lineage') > 1"
         )
         raw.commit()
-
-    assert open_store_admin(path).schema_drift_reason() is None
-    with open_persistence_reader(path, check_drift=True) as reader:
-        reader.ready()
-
     with closing(StoreHolder(path)) as upgraded:
-        with upgraded._read_ctx() as reader:
-            result, plan = _lineage_query_plan(reader)
-        assert result == expected
-        assert 'idx_state_meta_local_lineage' in plan, plan
+        assert upgraded._conn is not None
+        ddl = upgraded._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_state_meta_local_lineage'"
+        ).fetchone()[0]
+        assert 'WHERE' not in ddl.upper(), ddl
+        plan = ' | '.join(row[-1] for row in upgraded._conn.execute(
+            f'EXPLAIN QUERY PLAN SELECT value FROM state_meta WHERE {LOCAL_LINEAGE_LEN_EXPR} > 1'
+        ))
+        assert 'USING INDEX idx_state_meta_local_lineage' in plan, plan
 
 
-def test_local_lineage_index_falls_back_when_policy_prefix_is_overridden(db, monkeypatch):
-    assert db._conn is not None
-    create_session(db, 'custom-owner', source='cli')
-    create_session(db, 'custom-head', source='cli')
-    db._conn.execute("UPDATE sessions SET end_reason='session_reset' WHERE id='custom-owner'")
-    db._conn.execute(
-        'INSERT INTO state_meta(key,value) VALUES(?,?)',
-        (
-            'custom.policy.v1:custom-owner',
-            json.dumps({'session_id': 'custom-owner', 'lineage': ['custom-owner', 'custom-head']}),
-        ),
+def test_local_lineage_work_does_not_scale_with_single_segment_receipts(db):
+    """Uncached lookups must not parse every unrelated policy snapshot (#152507, #155093)."""
+    conn = db._conn
+    assert conn is not None
+
+    def lookup_work():
+        steps = 0
+
+        def tick():
+            nonlocal steps
+            steps += 1
+            return 0
+
+        conn.set_progress_handler(tick, 1)
+        try:
+            result = local_lineage_index(conn)
+        finally:
+            conn.set_progress_handler(None, 0)
+        return steps, result
+
+    before_steps, before = lookup_work()
+    assert before == ({'owner'}, {'head': ('owner', ['owner', 'head'])})
+    config = 'x' * 4096
+    conn.executemany(
+        'INSERT INTO state_meta(key, value) VALUES(?, ?)',
+        ((POLICY_PREFIX + f'ordinary-{i}', json.dumps({
+            'session_id': f'ordinary-{i}', 'lineage': [f'ordinary-{i}'],
+            'policy': {'config_json': config},
+        })) for i in range(400)),
     )
-    db._conn.commit()
-    monkeypatch.setattr(local_module, 'POLICY_PREFIX', 'custom.policy.v1:')
-    with db._read_ctx() as reader:
-        assert local_lineage_index(reader) == (
-            {'custom-owner'},
-            {'custom-head': ('custom-owner', ['custom-owner', 'custom-head'])},
-        )
+    conn.commit()
+
+    after_steps, after = lookup_work()
+    assert after == before
+    # SQLite VM steps, not elapsed time: an index seek stays bounded as the
+    # store accumulates receipts without resets; the old JSON scan is O(rows).
+    assert after_steps - before_steps < 100, (before_steps, after_steps)

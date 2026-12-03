@@ -71,6 +71,18 @@ def get_managed_dir(*, strict: bool = False) -> Optional[Path]:
     return p
 
 
+def _raise_if_managed_dir_unreadable() -> None:
+    """For strict loads that found no scope: ``Path.is_dir`` also says False when the stat fails,
+    which must not read as "no managed scope"."""
+    override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
+    if not override and _under_pytest():
+        return
+    try:
+        (Path(override) if override else _DEFAULT_MANAGED_DIR).stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return
+
+
 def invalidate_managed_cache() -> None:
     """Drop cached managed config/env. For tests and post-edit reloads."""
     with _CACHE_LOCK:
@@ -118,6 +130,8 @@ def _cached_read(path: Path, cache: dict[str, tuple], parse, *, strict: bool = F
 def _load_managed_file(name: str, cache: dict[str, tuple], parse, *, strict: bool = False) -> dict:
     managed_dir = get_managed_dir(strict=True) if strict else get_managed_dir()
     if managed_dir is None:
+        if strict:
+            _raise_if_managed_dir_unreadable()
         return {}
     if strict:
         path = managed_dir / name
@@ -128,10 +142,12 @@ def _load_managed_file(name: str, cache: dict[str, tuple], parse, *, strict: boo
                 raise NotADirectoryError("managed scope is not a directory")
             return {}
         parsed = parse(path)
-        if parsed is not None and not isinstance(parsed, dict):
-            raise TypeError("managed config root is not a mapping")
-    else:
-        parsed = _cached_read(managed_dir / name, cache, parse)
+        if isinstance(parsed, dict):
+            return parsed
+        if parsed is not None:
+            raise ValueError(f"managed {name}: the top level must be a mapping")
+        return {}
+    parsed = _cached_read(managed_dir / name, cache, parse, strict=False)
     return parsed if isinstance(parsed, dict) else {}
 
 
@@ -143,8 +159,12 @@ def load_managed_config(*, strict: bool = False) -> dict:
 
     if not get_config_backend().honors_managed_config():
         return {}
-    return _load_managed_file("config.yaml", _CONFIG_CACHE, lambda p: fast_safe_load(p.read_text(encoding="utf-8-sig")),
-                              strict=strict)
+    return _load_managed_file("config.yaml", _CONFIG_CACHE, _parse_managed_config, strict=strict)
+
+
+def _parse_managed_config(path: Path):
+    doc = fast_safe_load(path.read_text(encoding="utf-8-sig"))
+    return {} if doc is None else doc  # an empty file is an empty layer; `[]` or `false` is malformed
 
 
 def load_managed_env() -> dict[str, str]:
@@ -168,33 +188,42 @@ def _merge_catalog(base, override, *, depth: int = 0):
                        for key, value in override.items()}}
 
 
+def promote_bare_models(config: dict, managed: dict) -> tuple[dict, dict]:
+    """Promote bare root ``model: x`` strings to ``{"default": x}`` before the deep merge: always on
+    the managed side, and on the user side when the managed model is a mapping, so a managed
+    ``model.provider`` keeps the user's model. A promoted side is a shallow copy; the other is
+    returned as passed."""
+    if isinstance(managed.get("model"), str):
+        managed = {**managed, "model": {"default": managed["model"]}}
+    if isinstance(config.get("model"), str) and isinstance(managed.get("model"), dict):
+        config = {**config, "model": {"default": config["model"]}}
+    return config, managed
+
+
 def apply_managed_overlay(config: dict, *, strict: bool = False) -> dict:
     """Overlay administrator-pinned config values on top of an already-built dict.
 
     ``${VAR}`` refs in the managed config expand against the PROCESS env only, so a user cannot
     shadow a managed literal via a ref they control; a bare root ``model: x/y`` string is promoted
     to ``model.default`` so it can't clobber the dict shape callers expect; managed values
-    deep-merge ON TOP per leaf while sibling keys stay user-controlled. Fail-open: returns
-    ``config`` unchanged when no scope is present or on any error. Mutates and returns ``config``.
+    deep-merge ON TOP per leaf while sibling keys stay user-controlled. Returns ``config`` unchanged
+    when no scope is present; an error also returns it unchanged, or raises under *strict*.
+    Otherwise returns a merged copy.
     """
     try:
-        managed = load_managed_config(strict=True) if strict else load_managed_config()
+        managed = load_managed_config(strict=strict)
         if not managed:
             return config
         # Imported lazily to avoid an import cycle (config imports managed_scope).
         from hermes_cli.config import _deep_merge, _expand_env_vars, _normalize_root_model_keys
         managed_expanded = _normalize_root_model_keys(_expand_env_vars(managed))
-        # _normalize_root_model_keys only promotes the string when root provider/base_url
-        # keys exist to migrate; handle the bare case here (matches cli.py) so _deep_merge
-        # never replaces the caller's ``model`` dict with a string.
-        if isinstance(managed_expanded.get("model"), str):
-            managed_expanded = dict(managed_expanded)
-            managed_expanded["model"] = {"default": managed_expanded["model"]}
-        if strict and "prerequisite_catalog" in managed_expanded:
+        config_promoted, managed_promoted = promote_bare_models(config, managed_expanded)
+        if strict and "prerequisite_catalog" in managed_promoted:
             key = "prerequisite_catalog"
-            catalog = _merge_catalog(config.get(key), managed_expanded.pop(key))
-            return {**_deep_merge(config, managed_expanded), key: catalog}
-        return _deep_merge(config, managed_expanded)
+            managed_promoted = dict(managed_promoted)
+            catalog = _merge_catalog(config_promoted.get(key), managed_promoted.pop(key))
+            return {**_deep_merge(config_promoted, managed_promoted), key: catalog}
+        return _deep_merge(config_promoted, managed_promoted)
     except Exception:
         if strict:
             raise
