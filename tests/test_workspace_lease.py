@@ -1988,3 +1988,80 @@ def test_atomic_fenced_git_ref_update_ff_only_zero_checkout(tmp_path: Path, monk
     # (h) Backward compatibility: default reset-mode remains 'hard' and 'mixed' still works
     assert coord.atomic_fenced_git_ref_update("repo:oss/crew", token, repo, "refs/heads/main", sha2, sha3, reset_mode="mixed") == sha2
     assert coord.atomic_fenced_git_ref_update("repo:oss/crew", token, repo, "refs/heads/main", sha3, sha2) == sha3
+
+
+def test_git_ref_update_index_lock_guard_and_cli_stderr_surfacing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pre-flight index.lock guard prevents half-cutover; CLI surfaces CalledProcessError stderr."""
+    repo = tmp_path / "locked_repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "c1"], check=True, capture_output=True)
+    sha1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "c2"], check=True, capture_output=True)
+    sha2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(repo), "reset", "--hard", sha1], check=True, capture_output=True)
+
+    lease_dir = tmp_path / "leases_lock"
+    coord = WorkspaceLeaseCoordinator(
+        lease_dir=lease_dir, process_inspector=lambda _: 1, clock=lambda: time.time()
+    )
+    token = coord.acquire_workspace_lease(
+        ("repo:oss/hermes-agent",),
+        "exclusive_cutover",
+        "cutover",
+        holder_pid=9,
+        process_start_time_ns=1,
+    ).fencing_tokens["repo:oss/hermes-agent"]
+
+    # Create stale index.lock and verify git-ref-update fails fast WITHOUT advancing HEAD
+    lock_file = repo / ".git" / "index.lock"
+    lock_file.write_bytes(b"")
+    with pytest.raises(RuntimeError, match="index.lock"):
+        coord.atomic_fenced_git_ref_update(
+            "repo:oss/hermes-agent", token, repo, "refs/heads/main", sha2, sha1
+        )
+    assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == sha1
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "v1\n"
+
+    # Simulate an already-interrupted git_ref journal entry while index.lock is present:
+    # CLI `recover` invokes git reset --hard -> CalledProcessError and MUST surface git stderr in JSON.
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/heads/main", sha2, sha1], check=True)
+    tx_entry = {
+        "tx_id": "tx_lock_recover",
+        "state": "PUBLISH_INTENT",
+        "scope": "repo:oss/hermes-agent",
+        "fencing_token": token,
+        "target_path": str(repo),
+        "backup_path": sha1,
+        "staged_path": sha2,
+        "staged_digest": sha2,
+        "started_at_epoch": time.time(),
+        "kind": "git_ref",
+        "ref_name": "refs/heads/main",
+        "reset_mode": "hard",
+    }
+    (lease_dir / "workspace_lease.journal.json").write_text(
+        json.dumps({"active_tx": tx_entry}), encoding="utf-8"
+    )
+    capsys.readouterr()
+    rc = lease_cli_main(["--lease-dir", str(lease_dir), "recover"])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["reason_code"] == "CUTOVER_ERROR"
+    assert payload["returncode"] == 128
+    assert "index.lock" in payload["stderr"]
+    assert "index.lock" in payload["message"]
+
+    # After removing stale lock, recovery finishes cleanly and updates working tree to sha2
+    lock_file.unlink()
+    rc_ok = lease_cli_main(["--lease-dir", str(lease_dir), "recover"])
+    assert rc_ok == 0
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "v2\n"

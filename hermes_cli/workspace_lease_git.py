@@ -28,6 +28,31 @@ if TYPE_CHECKING:
     from hermes_cli.workspace_lease import WorkspaceLeaseCoordinator
 
 
+def _check_git_index_lock_absent(repo: Path, ref_name: str) -> None:
+    """Fail fast before mutating refs if `<git-dir>/index.lock` already exists."""
+    res = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--git-path", "index.lock"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    if res.returncode != 0:
+        return
+    raw_path = res.stdout.strip()
+    if not raw_path:
+        return
+    lock_path = Path(raw_path)
+    if not lock_path.is_absolute():
+        lock_path = (repo / lock_path).resolve()
+    if lock_path.exists():
+        raise RuntimeError(
+            f"Git index lock file already exists at {lock_path}; "
+            f"aborting fenced update on {ref_name} before mutating refs or working tree. "
+            "Verify no git process is active in this repository, remove the stale lock file, and retry."
+        )
+
+
 def _reconcile_git_worktree_and_stash(
     repo_root: Path,
     target_sha: str,
@@ -316,6 +341,8 @@ def execute_atomic_fenced_git_ref_update(
             ["git", "-C", str(repo), "rev-parse", f"{new_sha}^{{commit}}"],
             text=True,
         ).strip()
+        if resolved_old != resolved_new or stash_dirty:
+            _check_git_index_lock_absent(repo, ref_name)
         if reset_mode == "ff-only":
             resolved_old = _validate_ff_only_preconditions(
                 repo,

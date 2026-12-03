@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -355,6 +356,38 @@ def cmd_lease(args: argparse.Namespace) -> int:
             )
         )
         return int(exc.exit_code)
+    except subprocess.CalledProcessError as exc:
+        raw_err = exc.stderr
+        raw_out = exc.stdout
+        stderr_text = (
+            raw_err.decode("utf-8", errors="replace").strip()
+            if isinstance(raw_err, bytes)
+            else str(raw_err or "").strip()
+        )
+        stdout_text = (
+            raw_out.decode("utf-8", errors="replace").strip()
+            if isinstance(raw_out, bytes)
+            else str(raw_out or "").strip()
+        )
+        detail_parts = [str(exc)]
+        if stderr_text:
+            detail_parts.append(f"stderr: {stderr_text}")
+        if stdout_text and not stderr_text:
+            detail_parts.append(f"stdout: {stdout_text}")
+        print(
+            json.dumps(
+                {
+                    "status": "FAILED",
+                    "reason_code": "CUTOVER_ERROR",
+                    "exit_code": EXIT_ERROR,
+                    "returncode": int(exc.returncode),
+                    "stderr": stderr_text,
+                    "stdout": stdout_text,
+                    "message": " | ".join(detail_parts),
+                }
+            )
+        )
+        return EXIT_ERROR
     except Exception as exc:
         print(
             json.dumps(
