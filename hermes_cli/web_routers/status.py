@@ -29,7 +29,9 @@ from gateway.status import (
     runtime_status_heartbeat_age_s, runtime_status_is_stale)
 from gateway.status_served import local_liveness_pid
 from hermes_cli import __release_date__
+from hermes_cli.browser_connect import real_profile_blocker
 from hermes_cli.config import get_config_path, get_env_path
+from hermes_cli.config_backend import supports_file_tooling
 from hermes_cli.isolated_scope import isolated_launch_profile, scope_to_launch_profile
 from hermes_cli.version_info import get_version_info
 from hermes_constants import get_process_hermes_home, profile_name_for_home
@@ -1315,6 +1317,14 @@ async def get_status(profile: Optional[str] = None,
             signed_out=signed_out,
             verified=verified,
         )
+        if verified and not signed_out:
+            status["config_file_tooling"] = supports_file_tooling()
+            blocker = await run_in_threadpool(real_profile_blocker)
+            status["real_browser_profile"] = blocker is None
+            if blocker:
+                status["real_browser_profile_blocker"] = blocker
+        if not signed_out and request is not None and (relay := getattr(request.app.state, "session_relay", None)) is not None:
+            status["session_relay"] = relay.snapshot()
 
         # The standalone dashboard of a Hermes Cloud agent is being replaced by its Webapp: a
         # signed-in caller there gets the Webapp's state and, once it serves, the address to move to

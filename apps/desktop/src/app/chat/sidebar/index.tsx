@@ -303,6 +303,12 @@ interface ChatSidebarProps extends React.ComponentProps<typeof Sidebar> {
   onTriggerCronJob: (jobId: string) => Promise<void>
 }
 
+function mergeWithProjectShelf(sessions: SessionInfo[], projectTree: readonly SidebarProjectTree[]): SessionInfo[] {
+  const shelf = projectTree.flatMap(node => node.shelfSessions ?? [])
+
+  return shelf.length ? [...sessions, ...shelf] : sessions
+}
+
 export function ChatSidebar({
   currentView: routeView,
   onNavigate,
@@ -604,10 +610,10 @@ export function ChatSidebar({
   )
 
   // Index sessions by every id a pin might be stored under — recents, cron,
-  // AND messaging, since all three can be pinned (see session-index.ts).
+  // messaging, AND project shelf rows (so pinned chats beyond page 1 resolve).
   const sessionByAnyId = useMemo(
-    () => buildSessionByAnyId(visibleSessions, visibleCronSessions, visibleMessagingSessions),
-    [visibleSessions, visibleCronSessions, visibleMessagingSessions]
+    () => buildSessionByAnyId(mergeWithProjectShelf(visibleSessions, projectTree), visibleCronSessions, visibleMessagingSessions),
+    [visibleSessions, projectTree, visibleCronSessions, visibleMessagingSessions]
   )
 
   // Local pin ids first (hand-picked order), then server-flagged pins the
@@ -619,10 +625,10 @@ export function ChatSidebar({
       resolvePinnedSessions(
         pinnedSessionIds,
         sessionByAnyId,
-        [...visibleSessions, ...cronSessions, ...messagingSessions],
+        [...mergeWithProjectShelf(visibleSessions, projectTree), ...cronSessions, ...messagingSessions],
         unconfirmedPinWrites
       ),
-    [pinnedSessionIds, sessionByAnyId, visibleSessions, cronSessions, messagingSessions, unconfirmedPinWrites]
+    [pinnedSessionIds, sessionByAnyId, visibleSessions, projectTree, cronSessions, messagingSessions, unconfirmedPinWrites]
   )
 
   // Every id a pin is reachable under: the raw stored ids, plus BOTH identities
@@ -974,12 +980,8 @@ export function ChatSidebar({
 
   // Entering a project lazily hydrates its full lanes (repo -> lane -> sessions)
   // from the backend — same grouping/ids as the overview, just with rows.
-  const {
-    project: enteredProjectTree,
-    failed: projectLoadFailed,
-    loading: projectLoading,
-    retry: retryProject
-  } = useEnteredProjectSessions(enteredProjectId, gatewayReady, projectTree, `${activeConnectionId}:${profileScope}`)
+  const entered = useEnteredProjectSessions(enteredProjectId, gatewayReady, projectTree, `${activeConnectionId}:${profileScope}`)
+  const { project: enteredProjectTree, failed: projectLoadFailed, loading: projectLoading, retry: retryProject } = entered
 
   // Prefer the hydrated tree; fall back to the overview node (empty lanes) while
   // the drill-in fetch is in flight, so the header/structure render immediately.
@@ -1089,7 +1091,7 @@ export function ChatSidebar({
     }
   }, [])
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (!inProject || !enteredProject) {
       lastProjectCwdSyncRef.current = null
@@ -1763,6 +1765,7 @@ export function ChatSidebar({
                   inProject ? <ProjectBackRow label={s.projects.back} onClick={exitProjectScope} /> : undefined
                 }
                 projectContent={inProject ? enteredProjectContent : undefined}
+                projectContentPaging={entered.paging}
                 projectOverview={projectOverview}
                 projectOverviewHidden={overviewHidden}
                 projectOverviewPreviews={overviewPreviews}

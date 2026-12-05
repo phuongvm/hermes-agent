@@ -221,9 +221,10 @@ class GatewayInboundMixin(
         # counting internal/system events would keep a genuinely idle gateway awake.
         self._scale_to_zero_note_real_inbound()
         original, original_text = event, event.text
-        event = await self._hm_pre_gateway_dispatch_hook(event, source)
-        if event is None:
+        dispatched = await self._hm_pre_gateway_dispatch_hook(event, source)
+        if dispatched is None:
             return None
+        event = dispatched
         source = event.source
 
         # Authorization reads the transport profile's .env/config: prepare it off the loop (#153063).
