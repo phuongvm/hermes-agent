@@ -480,10 +480,23 @@ def _poll_spawned_child(child: Any, child_home: Path) -> int | None:
     return status
 
 
-def _clear_retiring_spawns(home: Path, child_home: Path, child: Any) -> None:
+def _candidate_target_keys(home: Path, child_home: Path, observed: GatewayDiscovery) -> set[str]:
+    from hermes_cli.gateway_runtime_multiplex import implied_host_root, multiplexer_serves_home
+
+    keys = {_canonical_home(home), _canonical_home(child_home)}
+    if observed.endpoint is not None and observed.endpoint.control_home:
+        keys.add(_canonical_home(observed.endpoint.control_home))
+    for candidate in (multiplexer_serves_home(home), implied_host_root(home)):
+        if candidate is not None:
+            keys.add(_canonical_home(candidate))
+    return keys
+
+
+def _clear_settled_spawns(home: Path, child_home: Path, child: Any, observed: GatewayDiscovery) -> None:
     if child is not None:
         _clear_tracked_spawn(_canonical_home(child_home), child)
-    _clear_tracked_spawn(_canonical_home(home))
+    for key in _candidate_target_keys(home, child_home, observed):
+        _clear_tracked_spawn(key)
 
 
 def _request_absent_gateway_start(
@@ -585,13 +598,14 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
             if observed.reason_code == "control_timeout":
                 continue  # the probe used its whole budget; the next one raises unless extended
             if observed.state == "draining" and observed.reason_code in _RETIRING:
-                _clear_retiring_spawns(home, child_home, child)
+                _clear_settled_spawns(home, child_home, child, observed)
                 retiring, requested, child = True, False, None
                 waiting.clear()
                 time.sleep(min(0.1, remaining(deadline)))
                 continue
             if observed.state not in {"absent", "starting"}:
                 from hermes_cli.gateway_runtime_service import refresh_ready_owner_launcher
+                _clear_settled_spawns(home, child_home, child, observed)
                 refresh_ready_owner_launcher(home, observed)
                 return observed
             if status is not None and observed.state == "absent":

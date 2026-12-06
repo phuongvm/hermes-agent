@@ -848,3 +848,77 @@ def test_concurrent_ensure_calls_for_same_target_coalesce_to_single_spawn_and_cl
     assert len([c for c in spawned_children if c.target == root.resolve()]) == 2
     for c in spawned_children:
         c.exit_code[0] = 0
+
+
+def test_ensure_clears_tracked_spawn_on_ready_and_replaces_idle_exit_while_old_poll_is_none(
+    tmp_path, monkeypatch,
+):
+    """Reviewer Axis 1/2 regression: reaching `ready` clears `_ENSURE_LIVE_CHILDREN` (no cross-call
+    or cross-test stub retention), and a named profile observing `draining(idle_exit)` -> `absent`
+    spawns a fresh multiplexer replacement even while the retiring child's `poll()` is still None."""
+    from types import SimpleNamespace
+    from hermes_cli import (
+        gateway_runtime as runtime,
+        gateway_runtime_service as service,
+        gateway_runtime_start as start,
+    )
+
+    root = tmp_path / ".hermes"
+    alpha = root / "profiles" / "alpha"
+    alpha.mkdir(parents=True, mode=0o700)
+
+    monkeypatch.setattr(runtime, "_update_fenced", lambda homes: False)
+    monkeypatch.setattr(service, "discover_existing_gateway_service", lambda *a, **k: None)
+    monkeypatch.setattr(service, "refresh_ready_owner_launcher", lambda *a, **k: None)
+
+    spawned = []
+
+    def fake_spawn(target, *, deadline, idle_exit=False, force=False):
+        proc = SimpleNamespace(pid=7000 + len(spawned), target=Path(target).resolve(), poll=lambda: None)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(start, "spawn_unmanaged_gateway", fake_spawn)
+
+    def _ready(instance_id: str) -> runtime.GatewayDiscovery:
+        return runtime.GatewayDiscovery(
+            "ready",
+            runtime.GatewayEndpoint(
+                profile_id=str(alpha.resolve()),
+                instance_id=instance_id,
+                authority_epoch=1,
+                runtime_protocol=1,
+                api_origin="http://127.0.0.1:43124",
+                supervisor="none",
+                capabilities=frozenset({"session-authority-v1"}),
+                control_home=str(root.resolve()),
+            ),
+        )
+
+    # 1. Cold boot -> ready clears _ENSURE_LIVE_CHILDREN even though spawned[0].poll() stays None.
+    seq1 = iter([
+        runtime.GatewayDiscovery("absent"),
+        runtime.GatewayDiscovery("absent"),
+        _ready("gen-1"),
+    ])
+    monkeypatch.setattr(runtime, "discover_gateway_endpoint", lambda *a, **k: next(seq1, _ready("gen-1")))
+    res1 = runtime.ensure_gateway_runtime(alpha, timeout=5.0, idle_exit=True)
+    assert res1.state == "ready" and res1.endpoint.instance_id == "gen-1"
+    assert len(spawned) == 1
+    assert runtime._ENSURE_LIVE_CHILDREN == {}
+
+    # 2. Even if a tracked spawn is present when multiplexer enters draining(idle_exit) -> absent
+    # while old child.poll() is still None (shutdown tail), ensure clears the multiplexer target
+    # and spawns gen-2 instead of re-joining gen-1.
+    runtime._record_tracked_spawn(runtime._canonical_home(root), spawned[0], root.resolve(), 0)
+    seq2 = iter([
+        runtime.GatewayDiscovery("draining", reason_code="idle_exit"),
+        runtime.GatewayDiscovery("absent"),
+        runtime.GatewayDiscovery("absent"),
+        _ready("gen-2"),
+    ])
+    monkeypatch.setattr(runtime, "discover_gateway_endpoint", lambda *a, **k: next(seq2, _ready("gen-2")))
+    res2 = runtime.ensure_gateway_runtime(alpha, timeout=5.0, idle_exit=True)
+    assert res2.state == "ready" and res2.endpoint.instance_id == "gen-2"
+    assert len(spawned) == 2
+    assert runtime._ENSURE_LIVE_CHILDREN == {}

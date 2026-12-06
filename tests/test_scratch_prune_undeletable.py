@@ -160,53 +160,30 @@ def test_windows_readonly_file_in_scratch_tree_is_cleared_and_pruned(tmp_path, m
             os.chmod(ro_file, stat.S_IWRITE)
 
 
-def test_windows_onexc_retries_after_chmod_and_records_blocker_only_if_still_denied(tmp_path, monkeypatch):
-    """Portable verification of Windows _onexc: retry succeeds -> no blocker; retry still raises
-    PermissionError (e.g. open handle) -> parent dir recorded once in blockers."""
-    monkeypatch.setattr(stuck.os, "name", "nt")
-
+@pytest.mark.platforms("windows")
+def test_windows_onexc_retries_after_chmod_and_records_blocker_only_if_still_denied(tmp_path):
+    """ISS-09: on Windows, rmtree_collecting_permission_errors clears S_IWRITE and removes a
+    read-only file with zero blockers, while an open-handle sharing violation whose retry still
+    raises PermissionError records its parent dir once in blockers."""
     entry_ok = tmp_path / "ok"
     entry_ok.mkdir()
     victim_ok = entry_ok / "readonly.idx"
     victim_ok.write_text("x", encoding="utf-8")
-
-    chmod_calls = []
-    real_unlink = os.unlink
-    first_attempt = {"failed": False}
-
-    def simulated_nt_unlink(p):
-        if os.path.abspath(p) == os.path.abspath(victim_ok) and not first_attempt["failed"]:
-            first_attempt["failed"] = True
-            raise PermissionError(errno.EACCES, "Access is denied", os.fspath(p))
-        return real_unlink(p)
-
-    real_chmod = os.chmod
-
-    def spy_chmod(p, mode, *a, **k):
-        chmod_calls.append((os.path.abspath(p), mode))
-        return real_chmod(p, mode, *a, **k)
-
-    monkeypatch.setattr(stuck.os, "unlink", simulated_nt_unlink)
-    monkeypatch.setattr(stuck.shutil.os, "unlink", simulated_nt_unlink)
-    monkeypatch.setattr(stuck.os, "chmod", spy_chmod)
+    os.chmod(victim_ok, stat.S_IREAD)
 
     assert stuck.rmtree_collecting_permission_errors(entry_ok) == []
     assert not entry_ok.exists()
-    assert (os.path.abspath(victim_ok), stat.S_IWRITE) in chmod_calls
 
     entry_locked = tmp_path / "locked"
     (entry_locked / "sub").mkdir(parents=True)
     locked_file = entry_locked / "sub" / "held.db"
     locked_file.write_text("held", encoding="utf-8")
+    os.chmod(locked_file, stat.S_IREAD)
 
-    def always_denied_unlink(p):
-        if os.path.abspath(p) == os.path.abspath(locked_file):
-            raise PermissionError(errno.EACCES, "Sharing violation", os.fspath(p))
-        return real_unlink(p)
+    # Holding the file open without FILE_SHARE_DELETE causes Windows unlink retry to still raise EACCES.
+    with open(locked_file, "rb"):
+        blockers = stuck.rmtree_collecting_permission_errors(entry_locked)
 
-    monkeypatch.setattr(stuck.os, "unlink", always_denied_unlink)
-    monkeypatch.setattr(stuck.shutil.os, "unlink", always_denied_unlink)
-
-    blockers = stuck.rmtree_collecting_permission_errors(entry_locked)
     assert os.path.abspath(entry_locked / "sub") in {os.path.abspath(b) for b in blockers}
     assert locked_file.exists()
+    os.chmod(locked_file, stat.S_IWRITE)
