@@ -10,7 +10,7 @@ export const deGatewayHost: GatewayHostTranslations = {
   webappOauthPaste: {
     title: 'Anmeldung abschließen',
     description:
-      'Wenn der Anmelde-Tab auf einer Adresse endete, die nicht lädt (dieser Browser läuft nicht auf dem Rechner des Gateways), füge diese Adresse hier ein.',
+      'Wenn der Anmelde-Tab auf einer Adresse endete, die nicht lädt, oder in einem anderen lokalen Hermes-Fenster gelandet ist (dieser Browser läuft nicht auf dem Rechner des Gateways), füge diese Adresse hier ein.',
     placeholder: 'http://127.0.0.1:…/webapp/gateway-connections/oauth/callback?…',
     finish: 'Abschließen',
     failed: 'Anmeldung konnte nicht abgeschlossen werden'

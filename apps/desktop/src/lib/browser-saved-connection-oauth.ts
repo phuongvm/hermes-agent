@@ -6,22 +6,24 @@ import type { BrowserSavedConnections } from '@/lib/browser-saved-connections'
 /**
  * Signing in to an oauth-mode saved gateway from the Webapp. The serving gateway runs the native
  * PKCE flow itself (`hermes_cli/gateway_connections_oauth.py`) and keeps the tokens; this tab only
- * opens the other gateway's sign-in page. Its redirect comes back to the serving machine's
- * loopback, which a browser on another machine cannot reach: that browser lands on its own
- * loopback, and the address it shows is pasted here (`$webappOauthPending`) to finish.
+ * opens the other gateway's sign-in page. When both sides support public HTTPS Webapp redirects,
+ * the callback lands directly on this Webapp origin and wakes this tab over BroadcastChannel;
+ * otherwise it falls back to loopback and can be finished by pasting the callback URL here
+ * (`$webappOauthPending`).
  */
 
 type Api = <T>(request: HermesApiRequest) => Promise<T>
 
 export interface WebappOauthPending {
   connectionId: string
-  /** Where the other gateway sends the browser once signed in: the serving machine's loopback. */
+  /** Where the other gateway sends the browser once signed in (public HTTPS callback or loopback). */
   redirectUri: string
 }
 
 /** The sign-in this tab is waiting on, for the field that takes a pasted redirect address. */
 export const $webappOauthPending = atom<null | WebappOauthPending>(null)
 
+const OAUTH_DONE_CHANNEL = 'hermes.webapp.oauth.done'
 const POLL_MS = 1_500
 const route = (connectionId: string) => `/api/gateway-connections/${encodeURIComponent(connectionId)}/oauth`
 
@@ -66,22 +68,64 @@ async function savedConnectionFor(
 }
 
 async function waitForSignIn(api: Api, connectionId: string, expiresAt: number): Promise<boolean> {
-  while (Date.now() / 1000 < expiresAt) {
-    const status = await api<{ pending?: boolean; signedIn?: boolean }>({ path: route(connectionId) })
+  let woken = false
+  let wakeNow: (() => void) | null = null
+  let channel: BroadcastChannel | null = null
 
-    if (status?.signedIn) {
-      return true
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      channel = new BroadcastChannel(OAUTH_DONE_CHANNEL)
+      channel.onmessage = (event: MessageEvent) => {
+        if (event.data && typeof event.data === 'object' && (event.data as { type?: unknown }).type === 'done') {
+          if (wakeNow) {
+            const resume = wakeNow
+            wakeNow = null
+            resume()
+          } else {
+            woken = true
+          }
+        }
+      }
+    } catch {
+      channel = null
     }
-
-    // A completed or failed flight is no longer pending; a pasted address that failed says why itself.
-    if (status && status.pending === false) {
-      return false
-    }
-
-    await new Promise(resolve => window.setTimeout(resolve, POLL_MS))
   }
 
-  return false
+  try {
+    while (Date.now() / 1000 < expiresAt) {
+      woken = false
+      const status = await api<{ pending?: boolean; signedIn?: boolean }>({ path: route(connectionId) })
+
+      if (status?.signedIn) {
+        return true
+      }
+
+      // A completed or failed flight is no longer pending; a pasted address that failed says why itself.
+      if (status && status.pending === false) {
+        return false
+      }
+
+      if (woken) {
+        continue
+      }
+
+      await new Promise<void>(resolve => {
+        const timer = window.setTimeout(() => {
+          wakeNow = null
+          resolve()
+        }, POLL_MS)
+
+        wakeNow = () => {
+          window.clearTimeout(timer)
+          resolve()
+        }
+      })
+    }
+
+    return false
+  } finally {
+    channel?.close()
+  }
 }
 
 export async function signInSavedConnection(

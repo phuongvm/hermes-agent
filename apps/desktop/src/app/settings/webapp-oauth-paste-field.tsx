@@ -11,9 +11,10 @@ import { ListRow } from './primitives'
 
 /**
  * While the Webapp waits on a saved gateway's sign-in: a field for the address the sign-in tab
- * ended on. The other gateway redirects to the serving machine's loopback, which a browser on
- * another machine cannot load, so that browser's address bar holds the code to finish with.
- * Renders nothing unless this tab started such a sign-in (only the Webapp bridge sets it).
+ * ended on. When a remote gateway falls back to a loopback redirect, a browser on another machine
+ * either fails to load that loopback address or lands on another local Hermes window on the same
+ * port, so copying and pasting that tab's full callback URL finishes the sign-in here. Renders
+ * nothing unless this tab started such a sign-in (only the Webapp bridge sets it).
  */
 export function WebappOauthPasteField(): null | ReactElement {
   const { t } = useI18n()
@@ -45,8 +46,10 @@ export function WebappOauthPasteField(): null | ReactElement {
         <div className="flex items-center gap-2">
           <Input
             aria-label={copy.title}
+            autoComplete="off"
             onChange={event => setUrl(event.target.value)}
             placeholder={copy.placeholder}
+            spellCheck={false}
             value={url}
           />
           <Button disabled={busy || !url.trim()} onClick={() => void finish()} size="sm">

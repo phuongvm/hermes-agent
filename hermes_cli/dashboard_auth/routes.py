@@ -46,6 +46,7 @@ from hermes_cli.dashboard_auth.cookies import (
 from hermes_cli.dashboard_auth.login_page import (
     render_login_html, render_native_provider_choice_html, render_native_sign_in_done_html,
     render_private_launch_html)
+from hermes_cli.dashboard_auth.redirect_allowlist import validate_native_redirect_uri
 from hermes_cli.dashboard_auth.refresh_singleflight import forget as forget_refresh, refresh_session_coalesced
 from hermes_cli.dashboard_auth.request_utils import (
     access_token_max_age, client_ip as _client_ip, is_safe_next_path, is_same_origin_path)
@@ -392,7 +393,8 @@ async def auth_native_authorize(
         raise _http(400, "code_challenge_method must be S256")
     if not code_challenge:
         raise _http(400, "code_challenge required")
-    redirect_uri = _validate_loopback_redirect_uri(redirect_uri)
+    redirect_uri = validate_native_redirect_uri(
+        redirect_uri, loopback_validator=_validate_loopback_redirect_uri)
     p = _select_native_provider(provider)
     if p is None and not provider:
         candidates = list_interactive_providers()

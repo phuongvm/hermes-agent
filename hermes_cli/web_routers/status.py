@@ -723,12 +723,18 @@ def _auth_gate_status() -> dict[str, Any]:
             list_interactive_providers as _list_interactive_providers,
             list_providers as _list_providers)
         from hermes_cli.dashboard_auth.peer_pass import peer_access_contract
+        from hermes_cli.dashboard_auth.redirect_allowlist import (
+            PUBLIC_REDIRECT_FLOW_ID,
+            resolve_allowed_webapp_redirect_origins,
+        )
         auth_providers = [p.name for p in _list_providers()]
         peer_access = peer_access_contract()
         if auth_required:
             auth_flows.append("cookie")
             if _list_interactive_providers():
                 auth_flows.append("native_pkce")
+                if resolve_allowed_webapp_redirect_origins():
+                    auth_flows.append(PUBLIC_REDIRECT_FLOW_ID)
     except Exception:
         # Module not importable yet (early startup) — leave as [].
         pass

@@ -30,6 +30,10 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import httpx
 
 from hermes_cli import gateway_connections as store
+from hermes_cli.dashboard_auth.redirect_allowlist import (
+    PUBLIC_REDIRECT_FLOW_ID,
+    normalize_webapp_redirect_origin,
+)
 
 NATIVE_FLOW_ID = "native_pkce"
 CALLBACK_PATH = "/webapp/gateway-connections/oauth/callback"
@@ -43,6 +47,10 @@ _MAX_FLIGHTS = 64
 
 class OAuthSignInError(RuntimeError):
     """A sign-in could not start or complete (the message is safe to show)."""
+
+    def __init__(self, message: str, *, kind: str = "exchange_failed") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class NotSignedIn(PermissionError):
@@ -95,6 +103,33 @@ def build_authorize_url(base_url: str, *, challenge: str, redirect_uri: str, sta
 def status_supports_native_flow(status_body: Any) -> bool:
     flows = status_body.get("auth_flows") if isinstance(status_body, dict) else None
     return isinstance(flows, list) and NATIVE_FLOW_ID in flows
+
+
+def status_supports_public_redirect(status_body: Any) -> bool:
+    flows = status_body.get("auth_flows") if isinstance(status_body, dict) else None
+    return isinstance(flows, list) and PUBLIC_REDIRECT_FLOW_ID in flows
+
+
+def public_callback_redirect_uri(public_url: str) -> str:
+    """Return ``https://<canonical-origin>/webapp/gateway-connections/oauth/callback`` or ``""``."""
+    if not isinstance(public_url, str) or not public_url:
+        return ""
+    candidate = public_url
+    if (
+        "?" not in candidate
+        and "#" not in candidate
+        and ";" not in candidate
+        and candidate.endswith("/")
+        and not candidate.endswith("//")
+    ):
+        try:
+            parsed = urlparse(candidate)
+        except ValueError:
+            return ""
+        if parsed.path == "/":
+            candidate = candidate[:-1]
+    origin = normalize_webapp_redirect_origin(candidate)
+    return f"{origin}{CALLBACK_PATH}" if origin else ""
 
 
 def parse_token_response(body: Any) -> dict:
@@ -166,14 +201,40 @@ def _gc_flights_locked(now: float) -> None:
         _flights.pop(state, None)
 
 
-def start_sign_in(connection_id: str, *, bound_host: str, bound_port: int, provider: str = "") -> dict:
+def start_sign_in(
+    connection_id: str,
+    *,
+    bound_host: str,
+    bound_port: int,
+    provider: str = "",
+    public_url: str = "",
+) -> dict:
     """Begin a sign-in for *connection_id*; returns ``{authorizeUrl, redirectUri, expiresAt}``.
 
     A sign-in already running for the connection is handed back instead of starting a second one:
     the remote keys its PKCE cookie per browser, so a second start would fail the first's callback.
     """
     _entry, base_url, headers = _connection(connection_id)
-    redirect_uri = loopback_redirect_uri(bound_host, bound_port)
+    loopback_uri = loopback_redirect_uri(bound_host, bound_port)
+    public_uri = public_callback_redirect_uri(public_url)
+    preferred_uri = public_uri or loopback_uri
+    now = time.time()
+    with _flights_lock:
+        _gc_flights_locked(now)
+        for flight in _flights.values():
+            if (flight.connection_id == connection_id and flight.base_url == base_url
+                    and flight.redirect_uri == preferred_uri):
+                return _flight_view(flight)
+    status_body = _remote_status(base_url, headers)
+    if not status_supports_native_flow(status_body):
+        raise OAuthSignInError(
+            f"{base_url} does not offer native sign-in (no interactive sign-in provider, or an older "
+            "Hermes). Update that gateway or connect with a session token.")
+    redirect_uri = (
+        public_uri
+        if (public_uri and status_supports_public_redirect(status_body))
+        else loopback_uri
+    )
     now = time.time()
     with _flights_lock:
         _gc_flights_locked(now)
@@ -181,19 +242,13 @@ def start_sign_in(connection_id: str, *, bound_host: str, bound_port: int, provi
             if (flight.connection_id == connection_id and flight.base_url == base_url
                     and flight.redirect_uri == redirect_uri):
                 return _flight_view(flight)
-    if not status_supports_native_flow(_remote_status(base_url, headers)):
-        raise OAuthSignInError(
-            f"{base_url} does not offer native sign-in (no interactive sign-in provider, or an older "
-            "Hermes). Update that gateway or connect with a session token.")
-    verifier, challenge = generate_pkce_pair()
-    state = _b64url(secrets.token_bytes(24))
-    flight = _Flight(connection_id=connection_id, base_url=base_url, verifier=verifier,
-                     redirect_uri=redirect_uri, expires_at=now + LOGIN_TTL_S,
-                     authorize_url=build_authorize_url(base_url, challenge=challenge,
-                                                       redirect_uri=redirect_uri, state=state,
-                                                       provider=provider))
-    with _flights_lock:
-        _gc_flights_locked(now)
+        verifier, challenge = generate_pkce_pair()
+        state = _b64url(secrets.token_bytes(24))
+        flight = _Flight(connection_id=connection_id, base_url=base_url, verifier=verifier,
+                         redirect_uri=redirect_uri, expires_at=now + LOGIN_TTL_S,
+                         authorize_url=build_authorize_url(base_url, challenge=challenge,
+                                                           redirect_uri=redirect_uri, state=state,
+                                                           provider=provider))
         if len(_flights) >= _MAX_FLIGHTS:
             raise OAuthSignInError("Too many sign-ins are in progress; finish or wait for one.")
         _flights[state] = flight
@@ -231,10 +286,16 @@ def complete_sign_in(*, code: str, state: str, error: str = "", error_descriptio
             raise store.ConnectionStoreError("That redirect belongs to another connection's sign-in.")
         flight = _flights.pop(state, None) if state else None
     if flight is None:
-        raise OAuthSignInError("This sign-in is unknown or expired. Start it again from Settings → Gateways.")
+        raise OAuthSignInError(
+            "This sign-in is unknown or expired. Start it again from Settings → Gateways.",
+            kind="unknown_flight",
+        )
     if error:
         detail = f" ({error_description})" if error_description else ""
-        raise OAuthSignInError(f"The gateway refused the sign-in: {error}{detail}")
+        raise OAuthSignInError(
+            f"The gateway refused the sign-in: {error}{detail}",
+            kind="upstream_error",
+        )
     if not code:
         raise OAuthSignInError("The sign-in redirect carried no authorization code.")
     try:

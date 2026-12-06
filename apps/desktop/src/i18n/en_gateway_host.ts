@@ -10,7 +10,7 @@ export const enGatewayHost: GatewayHostTranslations = {
   webappOauthPaste: {
     title: 'Finish signing in',
     description:
-      'If the sign-in tab ended on an address that would not load (this browser is not on the gateway\'s machine), paste that address here.',
+      'If the sign-in tab ended on an address that would not load or landed on another local Hermes window (this browser is not on the gateway\'s machine), paste that address here.',
     placeholder: 'http://127.0.0.1:…/webapp/gateway-connections/oauth/callback?…',
     finish: 'Finish',
     failed: 'Could not finish signing in'

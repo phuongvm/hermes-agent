@@ -10,7 +10,7 @@ export const frGatewayHost: GatewayHostTranslations = {
   webappOauthPaste: {
     title: 'Terminer la connexion',
     description:
-      'Si l’onglet de connexion s’est arrêté sur une adresse qui ne charge pas (ce navigateur n’est pas sur la machine de la passerelle), collez cette adresse ici.',
+      'Si l’onglet de connexion s’est arrêté sur une adresse qui ne charge pas ou a abouti sur une autre fenêtre locale de Hermes (ce navigateur n’est pas sur la machine de la passerelle), collez cette adresse ici.',
     placeholder: 'http://127.0.0.1:…/webapp/gateway-connections/oauth/callback?…',
     finish: 'Terminer',
     failed: 'Impossible de terminer la connexion'

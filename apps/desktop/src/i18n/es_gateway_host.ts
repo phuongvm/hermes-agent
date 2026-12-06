@@ -11,7 +11,7 @@ export const esGatewayHost: GatewayHostTranslations = {
   webappOauthPaste: {
     title: 'Terminar de iniciar sesión',
     description:
-      'Si la pestaña de inicio de sesión terminó en una dirección que no carga (este navegador no está en la máquina del gateway), pega esa dirección aquí.',
+      'Si la pestaña de inicio de sesión terminó en una dirección que no carga o se abrió en otra ventana local de Hermes (este navegador no está en la máquina del gateway), pega esa dirección aquí.',
     placeholder: 'http://127.0.0.1:…/webapp/gateway-connections/oauth/callback?…',
     finish: 'Terminar',
     failed: 'No se pudo terminar el inicio de sesión'

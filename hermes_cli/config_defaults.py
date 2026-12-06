@@ -1026,13 +1026,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # receive 503 Service Unavailable (Retry-After: 3) instead of 401 unauthenticated / session_expired.
         # Hard ceiling on startup cooldown window.
         "startup_grace_seconds": 30.0,
-        # OAuth gate (engaged when --host is set and --insecure is not), read by the Nous Portal
-        # plugin. Env HERMES_DASHBOARD_OAUTH_CLIENT_ID / HERMES_DASHBOARD_PORTAL_URL win when
-        # non-empty. Empty client_id = no provider; empty portal_url = production.
+        # OAuth gate (--host without --insecure, Nous Portal plugin). Env HERMES_DASHBOARD_OAUTH_CLIENT_ID
+        # and HERMES_DASHBOARD_PORTAL_URL win when non-empty; empty client_id = off, empty portal_url = prod.
         "oauth": {
             "client_id": "",  # agent:{instance_id} — Portal provisions this
             "portal_url": "",
             "self_hosted": {"session_ttl_seconds": 0},
+            "allowed_webapp_redirect_origins": [],
         },
         # Username/password gate (dashboard_auth/basic plugin, no OAuth IDP). Active when username
         # plus password_hash (preferred) or password (hashed in-memory) are set; empty username =

@@ -246,7 +246,7 @@ def test_repeated_native_callback_points_back_to_the_app_without_redeeming_again
 
 def test_native_authorize_rejects_non_loopback_redirect(gated_client):
     _verifier, challenge = _make_pkce()
-    r = gated_client.get(
+    r_https = gated_client.get(
         "/auth/native/authorize",
         params={
             "provider": "stub",
@@ -256,8 +256,109 @@ def test_native_authorize_rejects_non_loopback_redirect(gated_client):
             "state": "s",
         },
     )
-    assert r.status_code == 400
-    assert "loopback" in r.json()["detail"].lower()
+    assert r_https.status_code == 400
+    assert r_https.json()["detail"] == "redirect_uri is not allowed"
+
+    r_http = gated_client.get(
+        "/auth/native/authorize",
+        params={
+            "provider": "stub",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "redirect_uri": "http://evil.example.com/steal",
+            "state": "s",
+        },
+    )
+    assert r_http.status_code == 400
+    assert "loopback" in r_http.json()["detail"].lower()
+
+
+def test_native_authorize_accepts_allowlisted_public_webapp_redirect_and_completes_roundtrip(
+    gated_client, monkeypatch
+):
+    import os
+    import yaml
+
+    home = get_hermes_home()
+    cfg_path = home / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "dashboard": {
+                    "oauth": {
+                        "allowed_webapp_redirect_origins": [
+                            "https://agent4070-web.ptdev.vip",
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    st = cfg_path.stat()
+    os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    monkeypatch.delenv("HERMES_DASHBOARD_ALLOWED_WEBAPP_REDIRECT_ORIGINS", raising=False)
+
+    verifier, challenge = _make_pkce()
+    public_cb = "https://agent4070-web.ptdev.vip/webapp/gateway-connections/oauth/callback"
+    code, returned_state = _walk_native_login(
+        gated_client,
+        redirect_uri=public_cb,
+        challenge=challenge,
+        state="webapp-state-1",
+    )
+    assert returned_state == "webapp-state-1"
+    tokens = gated_client.post(
+        "/auth/native/token",
+        json={"code": code, "code_verifier": verifier},
+    ).json()
+    me = gated_client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert me.status_code == 200
+    assert me.json()["user_id"] == "stub-user-1"
+
+    # Multi-provider chooser preserves allowlisted HTTPS redirect_uri and completes.
+    register_provider(SelfHostedOidcStubAuthProvider())
+    chooser = gated_client.get(
+        "/auth/native/authorize",
+        params={
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "redirect_uri": public_cb,
+            "state": "chooser-state",
+        },
+    )
+    assert chooser.status_code == 200
+    href = next(
+        html.unescape(h)
+        for h in re.findall(r'<a class="provider-btn" href="([^"]+)"', chooser.text)
+        if "provider=stub" in h
+    )
+    assert gated_client.get(href).status_code == 302
+
+    # Disallowed/non-canonical/wrong-path HTTPS redirects fail closed with uniform 400 and zero leak.
+    for bad in (
+        "https://hermes-web.inspire-robotics.com/webapp/gateway-connections/oauth/callback",
+        "https://agent4070-web.ptdev.vip:443/webapp/gateway-connections/oauth/callback",
+        "https://AGENT4070-WEB.PTDEV.VIP/webapp/gateway-connections/oauth/callback",
+        "https://agent4070-web.ptdev.vip/webapp/gateway-connections/oauth/callback/",
+        "https://agent4070-web.ptdev.vip/auth/callback",
+    ):
+        rejected = gated_client.get(
+            "/auth/native/authorize",
+            params={
+                "provider": "stub",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "redirect_uri": bad,
+                "state": "s",
+            },
+        )
+        assert rejected.status_code == 400, (bad, rejected.text)
+        assert rejected.json()["detail"] == "redirect_uri is not allowed"
+        assert "agent4070-web.ptdev.vip" not in rejected.text
 
 
 # ---------------------------------------------------------------------------
@@ -499,6 +600,83 @@ def test_status_loopback_mode_has_no_auth_flows():
         assert body["auth_flows"] == []
     finally:
         web_server.app.state.auth_required = prev_required
+
+
+def test_status_advertises_public_redirect_capability_without_origin_disclosure(
+    gated_client, monkeypatch
+):
+    import os
+    import yaml
+
+    monkeypatch.delenv("HERMES_DASHBOARD_ALLOWED_WEBAPP_REDIRECT_ORIGINS", raising=False)
+    monkeypatch.setattr(web_server.app.state, "ui_surface", "webapp", raising=False)
+    monkeypatch.setattr(web_server.app.state, "listener_public_url", "", raising=False)
+
+    # Empty allowlist -> cookie + native_pkce only.
+    initial = gated_client.get("/api/status").json()
+    assert initial["auth_flows"] == ["cookie", "native_pkce"]
+
+    # Hot-reload config.yaml with fleet Webapp origins -> opaque capability token advertised, zero origin leak.
+    cfg_path = get_hermes_home() / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "dashboard": {
+                    "oauth": {
+                        "allowed_webapp_redirect_origins": [
+                            "https://agent4070-web.ptdev.vip",
+                            "https://hermes-web.inspire-robotics.com",
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    st = cfg_path.stat()
+    os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+    signed_out = gated_client.get("/api/status").json()
+    assert signed_out["auth_flows"] == [
+        "cookie",
+        "native_pkce",
+        "native_pkce_public_redirect",
+    ]
+    serialized_out = json.dumps(signed_out)
+    assert "agent4070-web.ptdev.vip" not in serialized_out
+    assert "hermes-web.inspire-robotics.com" not in serialized_out
+
+    # Signed-in status also advertises opaque token without leaking origins.
+    verifier, challenge = _make_pkce()
+    code, _state = _walk_native_login(
+        gated_client, redirect_uri="http://127.0.0.1:53999/cb", challenge=challenge
+    )
+    at = gated_client.post(
+        "/auth/native/token", json={"code": code, "code_verifier": verifier}
+    ).json()["access_token"]
+    gated_client.cookies.clear()
+    signed_in = gated_client.get(
+        "/api/status", headers={"Authorization": f"Bearer {at}"}
+    ).json()
+    assert signed_in["auth_flows"] == [
+        "cookie",
+        "native_pkce",
+        "native_pkce_public_redirect",
+    ]
+    serialized_in = json.dumps(signed_in)
+    assert "agent4070-web.ptdev.vip" not in serialized_in
+    assert "hermes-web.inspire-robotics.com" not in serialized_in
+
+    # No interactive providers -> omitted.
+    clear_providers()
+    no_interactive = gated_client.get("/api/status").json()
+    assert no_interactive["auth_flows"] == ["cookie"]
+
+    # Loopback (auth_required=False) -> omitted even with interactive provider + allowlist.
+    register_provider(StubAuthProvider())
+    monkeypatch.setattr(web_server.app.state, "auth_required", False)
+    ungated = gated_client.get("/api/status").json()
+    assert ungated["auth_flows"] == []
 
 
 # ---------------------------------------------------------------------------
