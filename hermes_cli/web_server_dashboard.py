@@ -7,13 +7,14 @@ import json
 import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import hermes_yaml as yaml
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette import status
 from starlette._utils import get_route_path
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import HTTPConnection
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1036,17 +1037,76 @@ def _launch_profile_scope():
         reset_hermes_home_override(token)
 
 
+_PLUGIN_CONSENT_CACHE_TTL_S: float = 2.0
+_PLUGIN_CONSENT_CACHE_TTL_UNDER_PYTEST: float = 0.0
+_PLUGIN_ENABLE_SETS_CACHE_MAX_ENTRIES: int = 64
+_plugin_consent_cache_lock = threading.Lock()
+_PLUGIN_ENABLE_SETS_CACHE: dict[tuple[str, int], tuple[frozenset, frozenset, float]] = {}
+
+
+def _effective_plugin_consent_cache_ttl_s() -> float:
+    return (
+        _PLUGIN_CONSENT_CACHE_TTL_UNDER_PYTEST
+        if "PYTEST_CURRENT_TEST" in os.environ
+        else _PLUGIN_CONSENT_CACHE_TTL_S
+    )
+
+
+def invalidate_plugin_consent_cache(home: Optional[str | Path] = None) -> None:
+    """Invalidate cached plugin enable/disable sets (all homes, or the entry for *home*)."""
+    from hermes_constants import hermes_home_key
+
+    target_key = hermes_home_key(home) if home is not None else None
+    with _plugin_consent_cache_lock:
+        if target_key is None:
+            _PLUGIN_ENABLE_SETS_CACHE.clear()
+            return
+        for key in [k for k in _PLUGIN_ENABLE_SETS_CACHE if k[0] == target_key]:
+            _PLUGIN_ENABLE_SETS_CACHE.pop(key, None)
+
+
 def _plugin_enable_sets_here() -> tuple[set, set]:
     """``(plugins.enabled, plugins.disabled)`` of the active profile scope from one cached read-only
-    config read: the gates run on the event loop for every plugin request and upgrade."""
+    config read, guarded by ``(hermes_home_key, config_write_generation())`` + bounded TTL."""
     from hermes_cli.config import load_config_readonly
+    from hermes_cli.config_backend import config_write_generation
+    from hermes_constants import get_hermes_home, hermes_home_key
+
+    ttl = _effective_plugin_consent_cache_ttl_s()
+    home_key = hermes_home_key(get_hermes_home())
+    gen_before = config_write_generation()
+    cache_key = (home_key, gen_before)
+    if ttl > 0:
+        now = time.monotonic()
+        with _plugin_consent_cache_lock:
+            cached = _PLUGIN_ENABLE_SETS_CACHE.get(cache_key)
+            if cached is not None:
+                if cached[2] > now:
+                    return set(cached[0]), set(cached[1])
+                _PLUGIN_ENABLE_SETS_CACHE.pop(cache_key, None)
     try:
         config = load_config_readonly()
-    except Exception:  # health: allow BLE001 -- an unreadable config grants no consent (empty sets), as plugins_cmd reads it
-        config = {}
+    except Exception:  # health: allow BLE001 -- an unreadable config grants no consent (empty sets), never cached
+        return set(), set()
     enabled, disabled = (cfg_get(config, "plugins", key, default=[]) for key in ("enabled", "disabled"))
-    return (set(enabled) if isinstance(enabled, list) else set(),
-            set(disabled) if isinstance(disabled, list) else set())
+    enabled_set = set(enabled) if isinstance(enabled, list) else set()
+    disabled_set = set(disabled) if isinstance(disabled, list) else set()
+    if ttl > 0 and config_write_generation() == gen_before:
+        expires_at = time.monotonic() + ttl
+        with _plugin_consent_cache_lock:
+            if config_write_generation() == gen_before:
+                if len(_PLUGIN_ENABLE_SETS_CACHE) >= _PLUGIN_ENABLE_SETS_CACHE_MAX_ENTRIES:
+                    now_prune = time.monotonic()
+                    for k in [k for k, v in _PLUGIN_ENABLE_SETS_CACHE.items() if v[2] <= now_prune]:
+                        _PLUGIN_ENABLE_SETS_CACHE.pop(k, None)
+                    if len(_PLUGIN_ENABLE_SETS_CACHE) >= _PLUGIN_ENABLE_SETS_CACHE_MAX_ENTRIES:
+                        _PLUGIN_ENABLE_SETS_CACHE.pop(next(iter(_PLUGIN_ENABLE_SETS_CACHE)), None)
+                _PLUGIN_ENABLE_SETS_CACHE[cache_key] = (
+                    frozenset(enabled_set),
+                    frozenset(disabled_set),
+                    expires_at,
+                )
+    return enabled_set, disabled_set
 
 
 def _plugin_consent_withheld(plugin: dict[str, Any]) -> bool:
@@ -1067,20 +1127,26 @@ def _plugin_api_name(scope) -> str:
     return parts[3] if path.startswith("/api/plugins/") and len(parts) >= 4 else ""
 
 
+def _evaluate_plugin_refused_sync(name: str) -> bool:
+    from hermes_cli.web_server import _get_dashboard_plugins
+    from hermes_cli.web_server_plugin_profiles import rescanned_plugin, secondary_profile_home
+
+    plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == name), None)
+    home = secondary_profile_home()
+    if plugin is None and home is not None:  # installed since the last scan (rate-limited per name)
+        plugin = rescanned_plugin(home, name)
+    return _plugin_consent_withheld(plugin or {"name": name, "source": "user"})
+
+
 async def _plugin_api_request_refused(name: str) -> bool:
     """The runtime gate for one ``/api/plugins/<name>/`` request, HTTP and WebSocket alike.
 
     :func:`_mount_plugin_api_routes` gates at import time; a plugin disabled while the server runs
     keeps its router mounted until restart, so every request is checked again. An unknown name
-    counts as a user plugin (safe default: refused).
+    counts as a user plugin (safe default: refused). Offloaded to AnyIO's worker pool with
+    request ContextVars preserved so slow disk scans or config stats never stall the event loop.
     """
-    from hermes_cli.web_server import _get_dashboard_plugins
-    from hermes_cli.web_server_plugin_profiles import rescanned_plugin, secondary_profile_home
-    plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == name), None)
-    home = secondary_profile_home()
-    if plugin is None and home is not None:  # installed since the last scan (rate-limited per name)
-        plugin = await asyncio.to_thread(rescanned_plugin, home, name)  # a disk scan: off the event loop
-    return _plugin_consent_withheld(plugin or {"name": name, "source": "user"})
+    return await run_in_threadpool(_evaluate_plugin_refused_sync, name)
 
 
 class PluginApiWebSocketGate:
@@ -1107,7 +1173,7 @@ class PluginApiWebSocketGate:
 
     async def __call__(self, scope, receive, send) -> None:
         from hermes_cli.web_server_chat import _ws_request_is_allowed
-        from hermes_cli.web_server_plugin_profiles import plugin_request_scope, refuse_secondary_plugin_socket
+        from hermes_cli.web_server_plugin_profiles import async_plugin_request_scope, refuse_secondary_plugin_socket
         name = _plugin_api_name(scope) if scope["type"] == "websocket" else ""
         if not name:
             await self.app(scope, receive, send)
@@ -1115,7 +1181,7 @@ class PluginApiWebSocketGate:
         if not _ws_request_is_allowed(WebSocket(scope, receive, send)):
             await send({"type": "websocket.close", "code": 4403})
             return
-        with _native_ws_scope(scope) as admitted, plugin_request_scope(scope):
+        async with _async_native_ws_scope(scope) as admitted, async_plugin_request_scope(scope):
             if admitted and not await _plugin_api_request_refused(name):
                 if not await refuse_secondary_plugin_socket(scope, receive, send, name):
                     await self.app(scope, receive, send)
@@ -1147,6 +1213,25 @@ def _native_ws_scope(scope):
         yield True
 
 
+@asynccontextmanager
+async def _async_native_ws_scope(scope):
+    """Off-loop async twin of :func:`_native_ws_scope` for WebSocket upgrades."""
+    from hermes_cli.dashboard_auth.native_http import HEADER, native_profile_scope, redeem_native_ws
+    from hermes_cli.web_server_profiles import async_config_profile_scope
+    conn = HTTPConnection(scope)
+    if HEADER not in conn.headers:
+        yield True
+        return
+    grant = redeem_native_ws(conn)
+    if grant is None:
+        yield False
+        return
+    conn.state.native_http_principal = grant
+    with native_profile_scope(conn):
+        async with async_config_profile_scope(None):
+            yield True
+
+
 # Serializes plugin API mounts: concurrent first requests for a freshly enabled plugin must import
 # and mount it exactly once.
 _plugin_api_mount_lock = threading.Lock()
@@ -1162,12 +1247,12 @@ async def _plugin_route_secret_scope(conn: HTTPConnection, profile: Optional[str
     scope token would be reset in a foreign context; sync handlers still see the scope because
     ``run_in_threadpool`` copies the request context into the worker."""
     from hermes_cli.web_server_plugin_profiles import in_process_router_refused
-    from hermes_cli.web_server_profiles import _config_profile_scope, _is_current_profile
+    from hermes_cli.web_server_profiles import _is_current_profile, async_config_profile_scope
     name = _plugin_api_name(conn.scope)
-    with _config_profile_scope(profile):
+    async with async_config_profile_scope(profile):
         # The plugin must not run on a profile that disabled it (#134889), and this router is the
         # launch profile's copy: a secondary profile reaches it only for bundled plugins (PLG-3).
-        if (not _is_current_profile(profile) and await _plugin_api_request_refused(name)) or in_process_router_refused(name):
+        if (not _is_current_profile(profile) and await _plugin_api_request_refused(name)) or await run_in_threadpool(in_process_router_refused, name):
             if conn.scope["type"] == "websocket":
                 raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
             raise HTTPException(status_code=404, detail="Plugin not found")
@@ -1184,7 +1269,7 @@ def _mount_hosted_plugin_api(app, plugin: dict, api_file_name: str) -> None:
         # Resolve the plugin again in the REQUESTING profile (the route is mounted once, from the
         # launch profile): gated by its own plugins.enabled, served by its own host. The copy is
         # still the launch profile's (discovery scans only the launch home and the root).
-        target = await asyncio.to_thread(_hosted_plugin_for_request, name)
+        target = await run_in_threadpool(_hosted_plugin_for_request, name)
         if target is None:
             return JSONResponse({"detail": f"plugin {name!r} is not enabled in this profile"}, status_code=404)
         host, dashboard_dir, api_file = target
@@ -1329,10 +1414,10 @@ class _PluginApiHotMount:
 
     async def __call__(self, scope, receive, send) -> None:
         from hermes_cli.web_server import app
-        from hermes_cli.web_server_plugin_profiles import plugin_request_scope
+        from hermes_cli.web_server_plugin_profiles import async_plugin_request_scope
         name = str(scope.get("path_params", {}).get("name", ""))
-        with plugin_request_scope(scope):  # a ``?profile=`` selection decides its own cold mount (PLG-3)
-            mounted = await asyncio.to_thread(_try_hot_mount_plugin_api, name)
+        async with async_plugin_request_scope(scope):  # a ``?profile=`` selection decides its own cold mount (PLG-3)
+            mounted = await run_in_threadpool(_try_hot_mount_plugin_api, name)
         if mounted:
             _log.info("Hot-mounted plugin API routes on first request: /api/plugins/%s/", name)
             await app.router(dict(scope, path_params={}), receive, send)

@@ -21,7 +21,7 @@ from hermes_cli.backend_retirement import retirement
 from hermes_cli.pty_session import RegistryFull, terminal_admission
 from hermes_cli.web_deps import LateState, late
 from hermes_cli.web_server_chat import (
-    _build_sidecar_url, _close_stalled_pty_input, _get_console_executor, _legacy_pump, _pty_fail, _ws_auth_ok,
+    _build_sidecar_url, _close_stalled_pty_input, _get_console_executor, _legacy_pump, _pty_fail, _ws_auth_ok_async,
     _ws_close_reason, _ws_gate, _ws_request_is_allowed,
 )
 from hermes_cli.web_session_sockets import GATEWAY_SOCKET
@@ -107,7 +107,7 @@ async def _close_unless_sidecar_allowed(ws: WebSocket, *, allow_internal: bool =
     if not _DASHBOARD_EMBEDDED_CHAT_ENABLED:
         await ws.close(code=4403)
         return False
-    if not _ws_auth_ok(ws, allow_internal=allow_internal, socket=socket):
+    if not await _ws_auth_ok_async(ws, allow_internal=allow_internal, socket=socket):
         await ws.close(code=4401)
         return False
     if not _ws_request_is_allowed(ws):

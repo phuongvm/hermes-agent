@@ -35,6 +35,12 @@ _CACHE_LOCK = threading.Lock()
 # path_key -> (*file_cache_version, parsed)
 _CONFIG_CACHE: dict[str, tuple] = {}
 _ENV_CACHE: dict[str, tuple] = {}
+_MANAGED_CACHE_GENERATION: int = 0
+
+
+def managed_cache_generation() -> int:
+    """Monotonic counter bumped whenever cached managed config/env is invalidated."""
+    return _MANAGED_CACHE_GENERATION
 
 
 def _under_pytest() -> bool:
@@ -85,7 +91,9 @@ def _raise_if_managed_dir_unreadable() -> None:
 
 def invalidate_managed_cache() -> None:
     """Drop cached managed config/env. For tests and post-edit reloads."""
+    global _MANAGED_CACHE_GENERATION
     with _CACHE_LOCK:
+        _MANAGED_CACHE_GENERATION += 1
         _CONFIG_CACHE.clear()
         _ENV_CACHE.clear()
 

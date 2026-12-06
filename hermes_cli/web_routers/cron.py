@@ -47,6 +47,7 @@ _cron_profile_dicts = late("_cron_profile_dicts", "hermes_cli.web_server_cron")
 _cron_profile_home = late("_cron_profile_home", "hermes_cli.web_server_cron")
 _open_session_db_for_profile = late("_open_session_db_for_profile", "hermes_cli.web_server_sessions")
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
+async_config_profile_scope = late("async_config_profile_scope", "hermes_cli.web_server_profiles")
 
 def _job_not_found() -> HTTPException:
     return HTTPException(status_code=404, detail="Job not found")
@@ -822,7 +823,7 @@ async def get_cron_delivery_targets(profile: Optional[str] = None):
     try:
         from cron.scheduler_delivery import cron_delivery_targets
 
-        with _config_profile_scope(profile):
+        async with async_config_profile_scope(profile):
             targets.extend(cron_delivery_targets())
     except HTTPException:
         raise  # an unknown ?profile= is the scope's 404, not a missing platform list

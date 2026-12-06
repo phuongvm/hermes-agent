@@ -13,9 +13,13 @@ redirected to ``/login``; ``/api/*`` routes get a 401 JSON envelope.
 """
 from __future__ import annotations
 
+import asyncio
+import functools
+import hashlib
 import logging
 from typing import Awaitable, Callable
 from urllib.parse import quote
+from weakref import WeakKeyDictionary
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -35,7 +39,7 @@ from hermes_cli.dashboard_auth.refresh_singleflight import refresh_session_coale
 from hermes_cli.dashboard_auth.request_utils import (
     access_token_max_age as _expires_in_seconds, client_ip as _client_ip,
     cookie_origin_is_allowed, extract_bearer as _extract_bearer, is_safe_next_path,
-    scan_session_providers, unreachable_response)
+    scan_session_providers, scan_session_providers_async, unreachable_response)
 
 _log = logging.getLogger(__name__)
 
@@ -171,6 +175,59 @@ def _verify_access_token(
         phase="verify" if audit else "bearer verify", log=_log, on_unreachable=_audit_unreachable)
 
 
+_DEFAULT_VERIFY_ACCESS_TOKEN = _verify_access_token
+_VERIFY_FLIGHTS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[int, bytes], tuple[object, asyncio.Task]]
+] = WeakKeyDictionary()
+
+
+async def _verify_provider_coalesced(provider, access_token: str):
+    """Run ``provider.verify_session`` on the AnyIO worker pool with zero-TTL in-flight coalescing."""
+    loop = asyncio.get_running_loop()
+    key = (id(provider), hashlib.sha256(access_token.encode("utf-8")).digest())
+    pending = _VERIFY_FLIGHTS.setdefault(loop, {})
+    entry = pending.get(key)
+    if entry is None:
+        async def _run():
+            try:
+                return await run_in_threadpool(provider.verify_session, access_token=access_token)
+            finally:
+                pending.pop(key, None)
+                if not pending:
+                    _VERIFY_FLIGHTS.pop(loop, None)
+
+        task = loop.create_task(_run())
+        pending[key] = (provider, task)
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    else:
+        _, task = entry
+    return await asyncio.shield(task)
+
+
+async def verify_access_token_async(
+    request: Request, *, access_token: str, provider_hint: str | None = None, audit: bool = True):
+    """Off-loop async twin of :func:`_verify_access_token` with in-flight-only singleflight."""
+    if _verify_access_token is not _DEFAULT_VERIFY_ACCESS_TOKEN:
+        return await run_in_threadpool(
+            functools.partial(
+                _verify_access_token,
+                request,
+                access_token=access_token,
+                provider_hint=provider_hint,
+                audit=audit,
+            )
+        )
+
+    def _audit_unreachable(provider):
+        if audit:
+            audit_log(AuditEvent.SESSION_VERIFY_FAILURE, provider=provider.name,
+                      reason="provider_unreachable", ip=_client_ip(request))
+
+    return await scan_session_providers_async(
+        provider_hint, lambda p: _verify_provider_coalesced(p, access_token),
+        phase="verify" if audit else "bearer verify", log=_log, on_unreachable=_audit_unreachable)
+
+
 #: The header Hermes Desktop's "Session token" connection presents its token in, and the provider
 #: that alone may verify it there: the deployment session token (``HERMES_DASHBOARD_SESSION_TOKEN``).
 _SESSION_TOKEN_HEADER = "x-hermes-session-token"
@@ -271,7 +328,7 @@ async def _serve_bearer(request: Request, call_next: Callable[[Request], Awaitab
     if not webapp_sign_in.access_token_works_alone(request, bearer):
         return _unauth_response(request, reason="invalid_or_expired_session")
     try:
-        bearer_session = _verify_access_token(request, access_token=bearer, audit=False)
+        bearer_session = await verify_access_token_async(request, access_token=bearer, audit=False)
     except ProviderError as e:
         return unreachable_response(str(e))
     if bearer_session is not None:
@@ -332,7 +389,7 @@ async def gated_auth_middleware(
         query_token = request.query_params.get("token") or request.cookies.get("hermes_session")
         if query_token:
             try:
-                query_session = _verify_access_token(request, access_token=query_token, audit=False)
+                query_session = await verify_access_token_async(request, access_token=query_token, audit=False)
                 if query_session is not None:
                     request.state.session = query_session
                     return await call_next(request)
@@ -394,7 +451,7 @@ async def gated_auth_middleware(
     session = None
     if at:
         try:
-            session = _verify_access_token(request, access_token=at, provider_hint=provider_hint)
+            session = await verify_access_token_async(request, access_token=at, provider_hint=provider_hint)
         except ProviderError as e:
             return unreachable_response(str(e))
     if session is None:

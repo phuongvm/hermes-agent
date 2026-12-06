@@ -16,7 +16,7 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 from fastapi import APIRouter
 from hermes_cli.web_deps import LateState, _server, late
 from hermes_cli.web_server_gateway import _display_system_platform
@@ -49,6 +49,7 @@ logs_router = APIRouter()
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _collect_profile_gateway_topology_cached = late("_collect_profile_gateway_topology_cached", "hermes_cli.web_server_gateway")
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
+async_config_profile_scope = late("async_config_profile_scope", "hermes_cli.web_server_profiles")
 _dashboard_local_update_managed_externally = late("_dashboard_local_update_managed_externally", "hermes_cli.web_server_files")
 _default_hermes_root_is_opt_data = late("_default_hermes_root_is_opt_data", "hermes_cli.web_server_files")
 _load_configured_gateway_platforms = late("_load_configured_gateway_platforms", "hermes_cli.web_server_gateway")
@@ -1304,16 +1305,15 @@ async def get_status(profile: Optional[str] = None,
     from hermes_cli.web_server import _GATEWAY_HEALTH_URL
     verified = await _status_caller_verified(request)
     signed_out = _webapp_caller_signed_out(request, verified)
-    status_scope = None
     # A signed-out caller's ``?profile=`` is ignored: an unknown name's 404 would tell it which exist.
     requested_profile = "" if signed_out else (profile or "").strip()
     profile_dir: Optional[Path] = None
-    if requested_profile and requested_profile.lower() != "current":
-        profile_dir = _resolve_profile_dir(requested_profile)
-        status_scope = _config_profile_scope(requested_profile)
-        status_scope.__enter__()
 
-    try:
+    async with AsyncExitStack() as status_stack:
+        if requested_profile and requested_profile.lower() != "current":
+            await status_stack.enter_async_context(async_config_profile_scope(requested_profile))
+            profile_dir = get_hermes_home()
+
         home = get_hermes_home()
         status = await STATUS_SNAPSHOT_PROVIDER.get_status_payload(
             home,
@@ -1348,9 +1348,6 @@ async def get_status(profile: Optional[str] = None,
         if e2e_nonce:
             status["instance_nonce"] = e2e_nonce
         return status
-    finally:
-        if status_scope is not None:
-            status_scope.__exit__(*sys.exc_info())
 
 
 @router.get("/api/system/stats")
@@ -1634,7 +1631,7 @@ async def get_logs(
     log_name = LOG_FILES.get(file)
     if not log_name:
         raise HTTPException(status_code=400, detail=f"Unknown log file: {file}")
-    with _config_profile_scope(profile):
+    async with async_config_profile_scope(profile):
         log_path = get_hermes_home() / "logs" / log_name
     if not log_path.exists():
         return {"file": file, "lines": []}

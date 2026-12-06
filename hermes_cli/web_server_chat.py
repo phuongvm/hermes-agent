@@ -19,6 +19,7 @@ from typing import Optional
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from pathlib import Path
+from starlette.concurrency import run_in_threadpool
 from typing import Optional
 from hermes_cli.pty_session import PtySessionRegistry
 
@@ -201,6 +202,108 @@ def _ws_request_view(ws: WebSocket, app) -> Request:
     })
 
 
+def _stamp_ws_identity(ws: WebSocket, info) -> None:
+    """Stamp server-minted ``{user_id, provider}`` onto *ws* (bookkeeping excluded)."""
+    ws._hermes_auth_identity = {
+        "user_id": info.get("user_id"), "provider": info.get("provider")}
+    if info.get("issuer"):
+        ws._hermes_auth_identity["issuer"] = info["issuer"]
+
+
+def _ws_finish_gated_token_auth(ws: WebSocket, session) -> tuple[Optional[str], str]:
+    from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
+
+    if session is not None:
+        _stamp_ws_identity(ws, {
+            "user_id": getattr(session, "user_id", None),
+            "provider": getattr(session, "provider", None),
+        })
+        audit_log(
+            AuditEvent.TOKEN_AUTH_SUCCESS,
+            provider=getattr(session, "provider", None),
+            user_id=getattr(session, "user_id", None),
+            ip=(ws.client.host if ws.client else ""),
+            path=ws.url.path,
+        )
+        return None, "token"
+    audit_log(
+        AuditEvent.TOKEN_AUTH_FAILURE,
+        reason="session_token_invalid",
+        ip=(ws.client.host if ws.client else ""),
+        path=ws.url.path,
+    )
+    return "token_invalid", "token"
+
+
+def _ws_pre_provider_token_auth(
+    ws: WebSocket, *, allow_internal: bool = False, socket: Optional[str] = None,
+) -> tuple[Optional[str], str, Optional[str]]:
+    """Fast in-memory WS auth gates; returns ``(reason, cred, pending_gated_token)``."""
+    from hermes_cli.dashboard_auth.native_http import HEADER, authenticate_native_ws, redeem_audio_ws
+    from hermes_cli.web_server import _SESSION_TOKEN, app
+    from hermes_cli.browser_credential import generation_of
+    from hermes_cli.web_session_sockets import OWN_TICKET_SOCKETS, track
+    auth_required = bool(getattr(app.state, "auth_required", False))
+    webapp = getattr(app.state, "ui_surface", None) == "webapp"
+    if socket in OWN_TICKET_SOCKETS:
+        reject = functools.partial(_audit_ws_rejection, ws) if auth_required else _ignore_rejection
+        reason, cred = _consume_ws_ticket(ws, reject, socket, auth_required=auth_required) or ("no_credential", "none")
+        return reason, cred, None
+    if HEADER in ws.headers:
+        grant = authenticate_native_ws(ws)
+        if grant is None:
+            return "native_invalid", "native", None
+        ws._hermes_auth_identity = {"user_id": grant["subject"], "provider": "local"}
+        return None, "native", None
+    grant = redeem_audio_ws(ws)
+    if grant is not None:
+        ws._hermes_auth_identity = {"user_id": grant["subject"], "provider": "local"}
+        ws._hermes_native_grant = grant
+        ws._hermes_ws_subprotocol = _GATEWAY_WS_PROTOCOL
+        return None, "native", None
+    if auth_required:
+        from hermes_cli.dashboard_auth.ws_tickets import TicketInvalid, consume_internal_credential
+
+        _reject = functools.partial(_audit_ws_rejection, ws)
+        internal = ws.query_params.get("internal", "")
+        if internal:
+            if webapp and not allow_internal:
+                _reject("internal: endpoint not allowed")
+                return "internal_not_allowed", "internal", None
+            try:
+                _stamp_ws_identity(ws, consume_internal_credential(internal))
+                return None, "internal", None
+            except TicketInvalid as exc:
+                _reject(f"internal: {exc}")
+                return "internal_invalid", "internal", None
+
+        consumed = _consume_ws_ticket(ws, _reject, socket, auth_required=True)
+        if consumed is not None:
+            return consumed[0], consumed[1], None
+
+        token = ws.query_params.get("token", "")
+        if token:
+            from hermes_cli.dashboard_auth.request_utils import is_loopback_process_token
+            peer_host = ws.client.host if ws.client else ""
+            if is_loopback_process_token(peer_host, token, _SESSION_TOKEN):
+                _stamp_ws_identity(ws, {"user_id": "loopback-admin", "provider": "local"})
+                return None, "token", None
+            return None, "token", token
+
+        return "no_credential", "none", None
+
+    consumed = _consume_ws_ticket(ws, _ignore_rejection, socket) if webapp else None
+    if consumed is not None:
+        return consumed[0], consumed[1], None
+    token = ws.query_params.get("token", "")
+    if not token:
+        return "no_credential", "none", None
+    if hmac.compare_digest(token.encode(), _SESSION_TOKEN.encode()):
+        track(ws, generation_of(token))
+        return None, "token", None
+    return "token_mismatch", "token", None
+
+
 def _ws_auth_reason(ws: WebSocket, *, allow_internal: bool = False,
                     socket: Optional[str] = None) -> tuple[Optional[str], str]:
     """Validate WS-upgrade auth; return ``(reason, credential)``.
@@ -211,162 +314,54 @@ def _ws_auth_reason(ws: WebSocket, *, allow_internal: bool = False,
     *socket* names the route's socket for its own tickets (``web_session_sockets.GATEWAY_SOCKET``,
     ``HOST_TERMINAL_SOCKET`` or one of ``AUDIO_SOCKETS``): a ticket minted for
     one socket opens no other, and the host terminal opens only with its own ticket.
-
-    Loopback / ``--insecure``: legacy ``?token=`` (constant-time compared); on the
-    gateway's Webapp a one-use socket ticket first (``/api/webapp/socket-ticket``).
-    Gated: ``?ticket=`` (browser-minted, single-use, 30s TTL) or ``?internal=``
-    (process-lifetime, multi-use, only for server-spawned WS clients so the PTY
-    child can reconnect; never injected into the SPA; on the gateway's Webapp it
-    opens only the sockets that pass *allow_internal*), or ``?token=`` holding a
-    user session access token (verified against the dashboard auth session
-    providers — the same ``verify_session`` seam the native bearer REST leg
-    uses — e.g. a token-mode Remote desktop connection; on the gateway's Webapp
-    only a token that listener gave a native app's sign-in or the deployment
-    session token, as for the bearer header,
-    ``webapp_sign_in.access_token_works_alone``). The legacy in-process
-    ``_SESSION_TOKEN`` is rejected in gated mode: a leaked ``_SESSION_TOKEN``
-    must not grant access.
-
-    Either mode: a local Desktop (no static token) presents the private one-use
-    ``X-Hermes-Gateway-Ticket`` grant its REST calls use (``authenticate_native_ws``).
-    A socket that sends that header is judged by it alone: on a core socket
-    (``/api/ws``, ``/api/pty``, the audio streams) the grant is refused
-    (``native_invalid``) even when a valid ``token`` query credential rides along.
-    That is intended; only the plugin WebSocket gate accepts the grant. The audio
-    streams instead take the ``interactive`` grant of the Desktop's ``/api/ws`` dial,
-    in its gateway subprotocol (``redeem_audio_ws``), stamped on ``_hermes_native_grant``.
     """
-    from hermes_cli.dashboard_auth.native_http import HEADER, authenticate_native_ws, redeem_audio_ws
-    from hermes_cli.web_server import _SESSION_TOKEN, app
-    from hermes_cli.browser_credential import generation_of
-    from hermes_cli.web_session_sockets import OWN_TICKET_SOCKETS, track
-    auth_required = bool(getattr(app.state, "auth_required", False))
-    # The Webapp's own rules (socket tickets on the loopback gate, the server's credential only where
-    # its spawned clients dial) apply on its listener; the standalone dashboard and serve keep main's.
-    webapp = getattr(app.state, "ui_surface", None) == "webapp"
-    if socket in OWN_TICKET_SOCKETS:
-        # No standing credential (the session token, a native grant, a login's access token) opens it.
-        reject = functools.partial(_audit_ws_rejection, ws) if auth_required else _ignore_rejection
-        return _consume_ws_ticket(ws, reject, socket, auth_required=auth_required) or ("no_credential", "none")
-    if HEADER in ws.headers:
-        grant = authenticate_native_ws(ws)
-        if grant is None:
-            return "native_invalid", "native"
-        ws._hermes_auth_identity = {"user_id": grant["subject"], "provider": "local"}
-        return None, "native"
-    grant = redeem_audio_ws(ws)
-    if grant is not None:
-        ws._hermes_auth_identity = {"user_id": grant["subject"], "provider": "local"}
-        ws._hermes_native_grant = grant
-        ws._hermes_ws_subprotocol = _GATEWAY_WS_PROTOCOL
-        return None, "native"
-    if auth_required:
-        # Lazy import — keeps this function importable in test harnesses
-        # that don't bring in the dashboard_auth layer.
-        from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
-        from hermes_cli.dashboard_auth.ws_tickets import TicketInvalid, consume_internal_credential
+    reason, cred, token = _ws_pre_provider_token_auth(ws, allow_internal=allow_internal, socket=socket)
+    if token is None:
+        return reason, cred
 
-        _reject = functools.partial(_audit_ws_rejection, ws)
+    from hermes_cli import webapp_sign_in
+    from hermes_cli.dashboard_auth.base import ProviderError
+    from hermes_cli.dashboard_auth.middleware import _verify_access_token
+    from hermes_cli.web_server import app
 
-        def _stamp_identity(info) -> None:
-            # Server-minted {user_id, provider} stamped onto the WS object is the
-            # sole identity authority downstream (gateway transport / controller
-            # registration); a client can never supply it through RPC params.
-            # Only identity fields are carried — bookkeeping such as
-            # ``minted_at`` is not part of the identity contract.
-            ws._hermes_auth_identity = {
-                "user_id": info.get("user_id"), "provider": info.get("provider")}
-            if info.get("issuer"):
-                ws._hermes_auth_identity["issuer"] = info["issuer"]
+    view = _ws_request_view(ws, app)
+    try:
+        session = (_verify_access_token(view, access_token=token, audit=False)
+                   if webapp_sign_in.access_token_works_alone(view, token) else None)
+    except ProviderError as exc:
+        _audit_ws_rejection(ws, f"session token verify unavailable: {exc}")
+        return "token_unavailable", "token"
+    return _ws_finish_gated_token_auth(ws, session)
 
-        internal = ws.query_params.get("internal", "")
-        if internal:
-            if webapp and not allow_internal:
-                _reject("internal: endpoint not allowed")
-                return "internal_not_allowed", "internal"
-            try:
-                _stamp_identity(consume_internal_credential(internal))
-                return None, "internal"
-            except TicketInvalid as exc:
-                _reject(f"internal: {exc}")
-                return "internal_invalid", "internal"
 
-        consumed = _consume_ws_ticket(ws, _reject, socket, auth_required=True)
-        if consumed is not None:
-            return consumed
+_DEFAULT_WS_AUTH_REASON = _ws_auth_reason
 
-        # A user session access token (``?token=``) is verified against the
-        # dashboard auth session providers — the SAME ``verify_session`` seam
-        # the native bearer REST leg uses (``_verify_access_token``). A
-        # token-mode Remote desktop connection bakes its stored session token
-        # into the WS URL (buildGatewayWsUrl), so before this leg existed the
-        # only credentials gated mode accepted were browser-minted tickets and
-        # the WS upgrade 403'd forever. The legacy in-process
-        # ``_SESSION_TOKEN`` never reaches this check: gated mode falls
-        # through to the explicit rejection below (leaked-constant safety),
-        # and a provider-verified token is accepted on identity merit. On the
-        # gateway's Webapp it follows the bearer header's rule: only a token this
-        # listener gave a native app's sign-in works on its own, so a browser
-        # login's tokens work only as its cookies, which sign-out ends.
-        token = ws.query_params.get("token", "")
-        if token:
-            from hermes_cli.dashboard_auth.request_utils import is_loopback_process_token
-            peer_host = ws.client.host if ws.client else ""
-            if is_loopback_process_token(peer_host, token, _SESSION_TOKEN):
-                _stamp_identity({"user_id": "loopback-admin", "provider": "local"})
-                return None, "token"
 
-            from hermes_cli import webapp_sign_in
-            from hermes_cli.dashboard_auth.base import ProviderError
-            from hermes_cli.dashboard_auth.middleware import _verify_access_token
+async def _ws_auth_reason_async(
+    ws: WebSocket, *, allow_internal: bool = False, socket: Optional[str] = None,
+) -> tuple[Optional[str], str]:
+    """Off-loop async twin of :func:`_ws_auth_reason` for WebSocket upgrade handlers."""
+    if _ws_auth_reason is not _DEFAULT_WS_AUTH_REASON:
+        return await run_in_threadpool(
+            functools.partial(_ws_auth_reason, ws, allow_internal=allow_internal, socket=socket)
+        )
+    reason, cred, token = _ws_pre_provider_token_auth(ws, allow_internal=allow_internal, socket=socket)
+    if token is None:
+        return reason, cred
 
-            view = _ws_request_view(ws, app)
-            try:
-                # On the gateway's Webapp a browser login's tokens work only as its cookies, which
-                # sign-out ends; only a token this listener gave a native app's sign-in works alone.
-                session = (_verify_access_token(view, access_token=token, audit=False)
-                           if webapp_sign_in.access_token_works_alone(view, token) else None)
-            except ProviderError as exc:
-                # All providers unreachable (IDP outage) — reject without
-                # crashing the upgrade; the REST bearer leg answers 503, and
-                # the WS accept path has no status channel, only close codes.
-                _reject(f"session token verify unavailable: {exc}")
-                return "token_unavailable", "token"
-            if session is not None:
-                _stamp_identity({
-                    "user_id": getattr(session, "user_id", None),
-                    "provider": getattr(session, "provider", None),
-                })
-                audit_log(
-                    AuditEvent.TOKEN_AUTH_SUCCESS,
-                    provider=getattr(session, "provider", None),
-                    user_id=getattr(session, "user_id", None),
-                    ip=(ws.client.host if ws.client else ""),
-                    path=ws.url.path,
-                )
-                return None, "token"
-            audit_log(
-                AuditEvent.TOKEN_AUTH_FAILURE,
-                reason="session_token_invalid",
-                ip=(ws.client.host if ws.client else ""),
-                path=ws.url.path,
-            )
-            return "token_invalid", "token"
+    from hermes_cli import webapp_sign_in
+    from hermes_cli.dashboard_auth.base import ProviderError
+    from hermes_cli.dashboard_auth.middleware import verify_access_token_async
+    from hermes_cli.web_server import app
 
-        return "no_credential", "none"
-
-    # Loopback: on the Webapp a one-use ticket ``/api/webapp/socket-ticket`` minted for the
-    # session-token owner (its sockets on this same origin), else the legacy ``?token=``.
-    consumed = _consume_ws_ticket(ws, _ignore_rejection, socket) if webapp else None
-    if consumed is not None:
-        return consumed
-    token = ws.query_params.get("token", "")
-    if not token:
-        return "no_credential", "none"
-    if hmac.compare_digest(token.encode(), _SESSION_TOKEN.encode()):
-        track(ws, generation_of(token))
-        return None, "token"
-    return "token_mismatch", "token"
+    view = _ws_request_view(ws, app)
+    try:
+        session = (await verify_access_token_async(view, access_token=token, audit=False)
+                   if webapp_sign_in.access_token_works_alone(view, token) else None)
+    except ProviderError as exc:
+        _audit_ws_rejection(ws, f"session token verify unavailable: {exc}")
+        return "token_unavailable", "token"
+    return _ws_finish_gated_token_auth(ws, session)
 
 
 def _ignore_rejection(reason: str) -> None:
@@ -430,6 +425,20 @@ def _ws_auth_ok(ws: WebSocket, *, allow_internal: bool = False, socket: Optional
     return _ws_auth_reason(ws, allow_internal=allow_internal, socket=socket)[0] is None
 
 
+_DEFAULT_WS_AUTH_OK = _ws_auth_ok
+
+
+async def _ws_auth_ok_async(ws: WebSocket, *, allow_internal: bool = False, socket: Optional[str] = None) -> bool:
+    """Off-loop async twin of :func:`_ws_auth_ok`."""
+    if _ws_auth_ok is not _DEFAULT_WS_AUTH_OK:
+        return bool(
+            await run_in_threadpool(
+                functools.partial(_ws_auth_ok, ws, allow_internal=allow_internal, socket=socket)
+            )
+        )
+    return (await _ws_auth_reason_async(ws, allow_internal=allow_internal, socket=socket))[0] is None
+
+
 def _ws_auth_mode() -> str:
     """Short label for the active WS auth mode — logged on every connection."""
     from hermes_cli.web_server import app
@@ -465,7 +474,7 @@ async def _ws_gate(ws: WebSocket, kind: str) -> Optional[tuple[str, str, str]]:
         await ws.close(code=4404, reason="embedded chat disabled")
         return None
 
-    auth_reason, cred = _ws_auth_reason(ws, socket=kind)
+    auth_reason, cred = await _ws_auth_reason_async(ws, socket=kind)
     mode = _ws_auth_mode()
     if auth_reason is not None:
         _log.warning("%s auth rejected reason=%s mode=%s cred=%s peer=%s", kind, auth_reason, mode, cred, peer)

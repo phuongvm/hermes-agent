@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 from urllib.parse import parse_qsl, urlencode
@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, urlencode
 from fastapi.responses import JSONResponse, Response
 from starlette import status
 from starlette._utils import get_route_path
+from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocket
 
 from hermes_cli.config import get_process_hermes_home
@@ -204,6 +205,21 @@ def plugin_request_scope(scope) -> Iterator[None]:
         yield
 
 
+@asynccontextmanager
+async def async_plugin_request_scope(scope):
+    """Off-loop async twin of :func:`plugin_request_scope`."""
+    from fastapi import HTTPException
+    from hermes_cli.web_server_profiles import _is_current_profile, async_config_profile_scope
+    profile = dict(parse_qsl(scope.get("query_string", b"").decode("latin-1"))).get("profile")
+    async with AsyncExitStack() as stack:
+        if not _is_current_profile(profile):
+            try:
+                await stack.enter_async_context(async_config_profile_scope(profile))
+            except HTTPException as exc:
+                _log.debug("Plugin request for profile %r left unscoped: %s", profile, exc.detail)
+        yield
+
+
 def hosted_response(result: dict[str, Any], home: Path, name: str) -> Response:
     """A plugin host's buffered ``asgi`` answer as a response, without ``Set-Cookie``: the answer is
     served from the gateway's own origin, so a cookie would land on the dashboard's site (#140051)."""
@@ -261,7 +277,8 @@ async def forward_secondary_plugin_request(request, name: str) -> Optional[Respo
     """Serve ``/api/plugins/<name>/`` for a secondary profile through its own plugin host, or None
     when the in-process router answers (the launch profile, or a bundled plugin). Consent has been
     checked in the request's scope already."""
-    plugin, home = _secondary_hosted_plugin(name), secondary_profile_home()
+    plugin = await run_in_threadpool(_secondary_hosted_plugin, name)
+    home = secondary_profile_home()
     if plugin is None or home is None:
         return None
     if not plugin.get("_api_file"):
@@ -293,11 +310,11 @@ async def refuse_secondary_plugin_socket(scope, receive, send, name: str) -> boo
     """Answer a secondary profile's socket to a plugin its host serves, and return True; False when
     the in-process router takes it. An authenticated dial is refused by name (HTTP 501 before
     accept, so Desktop's reconnect budget counts it); any other gets the plain policy close."""
-    if _secondary_hosted_plugin(name) is None:
+    if (await run_in_threadpool(_secondary_hosted_plugin, name)) is None:
         return False
-    from hermes_cli.web_server_chat import _ws_auth_ok
+    from hermes_cli.web_server_chat import _ws_auth_ok_async
     socket = WebSocket(scope, receive, send)
-    if not ((scope.get("state") or {}).get("native_http_principal") or _ws_auth_ok(socket)):
+    if not ((scope.get("state") or {}).get("native_http_principal") or await _ws_auth_ok_async(socket)):
         await send({"type": "websocket.close", "code": status.WS_1008_POLICY_VIOLATION})
         return True
     detail = f"plugin {name!r} runs in this profile's plugin host, which does not carry websockets yet"

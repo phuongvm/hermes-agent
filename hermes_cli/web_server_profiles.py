@@ -2,16 +2,25 @@
 the profile/config scope context managers, skills-hub and tools/analytics catalog helpers.
 """
 
+import asyncio
+from collections import OrderedDict
 import logging
 import hashlib
 import os
 import re
 import sys
 import threading
-from contextlib import contextmanager, nullcontext
+import time
+from types import MappingProxyType
+import weakref
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from fastapi import HTTPException
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from starlette.concurrency import run_in_threadpool
+from typing import Any, Callable, Dict, List, Mapping, Optional
+from weakref import WeakKeyDictionary
 from hermes_cli.config import DEFAULT_CONFIG, get_process_hermes_home
 from hermes_cli.web_server_gateway import _ACTION_LOG_FILES
 
@@ -74,7 +83,8 @@ def _is_other_profile(profile: Optional[str]) -> bool:
         target = _resolve_profile_dir(profile.strip())
     except HTTPException:
         return True
-    return target.resolve() != get_process_hermes_home().resolve()
+    from hermes_constants import hermes_home_key
+    return hermes_home_key(target) != hermes_home_key(get_process_hermes_home())
 
 
 def _approval_mode_of(config: dict[str, Any]) -> str:
@@ -218,6 +228,392 @@ def _profile_scope(profile: Optional[str]):
         yield scoped
 
 
+_PROFILE_SCOPE_CACHE_TTL_S: float = 2.0
+_PROFILE_SCOPE_CACHE_TTL_UNDER_PYTEST: float = 0.0
+_PROFILE_SCOPE_CACHE_MAX_ENTRIES: int = 64
+_profile_scope_cache_lock = threading.Lock()
+_profile_scope_manual_gen: int = 0
+
+
+@dataclass(frozen=True)
+class _PreparedWebScope:
+    profile_dir: Optional[Path]
+    scoped: Optional[Path]
+    process_home: Path
+    home_key: str
+    is_secondary: bool
+    secrets: Mapping[str, str]
+    generation: tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _CachedWebScope:
+    scoped: Optional[Path]
+    secrets: Mapping[str, str]
+    expires_at: float
+    generation: tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _TaskPreparedEntry:
+    explicit_selector: Optional[tuple[bool, str]]
+    home_key: str
+    is_secondary: bool
+    generation: tuple[int, int, int, int, int]
+    owner: Optional[weakref.ref]
+    prepared: _PreparedWebScope
+
+
+# Keyed by (resolved_home_key, is_secondary, multiplex_active).
+_PROFILE_SCOPE_CACHE: OrderedDict[tuple[str, bool, bool], _CachedWebScope] = OrderedDict()
+# Maps (named, normalized_selector, process_home_key) -> (profile_dir, home_key, is_secondary, expires_at, generation)
+_SELECTOR_RESOLUTION_CACHE: dict[
+    tuple[bool, str, str], tuple[Path, str, bool, float, tuple[int, int, int, int, int]]
+] = {}
+_PROFILE_SCOPE_FLIGHTS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[Any, ...], asyncio.Task]
+] = WeakKeyDictionary()
+_PREPARED_WEB_SCOPE: ContextVar[tuple[_TaskPreparedEntry, ...]] = ContextVar(
+    "prepared_web_profile_scopes", default=()
+)
+
+
+def _effective_profile_scope_cache_ttl_s() -> float:
+    return (
+        _PROFILE_SCOPE_CACHE_TTL_UNDER_PYTEST
+        if "PYTEST_CURRENT_TEST" in os.environ
+        else _PROFILE_SCOPE_CACHE_TTL_S
+    )
+
+
+def _current_scope_generation() -> tuple[int, int, int, int, int]:
+    from agent.secret_scope import env_file_generation
+    from hermes_cli.config_backend import config_write_generation
+    from hermes_cli.env_loader import secret_source_generation
+    from hermes_cli.managed_scope import managed_cache_generation
+
+    return (
+        env_file_generation(),
+        config_write_generation(),
+        secret_source_generation(),
+        managed_cache_generation(),
+        _profile_scope_manual_gen,
+    )
+
+
+def invalidate_profile_scope_cache(home: Optional[str | Path] = None) -> None:
+    """Invalidate cached web profile secret scopes (all homes, or the entry for *home*)."""
+    global _profile_scope_manual_gen
+    from hermes_constants import hermes_home_key
+
+    target_key = hermes_home_key(home) if home is not None else None
+    with _profile_scope_cache_lock:
+        _profile_scope_manual_gen += 1
+        if target_key is None:
+            _PROFILE_SCOPE_CACHE.clear()
+            _SELECTOR_RESOLUTION_CACHE.clear()
+            return
+        for key in [k for k in _PROFILE_SCOPE_CACHE if k[0] == target_key]:
+            _PROFILE_SCOPE_CACHE.pop(key, None)
+        for sel_key in [k for k, v in _SELECTOR_RESOLUTION_CACHE.items() if v[1] == target_key]:
+            _SELECTOR_RESOLUTION_CACHE.pop(sel_key, None)
+
+
+def _current_asyncio_task() -> Optional[asyncio.Task]:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def _explicit_selector(profile: Optional[str], *, named: bool) -> Optional[tuple[bool, str]]:
+    if not named and _is_current_profile(profile):
+        return None
+    return (named, (profile or "").strip().lower())
+
+
+def _prepared_web_scope_for(
+    profile: Optional[str], *, named: bool, ambient_override: Optional[str], process_home: Path,
+) -> Optional[_PreparedWebScope]:
+    entries = _PREPARED_WEB_SCOPE.get()
+    if not entries:
+        return None
+    task = _current_asyncio_task()
+    if task is None:
+        return None
+    current_gen = _current_scope_generation()
+    selector = _explicit_selector(profile, named=named)
+    if selector is not None:
+        for entry in reversed(entries):
+            if entry.owner is not None and entry.owner() is task and entry.explicit_selector == selector:
+                return entry.prepared if entry.generation == current_gen else None
+        return None
+    from hermes_constants import hermes_home_key
+
+    effective_home = Path(ambient_override) if ambient_override else process_home
+    target_key = hermes_home_key(effective_home)
+    is_secondary = ambient_override is not None and target_key != hermes_home_key(process_home)
+    for entry in reversed(entries):
+        if (
+            entry.owner is not None
+            and entry.owner() is task
+            and entry.home_key == target_key
+            and entry.is_secondary == is_secondary
+        ):
+            if entry.generation != current_gen:
+                return None
+            profile_dir = Path(ambient_override) if ambient_override else None
+            return _PreparedWebScope(
+                profile_dir=profile_dir,
+                scoped=profile_dir if is_secondary else None,
+                process_home=process_home,
+                home_key=target_key,
+                is_secondary=is_secondary,
+                secrets=entry.prepared.secrets,
+                generation=current_gen,
+            )
+    return None
+
+
+@contextmanager
+def _remember_web_prepared(
+    explicit_selector: Optional[tuple[bool, str]], prepared: _PreparedWebScope,
+):
+    task = _current_asyncio_task()
+    owner = weakref.ref(task) if task is not None else None
+    kept = tuple(
+        e for e in _PREPARED_WEB_SCOPE.get() if task is not None and e.owner is not None and e.owner() is task
+    )
+    entry = _TaskPreparedEntry(
+        explicit_selector=explicit_selector,
+        home_key=prepared.home_key,
+        is_secondary=prepared.is_secondary,
+        generation=prepared.generation,
+        owner=owner,
+        prepared=prepared,
+    )
+    token = _PREPARED_WEB_SCOPE.set((*kept, entry))
+    try:
+        yield
+    finally:
+        _PREPARED_WEB_SCOPE.reset(token)
+
+
+def _lookup_cached_web_scope(
+    profile: Optional[str], *, named: bool, ambient_override: Optional[str], process_home: Path,
+) -> Optional[_PreparedWebScope]:
+    ttl = _effective_profile_scope_scope_ttl()
+    if ttl <= 0:
+        return None
+    from agent.secret_scope import is_multiplex_active
+    from hermes_constants import hermes_home_key
+
+    now = time.monotonic()
+    current_gen = _current_scope_generation()
+    process_key = hermes_home_key(process_home)
+    selector = _explicit_selector(profile, named=named)
+    with _profile_scope_cache_lock:
+        if selector is not None:
+            resolved = _SELECTOR_RESOLUTION_CACHE.get((selector[0], selector[1], process_key))
+            if resolved is None or resolved[3] <= now or resolved[4] != current_gen:
+                return None
+            profile_dir, home_key, is_secondary, _, _ = resolved
+        else:
+            profile_dir = Path(ambient_override) if ambient_override else None
+            home_key = hermes_home_key(profile_dir) if profile_dir is not None else process_key
+            is_secondary = profile_dir is not None and home_key != process_key
+        cached = _PROFILE_SCOPE_CACHE.get((home_key, is_secondary, is_multiplex_active()))
+        if cached is None or cached.expires_at <= now or cached.generation != current_gen:
+            return None
+        _PROFILE_SCOPE_CACHE.move_to_end((home_key, is_secondary, is_multiplex_active()))
+    if is_secondary:
+        from tui_gateway.launch_profile_policy import activate_multi_profile_hosting
+
+        activate_multi_profile_hosting()
+    return _PreparedWebScope(
+        profile_dir=profile_dir,
+        scoped=cached.scoped,
+        process_home=process_home,
+        home_key=home_key,
+        is_secondary=is_secondary,
+        secrets=cached.secrets,
+        generation=current_gen,
+    )
+
+
+def _effective_profile_scope_scope_ttl() -> float:
+    return _effective_profile_scope_cache_ttl_s()
+
+
+def _prepare_config_profile_scope_sync(
+    profile: Optional[str], *, named: bool, ambient_override: Optional[str], process_home: Path,
+) -> tuple[_PreparedWebScope, int]:
+    """Worker-thread Phase 1 preparation: resolves profile path, hydrates sources, builds secrets."""
+    from agent.secret_scope import build_profile_secret_scope
+    from hermes_cli.env_loader import hydrate_profile_secret_sources, secret_source_generation
+    from hermes_constants import hermes_home_key
+    from tui_gateway.launch_profile_policy import activate_multi_profile_hosting, launch_secret_scope
+
+    if not named and _is_current_profile(profile):
+        profile_dir = Path(ambient_override) if ambient_override else None
+    else:
+        profile_dir = _resolve_profile_dir((profile or "").strip())
+
+    process_key = hermes_home_key(process_home)
+    home_key = hermes_home_key(profile_dir) if profile_dir is not None else process_key
+    is_secondary = profile_dir is not None and home_key != process_key
+    scoped = profile_dir if is_secondary else None
+    own_ss_delta = 0
+    if scoped is not None:
+        activate_multi_profile_hosting()
+        ss_before = secret_source_generation()
+        hydrate_profile_secret_sources(scoped)
+        own_ss_delta = secret_source_generation() - ss_before
+        secrets = build_profile_secret_scope(scoped)
+    else:
+        secrets = launch_secret_scope(process_home)
+
+    gen_after = _current_scope_generation()
+    prepared = _PreparedWebScope(
+        profile_dir=profile_dir,
+        scoped=scoped,
+        process_home=process_home,
+        home_key=home_key,
+        is_secondary=is_secondary,
+        secrets=MappingProxyType(dict(secrets)),
+        generation=gen_after,
+    )
+    return prepared, own_ss_delta
+
+
+def _maybe_publish_prepared_web_scope(
+    selector: Optional[tuple[bool, str]],
+    prepared: _PreparedWebScope,
+    gen_before: tuple[int, int, int, int, int],
+    own_ss_delta: int,
+) -> None:
+    ttl = _effective_profile_scope_cache_ttl_s()
+    if ttl <= 0:
+        return
+    expected_gen = (
+        gen_before[0],
+        gen_before[1],
+        gen_before[2] + own_ss_delta,
+        gen_before[3],
+        gen_before[4],
+    )
+    if _current_scope_generation() != expected_gen:
+        return
+    from agent.secret_scope import is_multiplex_active
+    from hermes_constants import hermes_home_key
+
+    expires_at = time.monotonic() + ttl
+    cache_key = (prepared.home_key, prepared.is_secondary, is_multiplex_active())
+    process_key = hermes_home_key(prepared.process_home)
+    with _profile_scope_cache_lock:
+        if _current_scope_generation() != expected_gen:
+            return
+        _PROFILE_SCOPE_CACHE[cache_key] = _CachedWebScope(
+            scoped=prepared.scoped,
+            secrets=prepared.secrets,
+            expires_at=expires_at,
+            generation=expected_gen,
+        )
+        _PROFILE_SCOPE_CACHE.move_to_end(cache_key)
+        while len(_PROFILE_SCOPE_CACHE) > _PROFILE_SCOPE_CACHE_MAX_ENTRIES:
+            _PROFILE_SCOPE_CACHE.popitem(last=False)
+        if selector is not None and prepared.profile_dir is not None:
+            _SELECTOR_RESOLUTION_CACHE[(selector[0], selector[1], process_key)] = (
+                prepared.profile_dir,
+                prepared.home_key,
+                prepared.is_secondary,
+                expires_at,
+                expected_gen,
+            )
+
+
+def _enter_monkeypatched_sync_scope(profile: Optional[str], *, named: bool):
+    return _config_profile_scope(profile, named=named) if named else _config_profile_scope(profile)
+
+
+@asynccontextmanager
+async def async_config_profile_scope(profile: Optional[str], *, named: bool = False):
+    """Two-phase off-loop async twin of :func:`_config_profile_scope`.
+
+    Phase 1 resolves the profile path, hydrates external secret sources, and builds the secret
+    mapping on AnyIO's worker threadpool (coalesced per in-flight key and guarded by composite
+    generation + bounded TTL). Phase 2 binds ``HERMES_HOME``, ``secret_scope``, and a task-local
+    prepared record purely in-memory on the event loop, resetting all three in LIFO order.
+    """
+    if _config_profile_scope is not _DEFAULT_CONFIG_PROFILE_SCOPE:
+        with _enter_monkeypatched_sync_scope(profile, named=named) as scoped:
+            yield scoped
+        return
+
+    from agent.secret_scope import is_multiplex_active, reset_secret_scope, set_secret_scope
+    from hermes_cli import profiles as profiles_mod
+    from hermes_constants import get_hermes_home, get_hermes_home_override
+
+    process_home = get_process_hermes_home()
+    ambient_override = str(get_hermes_home()) if get_hermes_home_override() else None
+    selector = _explicit_selector(profile, named=named)
+    if selector is not None:
+        try:
+            profiles_mod.validate_profile_name((profile or "").strip())
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    prepared = _prepared_web_scope_for(
+        profile, named=named, ambient_override=ambient_override, process_home=process_home
+    )
+    if prepared is None:
+        prepared = _lookup_cached_web_scope(
+            profile, named=named, ambient_override=ambient_override, process_home=process_home
+        )
+    if prepared is None:
+        loop = asyncio.get_running_loop()
+        flight_key = (
+            selector,
+            ambient_override if selector is None else None,
+            str(process_home),
+            is_multiplex_active(),
+        )
+        pending = _PROFILE_SCOPE_FLIGHTS.setdefault(loop, {})
+        task = pending.get(flight_key)
+        if task is None:
+            async def _worker() -> _PreparedWebScope:
+                try:
+                    gen_before = _current_scope_generation()
+                    built, own_ss_delta = await run_in_threadpool(
+                        lambda: _prepare_config_profile_scope_sync(
+                            profile,
+                            named=named,
+                            ambient_override=ambient_override,
+                            process_home=process_home,
+                        )
+                    )
+                    _maybe_publish_prepared_web_scope(selector, built, gen_before, own_ss_delta)
+                    return built
+                finally:
+                    pending.pop(flight_key, None)
+                    if not pending:
+                        _PROFILE_SCOPE_FLIGHTS.pop(loop, None)
+
+            task = loop.create_task(_worker())
+            pending[flight_key] = task
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        prepared = await asyncio.shield(task)
+
+    with (_hermes_home_scope(prepared.profile_dir) if prepared.profile_dir is not None else nullcontext()), \
+            _remember_web_prepared(selector, prepared):
+        # health: allow HX016 -- async twin of _config_profile_scope; web routes enter _launch_profile_scope which requires current_scope() is None
+        token = set_secret_scope(dict(prepared.secrets), profile_home=str(prepared.profile_dir or prepared.process_home))
+        try:
+            yield prepared.scoped
+        finally:
+            reset_secret_scope(token)
+
+
 @contextmanager
 def _config_profile_scope(profile: Optional[str], *, named: bool = False):
     """Await-safe profile scope: the task-local HERMES_HOME contextvar PLUS the profile's secret
@@ -240,32 +636,44 @@ def _config_profile_scope(profile: Optional[str], *, named: bool = False):
     """
     from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
     from hermes_cli.env_loader import hydrate_profile_secret_sources
-    from hermes_constants import get_hermes_home, get_hermes_home_override
+    from hermes_constants import get_hermes_home, get_hermes_home_override, hermes_home_key
     from tui_gateway.launch_profile_policy import activate_multi_profile_hosting, launch_secret_scope
 
     process_home = get_process_hermes_home()
-    if not named and _is_current_profile(profile):
-        profile_dir = get_hermes_home() if get_hermes_home_override() else None
+    ambient_override = str(get_hermes_home()) if get_hermes_home_override() else None
+    reused = _prepared_web_scope_for(
+        profile, named=named, ambient_override=ambient_override, process_home=process_home
+    )
+    if reused is not None:
+        profile_dir = reused.profile_dir
+        scoped = reused.scoped
+        secrets = dict(reused.secrets)
     else:
-        profile_dir = _resolve_profile_dir(profile.strip())
-    scoped = None if profile_dir is None or profile_dir.resolve() == process_home.resolve() else profile_dir
-    if scoped is not None:
-        activate_multi_profile_hosting()
-        hydrate_profile_secret_sources(scoped)  # first call may block on the source's fetch
-        secrets = build_profile_secret_scope(scoped)
-    else:
-        # The dashboard's own profile: its launch-env scope (live env + .env while single-profile, so
-        # systemd / op-run injection keeps resolving; frozen at activation afterwards). Bound even
-        # before any secondary is served so the request's credential source is decided HERE: a
-        # concurrent first ``?profile=B`` request flips ``get_secret`` to fail closed mid-request,
-        # and an unscoped launch request would then raise ``UnscopedSecretError`` on its next read.
-        secrets = launch_secret_scope(process_home)
+        if not named and _is_current_profile(profile):
+            profile_dir = Path(ambient_override) if ambient_override else None
+        else:
+            profile_dir = _resolve_profile_dir(profile.strip())
+        scoped = None if profile_dir is None or hermes_home_key(profile_dir) == hermes_home_key(process_home) else profile_dir
+        if scoped is not None:
+            activate_multi_profile_hosting()
+            hydrate_profile_secret_sources(scoped)  # first call may block on the source's fetch
+            secrets = build_profile_secret_scope(scoped)
+        else:
+            # The dashboard's own profile: its launch-env scope (live env + .env while single-profile, so
+            # systemd / op-run injection keeps resolving; frozen at activation afterwards). Bound even
+            # before any secondary is served so the request's credential source is decided HERE: a
+            # concurrent first ``?profile=B`` request flips ``get_secret`` to fail closed mid-request,
+            # and an unscoped launch request would then raise ``UnscopedSecretError`` on its next read.
+            secrets = launch_secret_scope(process_home)
     with (_hermes_home_scope(profile_dir) if profile_dir is not None else nullcontext()):
         token = set_secret_scope(secrets, profile_home=str(profile_dir or process_home))
         try:
             yield scoped
         finally:
             reset_secret_scope(token)
+
+
+_DEFAULT_CONFIG_PROFILE_SCOPE = _config_profile_scope
 
 
 # Terminal backend picker rows — GUI counterpart of terminal.backend. Keep in sync with

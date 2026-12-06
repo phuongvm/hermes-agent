@@ -20,7 +20,7 @@ from fastapi import APIRouter
 from hermes_cli.dashboard_auth.native_http import grant_home_scope
 from hermes_cli.web_routers._common import client_error, http_failure
 from hermes_cli.web_deps import late
-from hermes_cli.web_server_chat import _ws_auth_ok, _ws_request_is_allowed
+from hermes_cli.web_server_chat import _ws_auth_ok_async, _ws_request_is_allowed
 from hermes_cli.web_server_gateway import _read_dashboard_json_response, _split_text_for_speak_stream
 from hermes_cli.web_server_surface import policy
 from hermes_cli.web_session_sockets import SPEAK_STREAM_SOCKET, TRANSCRIBE_STREAM_SOCKET
@@ -39,6 +39,7 @@ router = APIRouter()
 
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
+async_config_profile_scope = late("async_config_profile_scope", "hermes_cli.web_server_profiles")
 _voice_list_error_logged_once = late("_voice_list_error_logged_once")
 load_env = late("load_env", "hermes_cli.config")
 
@@ -229,7 +230,7 @@ async def get_elevenlabs_voices(profile: Optional[str] = None):
     """
     # Config-only scope (await-safe): the key lookup reads the requested
     # profile's .env, matching the profile the settings UI writes to.
-    with _config_profile_scope(profile):
+    async with async_config_profile_scope(profile):
         api_key = (load_env().get("ELEVENLABS_API_KEY") or "").strip()
     if not api_key:
         # Fallback for env-only deployments — scope-aware: under multiplex
@@ -537,7 +538,7 @@ async def transcribe_stream_ws(ws: WebSocket) -> None:
                client falls back to ``POST /api/audio/transcribe`` with its recorded blob.
     """
     # A socket ticket opens this stream only when minted for it (``/api/webapp/socket-ticket``).
-    if not _ws_auth_ok(ws, socket=TRANSCRIBE_STREAM_SOCKET):
+    if not await _ws_auth_ok_async(ws, socket=TRANSCRIBE_STREAM_SOCKET):
         await ws.close(code=4401)
         return
     if not _ws_request_is_allowed(ws):
@@ -629,7 +630,7 @@ async def speak_stream_ws(ws: WebSocket) -> None:
                that PCM — the client POST is the last resort, not the Edge path.
     """
     # A socket ticket opens this stream only when minted for it (``/api/webapp/socket-ticket``).
-    if not _ws_auth_ok(ws, socket=SPEAK_STREAM_SOCKET):
+    if not await _ws_auth_ok_async(ws, socket=SPEAK_STREAM_SOCKET):
         await ws.close(code=4401)
         return
     if not _ws_request_is_allowed(ws):

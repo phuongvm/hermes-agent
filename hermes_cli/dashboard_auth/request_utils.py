@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional
 from urllib.parse import urlsplit
 
 from fastapi import Request
@@ -150,6 +150,43 @@ def scan_session_providers(
     for provider in providers:
         try:
             result = call(provider)
+        except swallow:
+            if on_swallow is not None:
+                on_swallow(provider)
+            continue
+        except ProviderError as e:
+            log.warning("dashboard-auth: provider %r unreachable during %s: %s",
+                        provider.name, phase, e)
+            if on_unreachable is not None:
+                on_unreachable(provider)
+            if unreachable is None:
+                unreachable = provider.name
+            continue
+        if result is not None:
+            return result
+    if unreachable is not None:
+        raise ProviderError(unreachable)
+    return None
+
+
+async def scan_session_providers_async(
+    provider_hint: Optional[str],
+    call: Callable[[DashboardAuthProvider], Awaitable[object]],
+    *,
+    phase: str,
+    log: logging.Logger,
+    swallow: tuple[type[BaseException], ...] = (),
+    on_swallow: Optional[Callable[[DashboardAuthProvider], None]] = None,
+    on_unreachable: Optional[Callable[[DashboardAuthProvider], None]] = None,
+):
+    """Async twin of :func:`scan_session_providers` for off-loop provider callbacks."""
+    providers = list_session_providers()
+    if provider_hint:
+        providers.sort(key=lambda provider: provider.name != provider_hint)
+    unreachable: Optional[str] = None
+    for provider in providers:
+        try:
+            result = await call(provider)
         except swallow:
             if on_swallow is not None:
                 on_swallow(provider)

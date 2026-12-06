@@ -27,13 +27,25 @@ class OIDCSessionStore:
         self.namespace = hashlib.sha256(
             json.dumps([issuer, client_id, ttl_seconds]).encode()
         ).hexdigest()
+        self._tracking_source_path: Path | None = None
+        self._tracking_path: str | None = None
+
+    def _resolved_tracking_path(self) -> str:
+        current = Path(self.path)
+        if self._tracking_path is None or self._tracking_source_path != current:
+            self._tracking_path = str(current.resolve())
+            self._tracking_source_path = current
+        return self._tracking_path
 
     @contextmanager
     def _connection(self):
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             self.path.touch(mode=0o600, exist_ok=True)
-            with closing(connect_tracked(self.path, timeout=5, isolation_level=None)) as connection:
+            tracking_path = self._resolved_tracking_path()
+            with closing(
+                connect_tracked(self.path, tracking_path=tracking_path, timeout=5, isolation_level=None)
+            ) as connection:
                 connection.row_factory = sqlite3.Row
                 connection.execute("PRAGMA foreign_keys=ON")
                 connection.execute(
@@ -52,6 +64,22 @@ class OIDCSessionStore:
                     "CREATE INDEX IF NOT EXISTS oidc_access_session ON oidc_access_tokens(session_id)"
                 )
                 yield connection
+        except (OSError, sqlite3.Error) as exc:
+            raise ProviderError("OIDC application session store unavailable") from exc
+
+    @contextmanager
+    def _read_connection(self):
+        try:
+            tracking_path = self._resolved_tracking_path()
+            with closing(
+                connect_tracked(self.path, tracking_path=tracking_path, timeout=5, isolation_level=None)
+            ) as connection:
+                connection.row_factory = sqlite3.Row
+                yield connection
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                raise
+            raise ProviderError("OIDC application session store unavailable") from exc
         except (OSError, sqlite3.Error) as exc:
             raise ProviderError("OIDC application session store unavailable") from exc
 
@@ -105,14 +133,19 @@ class OIDCSessionStore:
         if not access_token.startswith(ACCESS_PREFIX) or not self.path.exists():
             return None
         now = int(time.time())
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT sessions.identity, tokens.expires_at FROM oidc_access_tokens tokens "
-                "JOIN oidc_sessions sessions ON sessions.id=tokens.session_id "
-                "WHERE tokens.token_hash=? AND sessions.namespace=? "
-                "AND tokens.expires_at>? AND sessions.expires_at>?",
-                (self._digest(access_token), self.namespace, now, now),
-            ).fetchone()
+        try:
+            with self._read_connection() as connection:
+                row = connection.execute(
+                    "SELECT sessions.identity, tokens.expires_at FROM oidc_access_tokens tokens "
+                    "JOIN oidc_sessions sessions ON sessions.id=tokens.session_id "
+                    "WHERE tokens.token_hash=? AND sessions.namespace=? "
+                    "AND tokens.expires_at>? AND sessions.expires_at>?",
+                    (self._digest(access_token), self.namespace, now, now),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise ProviderError("OIDC application session store unavailable") from exc
         if row is None:
             return None
         return self._session(row["identity"], access_token, "", row["expires_at"])

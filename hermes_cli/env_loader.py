@@ -74,6 +74,12 @@ _RELEASED_BRIDGE_CLAIMS_BY_HOME: dict[str, dict[str, tuple[str, str]]] = {}
 _APPLIED_HOMES: set[str] = set()
 _DISCOVERING_SECRET_PLUGIN_HOMES: set[str] = set()
 _SECRET_SOURCE_CACHE_LOCK = threading.RLock()
+_SECRET_SOURCE_GENERATION: int = 0
+
+
+def secret_source_generation() -> int:
+    """Monotonic counter bumped whenever per-home secret-source snapshots are published or reset."""
+    return _SECRET_SOURCE_GENERATION
 
 # What THIS process has published from dotenv files, per variable: (value before our first publish, or
 # None if absent; last value we published; load pass that published it). Reloads run per gateway turn and
@@ -285,6 +291,7 @@ def _ensure_plugin_secret_sources_discovered(cfg: dict, home: Path) -> None:
 
 def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
     """Locked implementation for :func:`hydrate_profile_secret_sources`."""
+    global _SECRET_SOURCE_GENERATION
     from agent.safe_worker_policy import worker_config_snapshot
 
     if worker_config_snapshot() is not None:
@@ -295,8 +302,10 @@ def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
 
     # A retry must not keep serving a partial result after the source is removed, disabled, or can no
     # longer be evaluated. Publish only the snapshot established by this attempt.
-    _SECRET_SOURCE_VALUES_BY_HOME.pop(home_key, None)
+    had_prior = _SECRET_SOURCE_VALUES_BY_HOME.pop(home_key, None) is not None
     _SECRET_SOURCE_RESTORE_BY_HOME.pop(home_key, None)
+    if had_prior:
+        _SECRET_SOURCE_GENERATION += 1
 
     try:
         cfg = _load_secrets_config(home)
@@ -366,6 +375,7 @@ def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
         _SECRET_SOURCES[name] = applied.source
         values[name] = value
     _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
+    _SECRET_SOURCE_GENERATION += 1
     from agent.redact_secret_sources import publish_secret_source_values
 
     publish_secret_source_values(home, values)
@@ -379,19 +389,22 @@ def reset_secret_source_cache(hermes_home: str | os.PathLike | None = None) -> N
     this process, and a per-fire cron re-pull or a plugin-discovery refresh for one home must not wipe
     a sibling's hydrated snapshot — the sibling's next scope build would run empty until it re-hydrated
     (#102041)."""
-    if hermes_home is None:
-        _APPLIED_HOMES.clear()
-        _SECRET_SOURCES.clear()
-        _SOURCE_SUPPLIED_NAMES.clear()
-        _SECRET_SOURCE_VALUES_BY_HOME.clear()
-        _SECRET_SOURCE_RESTORE_BY_HOME.clear()
-        _SECRET_SOURCE_WRITES_BY_HOME.clear()
-        _RELEASED_BRIDGE_CLAIMS_BY_HOME.clear()
-        return
-    home_key = hermes_home_key(hermes_home)
-    _APPLIED_HOMES.discard(home_key)
-    _SECRET_SOURCE_VALUES_BY_HOME.pop(home_key, None)
-    _SECRET_SOURCE_RESTORE_BY_HOME.pop(home_key, None)
+    global _SECRET_SOURCE_GENERATION
+    with _SECRET_SOURCE_CACHE_LOCK:
+        _SECRET_SOURCE_GENERATION += 1
+        if hermes_home is None:
+            _APPLIED_HOMES.clear()
+            _SECRET_SOURCES.clear()
+            _SOURCE_SUPPLIED_NAMES.clear()
+            _SECRET_SOURCE_VALUES_BY_HOME.clear()
+            _SECRET_SOURCE_RESTORE_BY_HOME.clear()
+            _SECRET_SOURCE_WRITES_BY_HOME.clear()
+            _RELEASED_BRIDGE_CLAIMS_BY_HOME.clear()
+            return
+        home_key = hermes_home_key(hermes_home)
+        _APPLIED_HOMES.discard(home_key)
+        _SECRET_SOURCE_VALUES_BY_HOME.pop(home_key, None)
+        _SECRET_SOURCE_RESTORE_BY_HOME.pop(home_key, None)
 
 
 def format_secret_source_suffix(env_var: str) -> str:
@@ -1456,7 +1469,9 @@ def _apply_external_secret_sources(home_path: Path) -> None:
             _release_bridge_claim(name)  # a value a source supplies is the operator's, even one it skipped
     _record_secret_source_writes(home_key, report, supplied, environ_before, staged, launch_env_captured)
     if values:
+        global _SECRET_SOURCE_GENERATION
         _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
+        _SECRET_SOURCE_GENERATION += 1
     _publish_live_source_values(home_key, home_path, values)
     _SECRET_SOURCE_RESTORE_BY_HOME[home_key] = {
         n: values[n] for n, a in report.provenance.items() if a.authoritative and n in values}
