@@ -1,7 +1,7 @@
 # dashboard-auth Specification
 
 ## Purpose
-TBD - created by archiving change oidc-cloudflare-timeout. Update Purpose after archive.
+Governs Hermes Dashboard and Web Access authentication: self-hosted OIDC session TTL extension and offline scopes, expired-token auto-SSO recovery, native PKCE multi-provider chooser and redirect validation, persistent dashboard session tokens, and startup 503 grace behavior.
 ## Requirements
 ### Requirement: Self-Hosted OIDC Cryptographic Session TTL Extension
 The `SelfHostedOIDCProvider` MUST support a configurable session TTL (`_session_ttl_seconds`, default 86400 seconds) from the token's issued-at time (`iat`) to maintain long-lived sessions across short-lived ID tokens issued by identity proxies where standard refresh flows are unavailable.
@@ -45,7 +45,7 @@ The `gated_auth_middleware` MUST attempt a transparent `_auto_sso_response` roun
 The `/auth/native/authorize` route MUST render an interactive chooser page when the `provider` query parameter is omitted and more than one brokerable, non-password authentication provider is registered.
 
 #### Scenario: Multiple OAuth providers render chooser page
-- **WHEN** a client makes a `GET` request to `/auth/native/authorize` with valid PKCE parameters (`code_challenge`, `code_challenge_method=S256`, loopback `redirect_uri`, `state`) and no `provider` query parameter
+- **WHEN** a client makes a `GET` request to `/auth/native/authorize` with valid PKCE parameters (`code_challenge`, `code_challenge_method=S256`, validated native `redirect_uri` — loopback or allowlisted HTTPS Webapp callback — and `state`) and no `provider` query parameter
 - **AND** more than one brokerable session provider (`supports_password` is false or not set) is registered
 - **THEN** the server MUST respond with HTTP status 200
 - **AND** the response `Content-Type` MUST be `text/html; charset=utf-8`

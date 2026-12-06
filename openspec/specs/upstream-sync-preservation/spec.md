@@ -149,3 +149,16 @@ Acceptance SHALL require reproducible reconciled manifests/locks, an exact candi
 - **AND** QA MUST verify the same commit or exact dirty-tree manifest and record commands, outputs, exit codes, failures, skips, and environmental blockers
 - **AND** a code or dependency change after verification MUST invalidate affected earlier evidence
 - **AND** main integration, deployment, and archive MUST remain pending Commander approval
+
+### Requirement: Trusted HTTPS Webapp OAuth public redirect survives reconciliation (SYNC-9)
+The reconciled gateway and Desktop Webapp SHALL preserve fail-closed HTTPS Webapp redirect allowlisting (`redirect_allowlist.py`, mtime hot-reload), opaque `/api/status` `"native_pkce_public_redirect"` discovery, untouched RFC 8252 loopback validation, automatic public-vs-loopback negotiation, and CSP-hardened non-reflecting callback completion with `BroadcastChannel` auto-close and Option 2 recovery.
+
+#### Scenario: Allowlist and zero-disclosure capability survive upstream dashboard-auth merges
+- **WHEN** upstream modifies `hermes_cli/config_defaults.py`, `hermes_cli/dashboard_auth/routes.py`, or `hermes_cli/web_routers/status.py`
+- **THEN** `validate_native_redirect_uri` in `hermes_cli/dashboard_auth/redirect_allowlist.py` MUST remain wired into `/auth/native/authorize` without weakening `_validate_loopback_redirect_uri` or accepting non-canonical HTTPS authorities, non-exact callback paths, wildcards, IP literals, or single-label hosts
+- **AND** `/api/status` MUST emit `"native_pkce_public_redirect"` inside `auth_flows` only when gated, interactive, and configured with a non-empty allowlist, never exposing allowlisted origin hostnames or URLs in `/api/status` or HTTP `400` responses
+
+#### Scenario: CSP-hardened callback and BroadcastChannel completion survive upstream Webapp merges
+- **WHEN** upstream modifies `hermes_cli/gateway_connections_oauth.py`, `hermes_cli/web_routers/gateway_connections_reach.py`, or `apps/desktop/src/lib/browser-saved-connection-oauth.ts`
+- **THEN** `POST /api/gateway-connections/{id}/oauth/start` MUST continue negotiating `https://<webapp.public_url>/webapp/gateway-connections/oauth/callback` when remote `/api/status` advertises `"native_pkce_public_redirect"` and falling back to loopback otherwise
+- **AND** `GET /webapp/gateway-connections/oauth/callback` MUST retain per-response nonce CSP (`default-src 'none'`, `frame-ancestors 'none'`), `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `X-Frame-Options: DENY`, `history.replaceState` URL scrubbing + secret-free `BroadcastChannel('hermes.webapp.oauth.done')` on HTTP `200`, and static non-reflecting Option 2 copy-URL recovery on HTTP `400`
