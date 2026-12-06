@@ -138,6 +138,87 @@ def test_configured_ttl_is_wired_to_provider(monkeypatch, tmp_path):
     assert plugin._settings()["session_ttl_seconds"] == 604800
 
 
+def test_refresh_reuse_detection_matches_session_store_mode(tmp_path, monkeypatch):
+    import logging
+    from hermes_cli.dashboard_auth import refresh_singleflight
+
+    app_sessions = SelfHostedOIDCProvider(
+        issuer=_ISSUER,
+        client_id=_CLIENT_ID,
+        session_ttl_seconds=604800,
+        process_home=tmp_path,
+    )
+    assert app_sessions._session_store is not None
+    assert app_sessions.refresh_reuse_detection is False
+
+    for ttl in (None, 0):
+        idp_only = SelfHostedOIDCProvider(
+            issuer=_ISSUER,
+            client_id=_CLIENT_ID,
+            session_ttl_seconds=ttl,
+            process_home=tmp_path,
+        )
+        assert idp_only._session_store is None
+        assert idp_only.refresh_reuse_detection is True
+
+    partial = object.__new__(SelfHostedOIDCProvider)
+    assert partial.refresh_reuse_detection is True
+
+    idp_provider = SelfHostedOIDCProvider(
+        issuer=_ISSUER, client_id=_CLIENT_ID, process_home=tmp_path
+    )
+    idp_provider._discovery = {
+        "issuer": _ISSUER,
+        "authorization_endpoint": f"{_ISSUER}/authorize",
+        "token_endpoint": f"{_ISSUER}/token",
+        "jwks_uri": f"{_ISSUER}/jwks",
+    }
+    idp_provider._discovery_fetched_at = time.time()
+    monkeypatch.setattr(
+        idp_provider,
+        "_verify_id_token",
+        lambda _token: {
+            "iss": _ISSUER,
+            "aud": _CLIENT_ID,
+            "sub": "usr_abc",
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 900,
+        },
+    )
+    calls = 0
+
+    def fake_idp_post(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        resp = MagicMock(status_code=200)
+        resp.headers = {"content-type": "application/json"}
+        resp.json.return_value = {
+            "id_token": "stub-id-token",
+            "token_type": "Bearer",
+            "refresh_token": f"rotated-rt-{calls}",
+        }
+        return resp
+
+    monkeypatch.setattr("plugins.dashboard_auth.self_hosted.httpx.post", fake_idp_post)
+    clear_providers()
+    register_provider(idp_provider)
+    try:
+        log = logging.getLogger(__name__)
+        first = refresh_singleflight.refresh_session_coalesced(
+            "idp-rt-1", "self-hosted", phase="refresh", log=log
+        )
+        second = refresh_singleflight.refresh_session_coalesced(
+            "idp-rt-1", "self-hosted", phase="refresh", log=log
+        )
+        assert first is not None and second is not None
+        assert first[0].refresh_token == "rotated-rt-1"
+        assert second[0].refresh_token == "rotated-rt-1"
+        assert calls == 1
+    finally:
+        refresh_singleflight.forget("idp-rt-1")
+        clear_providers()
+
+
 def test_native_http_refresh_ws_ticket_and_logout_after_id_token_expiry(app_provider, rsa_keypair, monkeypatch):
     from hermes_cli import web_server
     initial = login(app_provider, rsa_keypair, monkeypatch)

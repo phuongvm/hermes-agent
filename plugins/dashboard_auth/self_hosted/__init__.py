@@ -88,6 +88,14 @@ class SelfHostedOIDCProvider(JwtOAuthProvider):
     # Class-level default so partially-constructed instances (object.__new__ in
     # tests) still verify with the standard clock-skew leeway.
     _id_token_leeway: float = DEFAULT_TOKEN_LEEWAY_SECONDS
+    _session_store: OIDCSessionStore | None = None
+
+    @property
+    def refresh_reuse_detection(self) -> bool:
+        # Application sessions (hermes-oidc-rt.*) do not rotate refresh tokens, so
+        # the 30s replay cache would hand back stale access tokens; direct IdP mode
+        # keeps reuse protection for rotating OIDC refresh tokens.
+        return getattr(self, "_session_store", None) is None
 
     def __init__(
         self, *, issuer: str, client_id: str, scopes: str = _DEFAULT_SCOPES,
