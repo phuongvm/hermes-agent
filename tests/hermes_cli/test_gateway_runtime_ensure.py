@@ -729,3 +729,122 @@ def test_a_root_that_refuses_after_the_profile_joined_it_parks_the_profile(fast_
     monkeypatch.setattr(progress, "_cpu_seconds", lambda pid: time.monotonic())  # the root keeps burning CPU
     result = runtime.ensure_gateway_runtime(tmp_path / "profile")
     assert (result.state, result.reason_code, result.detail) == ("inaccessible", "profile_parked", "standalone")
+
+
+def test_concurrent_ensure_calls_for_same_target_coalesce_to_single_spawn_and_clear_after_exit(
+    tmp_path, monkeypatch,
+):
+    """ISS-01: concurrent in-process ensure_gateway_runtime calls resolving to the same target home
+    (e.g. dashboard profile fan-out before the cold child acquires gateway.lock) must spawn exactly
+    one daemon while child.poll() is None, allow independent targets to spawn in parallel, and
+    spawn a fresh daemon once the tracked child exits."""
+    import collections
+    import concurrent.futures
+    from types import SimpleNamespace
+    from hermes_cli import (
+        gateway_runtime as runtime,
+        gateway_runtime_service as service,
+        gateway_runtime_start as start,
+    )
+
+    root = tmp_path / ".hermes"
+    profiles = [root / "profiles" / name for name in ("coder", "designer", "leader", "qa", "reviewer")]
+    for p in profiles:
+        p.mkdir(parents=True, mode=0o700)
+    standalone = tmp_path / "standalone-home"
+    standalone.mkdir(parents=True, mode=0o700)
+    callers = [root, *profiles]
+
+    monkeypatch.setattr(runtime, "_update_fenced", lambda homes: False)
+    monkeypatch.setattr(service, "discover_existing_gateway_service", lambda *a, **k: None)
+    monkeypatch.setattr(service, "refresh_ready_owner_launcher", lambda *a, **k: None)
+
+    barrier = threading.Barrier(len(callers) + 1)
+    probe_counts: collections.Counter[Path] = collections.Counter()
+    entered_barrier: set[Path] = set()
+    probe_lock = threading.Lock()
+    all_past_cold_boot = threading.Event()
+    spawned_children = []
+    spawn_lock = threading.Lock()
+
+    def _ready_discovery(home: Path, control_home: Path) -> runtime.GatewayDiscovery:
+        return runtime.GatewayDiscovery(
+            "ready",
+            runtime.GatewayEndpoint(
+                profile_id=str(home),
+                instance_id="inst-1",
+                authority_epoch=1,
+                runtime_protocol=1,
+                api_origin="http://127.0.0.1:43123",
+                supervisor="none",
+                capabilities=frozenset({"session-authority-v1"}),
+                control_home=str(control_home),
+            ),
+        )
+
+    def fake_discover(home, *, timeout=2.0):
+        resolved = Path(home).resolve()
+        with probe_lock:
+            first_seen = resolved not in entered_barrier
+            if first_seen:
+                entered_barrier.add(resolved)
+        if first_seen:
+            barrier.wait(timeout=5.0)
+        with probe_lock:
+            probe_counts[resolved] += 1
+            count = probe_counts[resolved]
+            # Every caller experiences cold "absent" across its initial probe AND race-closing probe
+            # (simulating the multi-second window before the spawned daemon acquires gateway.lock).
+            if all(probe_counts[h.resolve()] >= 2 for h in [*callers, standalone]):
+                all_past_cold_boot.set()
+        if count >= 3 and all_past_cold_boot.is_set():
+            ctrl = standalone.resolve() if resolved == standalone.resolve() else root.resolve()
+            return _ready_discovery(resolved, ctrl)
+        return runtime.GatewayDiscovery("absent")
+
+    monkeypatch.setattr(runtime, "discover_gateway_endpoint", fake_discover)
+
+    def fake_spawn(target, *, deadline, idle_exit=False, force=False):
+        exit_code = [None]
+        with spawn_lock:
+            proc = SimpleNamespace(
+                pid=5000 + len(spawned_children),
+                target=Path(target).resolve(),
+                idle_exit=idle_exit,
+                exit_code=exit_code,
+                poll=lambda: exit_code[0],
+            )
+            spawned_children.append(proc)
+        return proc
+
+    monkeypatch.setattr(start, "spawn_unmanaged_gateway", fake_spawn)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(callers) + 1) as pool:
+        futs = [pool.submit(runtime.ensure_gateway_runtime, h, timeout=5.0, idle_exit=True)
+                for h in [*callers, standalone]]
+        results = [f.result(timeout=5.0) for f in futs]
+
+    assert [r.state for r in results] == ["ready"] * (len(callers) + 1)
+    root_spawns = [c for c in spawned_children if c.target == root.resolve()]
+    standalone_spawns = [c for c in spawned_children if c.target == standalone.resolve()]
+    assert len(root_spawns) == 1, f"Expected 1 coalesced spawn for root, got {len(root_spawns)}"
+    assert len(standalone_spawns) == 1, f"Expected 1 independent spawn for standalone, got {len(standalone_spawns)}"
+
+    # Once the tracked root child exits and the owner is absent again, a new ensure spawns a replacement.
+    root_spawns[0].exit_code[0] = 0
+    standalone_spawns[0].exit_code[0] = 0
+    post_exit_calls = 0
+
+    def discover_absent_then_ready(home, *, timeout=2.0):
+        nonlocal post_exit_calls
+        post_exit_calls += 1
+        if post_exit_calls >= 3:
+            return _ready_discovery(Path(home).resolve(), root.resolve())
+        return runtime.GatewayDiscovery("absent")
+
+    monkeypatch.setattr(runtime, "discover_gateway_endpoint", discover_absent_then_ready)
+    res2 = runtime.ensure_gateway_runtime(profiles[0], timeout=5.0, idle_exit=True)
+    assert res2.state == "ready"
+    assert len([c for c in spawned_children if c.target == root.resolve()]) == 2
+    for c in spawned_children:
+        c.exit_code[0] = 0

@@ -374,3 +374,79 @@ def test_fetch_error_cause_carries_no_free_text_from_a_non_status_httpx_error(ex
 
     opaque = "opaque-credential-7f3a9c"
     assert describe_fetch_error(getattr(httpx, exc_type)(f"proxy said {opaque}")) == exc_type
+
+
+def test_fetch_account_usage_auth_failure_warning_cooldown_and_recovery_reset(monkeypatch, caplog):
+    """ISS-05: repeated identical HTTP 401/403 failures per provider slug log WARNING on first
+    occurrence, downgrade repeats within cooldown to DEBUG, re-warn after cooldown or after a
+    successful fetch resets suppression, and always preserve on_error(exc) + None return."""
+    import httpx
+    import logging
+    from agent import account_usage
+
+    monkeypatch.setattr(account_usage, "_auth_failure_warned", {}, raising=False)
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    state = {"status": 401}
+    good_snapshot = AccountUsageSnapshot(
+        provider="openai-codex", source="builtin", fetched_at=datetime.now(UTC),
+        details=("Credits balance: $5.00",),
+    )
+
+    def _http_err(code: int) -> httpx.HTTPStatusError:
+        req = httpx.Request("GET", "https://chatgpt.com/backend-api/wham/usage")
+        resp = httpx.Response(code, request=req)
+        return httpx.HTTPStatusError(f"HTTP {code}", request=req, response=resp)
+
+    def codex_fetcher(_base_url, _api_key):
+        if state["status"] == 200:
+            return good_snapshot
+        raise _http_err(state["status"])
+
+    def anthropic_fetcher(_base_url, _api_key):
+        raise _http_err(401)
+
+    monkeypatch.setitem(account_usage._USAGE_FETCHERS, "openai-codex", codex_fetcher)
+    monkeypatch.setitem(account_usage._USAGE_FETCHERS, "anthropic", anthropic_fetcher)
+
+    seen_errors = []
+    with caplog.at_level(logging.DEBUG, logger="agent.account_usage"):
+        # 1st 401 on openai-codex -> WARNING
+        assert account_usage.fetch_account_usage("openai-codex", on_error=seen_errors.append) is None
+        # Repeat 401 within cooldown -> DEBUG, on_error still invoked
+        clock[0] += 600.0
+        assert account_usage.fetch_account_usage("openai-codex", on_error=seen_errors.append) is None
+        # Different provider slug -> independent first WARNING
+        assert account_usage.fetch_account_usage("anthropic", on_error=seen_errors.append) is None
+        # Distinct auth status (403) on openai-codex -> WARNING
+        state["status"] = 403
+        assert account_usage.fetch_account_usage("openai-codex", on_error=seen_errors.append) is None
+        # Repeat 403 within cooldown -> DEBUG
+        clock[0] += 60.0
+        assert account_usage.fetch_account_usage("openai-codex", on_error=seen_errors.append) is None
+        # Cooldown elapsed (> 6h) -> WARNING again
+        clock[0] += 6 * 3600.0 + 1.0
+        assert account_usage.fetch_account_usage("openai-codex", on_error=seen_errors.append) is None
+        # Successful fetch resets suppression so a subsequent 403 warns immediately
+        state["status"] = 200
+        assert account_usage.fetch_account_usage("openai-codex", on_error=seen_errors.append) is good_snapshot
+        state["status"] = 403
+        clock[0] += 10.0
+        assert account_usage.fetch_account_usage("openai-codex", on_error=seen_errors.append) is None
+
+    assert [e.response.status_code for e in seen_errors] == [401, 401, 401, 403, 403, 403, 403]
+    levels = [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if "Account usage fetch failed for provider" in r.getMessage()
+    ]
+    assert [lvl for lvl, _ in levels] == [
+        logging.WARNING,  # codex 1st 401
+        logging.DEBUG,    # codex 2nd 401 (suppressed)
+        logging.WARNING,  # anthropic 1st 401
+        logging.WARNING,  # codex 1st 403
+        logging.DEBUG,    # codex 2nd 403 (suppressed)
+        logging.WARNING,  # codex 403 after >6h cooldown
+        logging.WARNING,  # codex 403 immediately after successful fetch reset
+    ]

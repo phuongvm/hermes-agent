@@ -7,7 +7,8 @@ import ipaddress
 import math
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Literal
+import threading
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
@@ -423,6 +424,105 @@ def _observe_replacing_stale(home: Path, deadline: float, replaced: set[Path]) -
     return GatewayDiscovery("draining", reason_code="replaced")
 
 
+@dataclass(frozen=True)
+class _TrackedGatewaySpawn:
+    child: Any
+    home: Path
+    offset: int
+
+
+_ENSURE_STATE_LOCK = threading.Lock()
+_ENSURE_TARGET_LOCKS: dict[str, threading.Lock] = {}
+_ENSURE_LIVE_CHILDREN: dict[str, _TrackedGatewaySpawn] = {}
+
+
+def _target_ensure_lock(target_key: str) -> threading.Lock:
+    with _ENSURE_STATE_LOCK:
+        lock = _ENSURE_TARGET_LOCKS.get(target_key)
+        if lock is None:
+            lock = threading.Lock()
+            _ENSURE_TARGET_LOCKS[target_key] = lock
+        return lock
+
+
+def _clear_tracked_spawn(target_key: str, child: Any = None) -> None:
+    with _ENSURE_STATE_LOCK:
+        cur = _ENSURE_LIVE_CHILDREN.get(target_key)
+        if cur is not None and (child is None or cur.child is child):
+            del _ENSURE_LIVE_CHILDREN[target_key]
+
+
+def _live_tracked_spawn(target_key: str) -> _TrackedGatewaySpawn | None:
+    with _ENSURE_STATE_LOCK:
+        tracked = _ENSURE_LIVE_CHILDREN.get(target_key)
+    if tracked is None:
+        return None
+    if tracked.child.poll() is not None:
+        _clear_tracked_spawn(target_key, tracked.child)
+        return None
+    return tracked
+
+
+def _record_tracked_spawn(target_key: str, child: Any, home: Path, offset: int) -> None:
+    poll = getattr(child, "poll", None)
+    if child is None or not callable(poll) or poll() is not None:
+        return
+    with _ENSURE_STATE_LOCK:
+        _ENSURE_LIVE_CHILDREN[target_key] = _TrackedGatewaySpawn(child=child, home=home, offset=offset)
+
+
+def _poll_spawned_child(child: Any, child_home: Path) -> int | None:
+    if child is None:
+        return None
+    status = child.poll()
+    if status is not None:
+        _clear_tracked_spawn(_canonical_home(child_home), child)
+    return status
+
+
+def _clear_retiring_spawns(home: Path, child_home: Path, child: Any) -> None:
+    if child is not None:
+        _clear_tracked_spawn(_canonical_home(child_home), child)
+    _clear_tracked_spawn(_canonical_home(home))
+
+
+def _request_absent_gateway_start(
+    home: Path, *, deadline: float, idle_exit: bool,
+) -> tuple[bool, Path | None, Any, Path, int]:
+    """Coalesce or launch the owner for an absent *home* under a per-target lock."""
+    from hermes_cli.gateway_runtime_multiplex import implied_host_root, multiplexer_serves_home
+    from hermes_cli.gateway_runtime_service import (
+        discover_existing_gateway_service, remaining, start_existing_gateway_service,
+    )
+
+    target = multiplexer_serves_home(home) or home
+    service = discover_existing_gateway_service(target, deadline=deadline)
+    if service is None and target == home and (host := implied_host_root(home)) is not None:
+        # Main's guard refuses a named profile a gateway of its own unless it is standalone
+        # or already installed; with no multiplexer evidence yet, the host is still its owner.
+        target = host
+        service = discover_existing_gateway_service(target, deadline=deadline)
+    target_key = _canonical_home(target)
+    with _target_ensure_lock(target_key):
+        tracked = _live_tracked_spawn(target_key)
+        if tracked is not None:
+            return True, target, tracked.child, tracked.home, tracked.offset
+        # Runtime locks settle races remaining after this second probe.
+        observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
+        if observed.state != "absent":
+            return False, (home if observed.state == "starting" else None), None, home, 0
+        child = None
+        child_home, child_offset = home, 0
+        if service is not None:
+            start_existing_gateway_service(service, deadline=deadline)
+        else:
+            from hermes_cli.gateway_runtime_start import spawn_unmanaged_gateway, stdio_log_size
+            child_home, child_offset = target, stdio_log_size(target)
+            child = spawn_unmanaged_gateway(target, deadline=deadline, idle_exit=idle_exit)
+            _record_tracked_spawn(target_key, child, child_home, child_offset)
+        return True, target, child, child_home, child_offset
+
+
 def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = None,
                            idle_exit: bool = False) -> GatewayDiscovery:
     """Ensure once; pending remains pending at deadline.
@@ -445,10 +545,7 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
     (``idle_exit``); this call waits for it to go and starts the replacement transparently.
     """
     import time
-    from hermes_cli.gateway_runtime_service import (
-        RuntimeStartError, discover_existing_gateway_service, remaining,
-        start_existing_gateway_service,
-    )
+    from hermes_cli.gateway_runtime_service import RuntimeStartError, remaining
     from hermes_constants import get_default_hermes_root, get_process_hermes_home
 
     from hermes_cli.gateway_launchd_runtime import GatewayJob
@@ -482,12 +579,13 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
                 child.extend_deadline(deadline)
             # Poll BEFORE discovering: an exit observed first, then "absent", cannot be a child that
             # published its owner a moment later. A winning racer shows up as starting/ready instead.
-            status = child.poll() if child is not None else None
+            status = _poll_spawned_child(child, child_home)
             # The home as given too: resolving a link can lead out of the root, past its marker.
             observed = run_elsewhere_verdict(profile_home) or _observe_replacing_stale(home, deadline, replaced)
             if observed.reason_code == "control_timeout":
                 continue  # the probe used its whole budget; the next one raises unless extended
             if observed.state == "draining" and observed.reason_code in _RETIRING:
+                _clear_retiring_spawns(home, child_home, child)
                 retiring, requested, child = True, False, None
                 waiting.clear()
                 time.sleep(min(0.1, remaining(deadline)))
@@ -519,30 +617,14 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
                 requested = True
                 waiting[reserved] = None
             if observed.state == "absent" and not requested:
-                # A named profile the default multiplexer serves has no daemon of its own: start
-                # (or await) the MULTIPLEXER. A per-profile spawn here would become a second owner
-                # that blocks the multiplexer's next all-or-nothing reserve.
-                from hermes_cli.gateway_runtime_multiplex import implied_host_root, multiplexer_serves_home
-                target = multiplexer_serves_home(home) or home
-                service = discover_existing_gateway_service(target, deadline=deadline)
-                if service is None and target == home and (host := implied_host_root(home)) is not None:
-                    # Main's guard refuses a named profile a gateway of its own unless it is standalone
-                    # or already installed; with no multiplexer evidence yet, the host is still its owner.
-                    target = host
-                    service = discover_existing_gateway_service(target, deadline=deadline)
-                # Runtime locks settle races remaining after this second probe.
-                observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
-                if observed.state != "absent":
-                    waiting.update(dict.fromkeys([home] if observed.state == "starting" else []))
+                started, awaited, child, child_home, child_offset = _request_absent_gateway_start(
+                    home, deadline=deadline, idle_exit=idle_exit,
+                )
+                if awaited is not None:
+                    waiting[awaited] = None
+                if not started:
                     continue
-                if service is not None:
-                    start_existing_gateway_service(service, deadline=deadline)
-                else:
-                    from hermes_cli.gateway_runtime_start import spawn_unmanaged_gateway, stdio_log_size
-                    child_home, child_offset = target, stdio_log_size(target)
-                    child = spawn_unmanaged_gateway(target, deadline=deadline, idle_exit=idle_exit)
                 requested = True
-                waiting[target] = None
             # Never raises: an exhausted budget gets one more sample (top of loop) before its verdict.
             time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
             # Capped low: each probe is a lock-file read or one local identify, and READY is noticed

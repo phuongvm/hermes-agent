@@ -23,6 +23,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -145,6 +146,19 @@ def rmtree_collecting_permission_errors(entry: Path) -> list[str]:
 
     def _onexc(func, path, exc):
         if is_permission_error(exc):
+            if (
+                os.name == "nt"
+                and func in (os.unlink, os.remove, os.rmdir)
+                and not os.path.islink(path)
+                and not getattr(os.path, "isjunction", lambda _p: False)(path)
+            ):
+                try:
+                    os.chmod(path, stat.S_IWRITE)
+                    func(path)
+                    return
+                except OSError as retry_exc:
+                    if not is_permission_error(retry_exc):
+                        return
             # scandir/open of a dir fails on the dir itself; unlink/rmdir on its parent's perms.
             blocker = path if func in (os.scandir, os.open, os.lstat) else os.path.dirname(path)
             if blocker not in blockers:

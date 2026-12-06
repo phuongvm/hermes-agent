@@ -146,6 +146,39 @@ except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
 
 
+class _UnmatchedWebSocketDisconnected(RuntimeError):
+    """Sentinel when Starlette is absent or predates WebSocketDisconnected."""
+
+
+try:
+    from starlette.websockets import WebSocketDisconnected as _WebSocketDisconnected
+except ImportError:  # pragma: no cover
+    _WebSocketDisconnected = _UnmatchedWebSocketDisconnected  # type: ignore[assignment,misc]
+
+_STARLETTE_DISCONNECT_RUNTIME_MESSAGES = (
+    "WebSocket is not connected",
+    'Cannot call "receive" once a disconnect message has been received',
+)
+
+
+def _is_ws_disconnected_runtime_error(exc: BaseException) -> bool:
+    if isinstance(exc, _WebSocketDisconnected):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc)
+        return any(token in msg for token in _STARLETTE_DISCONNECT_RUNTIME_MESSAGES)
+    return False
+
+
+def _classify_ws_receive_error(exc: Exception, peer: str) -> str:
+    if isinstance(exc, _WebSocketDisconnect):
+        return f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
+    if _is_ws_disconnected_runtime_error(exc):
+        return "client_disconnect(not_connected)"
+    _log.exception("ws receive failed peer=%s", peer)
+    return "receive_failed"
+
+
 _loop_lag_lock = threading.Lock()
 _loop_lag_monitors: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopLagMonitor] = (
     weakref.WeakKeyDictionary()
@@ -1473,7 +1506,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         if not ready_ok:
             disconnect_reason = "ready_send_failed"
             send_failures += 1
-            _log.error("ws ready frame send failed peer=%s", peer)
+            _log.warning("ws ready frame send failed peer=%s", peer)
             return
 
         dispatcher = asyncio.create_task(_dispatch_loop())
@@ -1483,12 +1516,8 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 _note_dashboard_client_activity()
             except _SendFailed:
                 raise
-            except _WebSocketDisconnect as exc:
-                disconnect_reason = f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
-                break
-            except Exception:
-                disconnect_reason = "receive_failed"
-                _log.exception("ws receive failed peer=%s", peer)
+            except Exception as exc:  # health: allow BLE001 -- receive loop boundary; _classify_ws_receive_error logs unexpected errors
+                disconnect_reason = _classify_ws_receive_error(exc, peer)
                 break
             line = raw.strip()
             if not line:
