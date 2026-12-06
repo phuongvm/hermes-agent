@@ -358,7 +358,7 @@ wake = [
   "sounddevice==0.5.6",
   "numpy==2.5.4",
 ]
-honcho = ["honcho-ai==2.2.0"]
+honcho = ["honcho-ai==2.11.0"]
 # Platform sub-extras / alias extras — declared so pm.extras.ANCHORS names
 # only real extras (contract: tests/pm/test_extras.py). Each is
 # lazy-installed at first use via pm.ensure_import(name) and therefore
@@ -749,8 +749,10 @@ constraint-dependencies = [
 # `ty` is temporarily bounded to a fixed UTC cutoff right after Astral's stable
 # 1.1.0 upload (2026-12-03T11:10:26Z), so no newer `ty` release can bypass the
 # 3-day quarantine; remove once 1.1.0 clears the 3-day window (after 2026-12-06).
+# `honcho-ai` is temporarily bounded to a fixed UTC cutoff right after 2.11.0's
+# upload (2026-12-04T16:43:44Z); remove once 2.11.0 clears the 3-day window (after 2026-12-07).
 exclude-newer = "3 days"
-exclude-newer-package = { certifi = false, oauthlib = false, ty = "2026-12-03T12:00:00Z" }
+exclude-newer-package = { certifi = false, "honcho-ai" = "2026-12-04T17:00:00Z", oauthlib = false, ty = "2026-12-03T12:00:00Z" }
 
 [tool.setuptools]
 # Root single-file modules are derived by setup.py at build time from the

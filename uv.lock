@@ -14,6 +14,7 @@ exclude-newer-span = "P3D"
 
 [options.exclude-newer-package]
 certifi = false
+honcho-ai = "2026-12-04T17:00:00Z"
 oauthlib = false
 ty = "2026-12-03T12:00:00Z"
 
@@ -2455,7 +2456,7 @@ requires-dist = [
     { name = "hermes-agent", extras = ["web"], marker = "extra == 'all'" },
     { name = "hermes-agent", extras = ["web"], marker = "extra == 'termux-all'" },
     { name = "hermes-agent", extras = ["youtube"], marker = "extra == 'all'" },
-    { name = "honcho-ai", marker = "extra == 'honcho'", specifier = "==2.2.0" },
+    { name = "honcho-ai", marker = "extra == 'honcho'", specifier = "==2.11.0" },
     { name = "httplib2", marker = "extra == 'google'", specifier = "==0.32.0" },
     { name = "httptools", marker = "python_full_version >= '3.14'", specifier = ">=0.6.3,<0.9" },
     { name = "httpx", extras = ["socks"], marker = "python_full_version >= '3.14'", specifier = "==0.28.1" },
@@ -2607,15 +2608,16 @@ wheels = [
 
 [[package]]
 name = "honcho-ai"
-version = "2.2.0"
+version = "2.11.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "certifi" },
     { name = "httpx" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f2/1d/322649dbc8e9b21726a3a3e9b6a4975f2d122ca4b2450612f9ff2a9023b6/honcho_ai-2.2.0.tar.gz", hash = "sha256:16e16825afac51f2fdd59670dd4a6e44d04a3fa2c8eb466b1767dcc96706b7a0", size = 49979, upload-time = "2026-07-02T17:04:33.13Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/45/fa/01425b56b348ba03a3627e2413e8beb873ad3c7feeeb0e8868b7a2c50a47/honcho_ai-2.11.0.tar.gz", hash = "sha256:cae627333d5abe3d38ca45530f0427cc1074ed0b20e5cb6c1997a4b02d8f1a2e", size = 91373, upload-time = "2026-12-04T16:43:44.347Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d0/c6/66af5f7ba3d75796f4523eac1e069fbdc759c3f0b8adab9fb7ae04e15784/honcho_ai-2.2.0-py3-none-any.whl", hash = "sha256:32f098a4c8bcfe4288f0994ddab0bc52a68dc87069d0f2ce2c8758ee2a1761f2", size = 60305, upload-time = "2026-07-02T17:04:33.967Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/16/c88f61502e5b8478606976592911e2e87ef16688519dc4be1d3d2ad05081/honcho_ai-2.11.0-py3-none-any.whl", hash = "sha256:4f28c1cf3f1e8f9119e60ba29b561b8f41f58e48c96a956d25d26fb9d0199f0e", size = 103055, upload-time = "2026-12-04T16:43:45.383Z" },
 ]
 
 [[package]]

@@ -60,6 +60,7 @@ CA_TRUST_PACKAGES = {"certifi"}
 # ensures uv rejects any newer release until the exemption is removed.
 # Remove each entry once its release is >= 3 days old.
 TEMPORARY_RELEASE_AGE_EXEMPTIONS: dict[str, tuple[str, str]] = {
+    "honcho-ai": ("2.11.0", "2026-12-04T17:00:00Z"),  # uploaded 2026-12-04T16:43:44Z; remove after 2026-12-07
     "ty": ("1.1.0", "2026-12-03T12:00:00Z"),  # uploaded 2026-12-03; remove after 2026-12-06
 }
 
