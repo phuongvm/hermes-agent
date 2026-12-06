@@ -94,8 +94,6 @@ def _parse_dashboard_runtime(command: str | list[str] | tuple[str, ...]) -> tupl
     The mode is the canonical holder subcommand, never an argv substring: this gates the launchd
     backend inventory (a kill + kickstart path) and ``--status`` (#121156).
     """
-    if re.search(r"(?:^|\s)(?:--status|--stop|--help|-h)(?:\s|$)", command):
-        return None
     from hermes_cli.update_cmd_windows import _hermes_holder_subcommand
     if isinstance(command, str):
         exact = False
@@ -119,6 +117,9 @@ def _parse_dashboard_runtime(command: str | list[str] | tuple[str, ...]) -> tupl
         unwrapped = inline_bootstrap_argv(normalized)
         if unwrapped:
             tokens, exact = unwrapped, True
+
+    if any(token.strip("\"'") in {"--status", "--stop", "--help", "-h"} for token in tokens):
+        return None
 
     bind = _extract_dashboard_bind(tokens, exact=exact)
     if bind is None:

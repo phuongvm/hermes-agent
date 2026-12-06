@@ -218,6 +218,22 @@ def test_parse_dashboard_runtime_flag_boundaries():
     assert _parse_dashboard_runtime("hermes dashboard -h") is None
     assert _parse_dashboard_runtime("hermes dashboard --help") is None
 
+    # Exact argv sequences (list/tuple) must not raise TypeError and must honor control flags
+    assert _parse_dashboard_runtime(["hermes", "dashboard", "--host", "0.0.0.0", "--port", "9119", "--no-open"]) == (
+        "dashboard",
+        "0.0.0.0",
+        9119,
+    )
+    assert _parse_dashboard_runtime(("hermes", "dashboard", "--port", "9120")) == ("dashboard", "127.0.0.1", 9120)
+    assert _parse_dashboard_runtime(["hermes", "dashboard", "--status"]) is None
+    assert _parse_dashboard_runtime(["hermes", "dashboard", "--stop"]) is None
+    assert _parse_dashboard_runtime(("hermes", "dashboard", "-h")) is None
+    assert _parse_dashboard_runtime(("hermes", "dashboard", "--help")) is None
+    # Path element containing a decoy control flag must not falsely reject an exact argv sequence
+    assert _parse_dashboard_runtime(
+        ["/tmp/foo --status bar/hermes", "dashboard", "--host", "0.0.0.0", "--port", "9119"]
+    ) == ("dashboard", "0.0.0.0", 9119)
+
 
 def test_iter_process_table_windows_psutil_fallback(monkeypatch):
     import hermes_cli.dashboard_procs as dp
