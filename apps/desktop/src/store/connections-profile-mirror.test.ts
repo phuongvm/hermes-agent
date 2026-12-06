@@ -19,8 +19,16 @@ const $connection = atom<null | {
 vi.mock('@/store/session', () => ({
   $connection,
   $activeSessionId: atom(null),
+  $currentBranch: atom(''),
+  $currentCwd: atom(''),
+  $currentCwdExplicit: atom(false),
+  $newChatWorkspaceTarget: atom(undefined),
   $selectedStoredSessionId: atom(null),
   setActiveSessionId: vi.fn(),
+  setCurrentBranch: vi.fn(),
+  setCurrentCwdExplicit: vi.fn(),
+  setCurrentCwdTransient: vi.fn(),
+  setNewChatWorkspaceTarget: vi.fn(),
   setSelectedStoredSessionId: vi.fn()
 }))
 vi.mock('@/store/project-scope', () => ({ exitProjectScope: vi.fn() }))

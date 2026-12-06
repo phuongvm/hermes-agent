@@ -3,7 +3,6 @@ import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 import type { NavigateFunction } from 'react-router'
 
-import { NO_PROJECT_ID } from '@/app/chat/sidebar/projects/workspace-groups'
 import {
   extendRefreshPageToOverlap,
   graftRefreshedTailOntoBackfill,
@@ -57,8 +56,7 @@ import {
   resolveActiveSourceOwnerRoute,
   resolveNewChatOwnerRoute
 } from '@/store/profile'
-import { $projectScope } from '@/store/project-scope'
-import { projectProfile, resolveNewSessionCwd } from '@/store/projects'
+import { projectProfile } from '@/store/projects'
 import { clearAllPrompts } from '@/store/prompts'
 import { clearStoredTranscriptReadOnly, markStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import { openRouteTile } from '@/store/route-tiles'
@@ -67,7 +65,6 @@ import {
   $connection,
   $currentCwd,
   $messages,
-  $newChatWorkspaceTarget,
   $sessions,
   $yoloActive,
   idsShareLineage,
@@ -192,7 +189,13 @@ import {
   resumedStreamTarget,
   resumedViewMessages
 } from './resume-reconcile'
-import { backgroundRuntimeOptions, runtimeOwner, runtimeOwnerProfile } from './runtime-owner'
+import { backgroundRuntimeOptions, runtimeOwner } from './runtime-owner'
+import {
+  normalizeNewChatWorkspaceTarget,
+  resolveNewSessionCwdForRoute,
+  resolveSendSessionCwd,
+  resolveTileSessionCwd
+} from './session-create-cwd'
 import { createGatewaySession, desktopSessionCreateParams } from './session-create-request'
 import { applyStoredUsage, publishWarmSessionRuntime } from './session-usage'
 import {
@@ -279,10 +282,6 @@ interface FreshSessionDraftOptions {
   replaceRoute?: boolean
   rotateFreshDraftKey?: boolean
   workspaceTarget?: NewChatWorkspaceTarget
-}
-
-function normalizeNewChatWorkspaceTarget(target: NewChatWorkspaceTarget): NewChatWorkspaceTarget {
-  return typeof target === 'string' ? target.trim() || null : target
 }
 
 export function useSessionActions({
@@ -567,7 +566,7 @@ export function useSessionActions({
         // detached. So cmd-n does not inherit an unrelated linked worktree.
         // Transient: a resolved default is not the user naming a workspace, and
         // remembering it here would make the NEXT new chat inherit it.
-        setCurrentCwdTransient(resolveNewSessionCwd())
+        setCurrentCwdTransient(resolveNewSessionCwdForRoute())
       } else if (workspaceTarget === null) {
         setCurrentCwdTransient('')
       } else if (typeof workspaceTarget === 'string') {
@@ -595,21 +594,6 @@ export function useSessionActions({
       creatingSessionRef.current = true
 
       try {
-        // An explicit one-shot workspace target (null → detached, string → that
-        // folder) wins; otherwise the live cwd, then the project-aware default
-        // (resolveNewSessionCwd — a project's new session keeps its repo cwd).
-        // Home is an explicit detached scope: do not let a stale live cwd from
-        // the previously selected project leak into this new session (#84220).
-        const workspaceTarget = $newChatWorkspaceTarget.get()
-        const homeScope = $projectScope.get() === NO_PROJECT_ID
-
-        const cwd =
-          workspaceTarget === null || (workspaceTarget === undefined && homeScope)
-            ? ''
-            : typeof workspaceTarget === 'string'
-              ? workspaceTarget.trim()
-              : $currentCwd.get().trim() || resolveNewSessionCwd()
-
         // The EXACT owner for this create: an explicit agent route, else the
         // (registry source, profile) pair the draft was made on. Read ONCE at
         // the send linearization point and threaded through the create RPC,
@@ -618,6 +602,7 @@ export function useSessionActions({
         // reduce the owner to a bare profile name that later RPCs dial on a
         // different socket than the one that minted the runtime.
         const capturedRoute = resolveNewChatOwnerRoute()
+        const cwd = resolveSendSessionCwd(capturedRoute)
         const capturedProfile = $newChatProfile.get() || normalizeProfileKey($activeGatewayProfile.get())
         const { params, pendingProject } = await buildSendSessionCreate(
           cwd,
@@ -789,7 +774,8 @@ export function useSessionActions({
       // (same contract as createBackendSessionForSend's starting tokens).
       const startingRouteToken = getRouteToken()
       const startingSelectedStoredId = selectedStoredSessionIdRef.current
-      const params = await desktopSessionCreateParams(resolveNewSessionCwd())
+      const capturedRoute = resolveNewChatOwnerRoute()
+      const params = await desktopSessionCreateParams(resolveNewSessionCwdForRoute(capturedRoute), capturedRoute)
       const created = await createGatewaySession(null, params, requestGateway)
       const stored = created.stored_session_id
 
@@ -996,19 +982,7 @@ export function useSessionActions({
           ...(legacyOwnerProfile ? { ownerProfile: legacyOwnerProfile } : {})
         }
 
-        // The default folder belongs to the profile the session is created in.
-        // A dialled route names it: the Bot Mode "+" aims at the bot's profile
-        // while requestedProfile still holds the window's.
-        const cwd =
-          options?.cwd === null
-            ? ''
-            : typeof options?.cwd === 'string'
-              ? options.cwd.trim()
-              : resolveNewSessionCwd(runtimeOwnerProfile(capturedRoute, requestedProfile))
-
-        // #52589 provenance for the tile path: an explicitly-passed cwd is a
-        // deliberate workspace pick; a resolved default is inherited.
-        setCurrentCwdExplicit(typeof options?.cwd === 'string')
+        const cwd = resolveTileSessionCwd(options?.cwd, capturedRoute, requestedProfile)
 
         // Bot-workspace tabs target an agent profile without switching the
         // window's ambient composer. Do not leak that unrelated session's

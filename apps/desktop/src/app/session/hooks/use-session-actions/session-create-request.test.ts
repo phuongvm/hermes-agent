@@ -1,13 +1,26 @@
 import { JsonRpcGatewayError } from '@hermes/shared'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+const activeGatewayConnectionId = vi.fn<() => null | string>(() => 'local')
+const ensureGatewayAgent = vi.fn(async () => undefined)
+const ensureGatewayProfile = vi.fn(async () => undefined)
 const requestGatewayForAgent = vi.fn()
 
-vi.mock('@/store/gateway', () => ({
+vi.mock('@/store/gateway', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  activeGatewayConnectionId: () => activeGatewayConnectionId(),
   requestGatewayForAgent: (...args: unknown[]) => requestGatewayForAgent(...args)
 }))
 
-import { createGatewaySession } from './session-create-request'
+vi.mock('@/store/profile', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  ensureGatewayAgent: (...args: unknown[]) => ensureGatewayAgent(...(args as [])),
+  ensureGatewayProfile: (...args: unknown[]) => ensureGatewayProfile(...(args as []))
+}))
+
+import { $currentCwdExplicit } from '@/store/session'
+
+import { createGatewaySession, desktopSessionCreateParams } from './session-create-request'
 
 // Verbatim admission rejections from older backends (tui_gateway/contracts/registry.py).
 const rejection = (field: string, suffix = '') =>
@@ -122,5 +135,51 @@ describe('createGatewaySession', () => {
     ).rejects.toBe(invalidProjectErr)
     expect(gwCapable).toHaveBeenCalledTimes(1)
     expect(dropped).toEqual([])
+  })
+})
+
+describe('desktopSessionCreateParams cross-connection cwd guard', () => {
+  beforeEach(() => {
+    activeGatewayConnectionId.mockReset()
+    activeGatewayConnectionId.mockReturnValue('local')
+    ensureGatewayAgent.mockReset()
+    ensureGatewayAgent.mockResolvedValue(undefined)
+    ensureGatewayProfile.mockReset()
+    ensureGatewayProfile.mockResolvedValue(undefined)
+    $currentCwdExplicit.set(false)
+  })
+
+  it('omits an implicit primary Windows cwd when creating a session on a secondary connection', async () => {
+    // Simulate ensureGatewayAgent flipping activeGatewayConnectionId during activation:
+    // desktopSessionCreateParams must snapshot cross-connection status BEFORE awaiting ensureGatewayAgent.
+    ensureGatewayAgent.mockImplementationOnce(async () => {
+      activeGatewayConnectionId.mockReturnValue('vm-01')
+    })
+
+    const built = await desktopSessionCreateParams('O:\\workspaces\\devops-support\\optimality', {
+      connectionId: 'vm-01',
+      profile: 'default'
+    })
+
+    expect(built).not.toHaveProperty('cwd')
+    expect(built).not.toHaveProperty('cwd_explicit')
+    expect(built).toMatchObject({ cols: 96, profile: 'default', source: 'desktop' })
+  })
+
+  it('preserves an explicit workspace pick on a secondary connection', async () => {
+    $currentCwdExplicit.set(true)
+
+    const built = await desktopSessionCreateParams('/code/app', {
+      connectionId: 'vm-01',
+      profile: 'default'
+    })
+
+    expect(built).toMatchObject({
+      cols: 96,
+      cwd: '/code/app',
+      cwd_explicit: true,
+      profile: 'default',
+      source: 'desktop'
+    })
   })
 })

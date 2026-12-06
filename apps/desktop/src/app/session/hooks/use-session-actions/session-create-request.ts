@@ -1,4 +1,4 @@
-import { requestGatewayForAgent } from '@/store/gateway'
+import { activeGatewayConnectionId, requestGatewayForAgent } from '@/store/gateway'
 import {
   $activeGatewayProfile,
   $newChatProfile,
@@ -137,6 +137,20 @@ export async function createGatewaySession(
 // profile to None). Effort/fast still ride as per-session overrides. Model and
 // provider only ride when the composer source is 'manual' — a default-sourced
 // value is a mirror of Settings → Model and must not pin the new chat.
+/** True when `route` targets a different gateway connection than the window's active source. */
+export function isCrossConnectionCreateRoute(
+  route: Pick<AgentProfileRoute, 'connectionId'> | null | undefined,
+  activeConnectionId: null | string = activeGatewayConnectionId()
+): boolean {
+  const target = route?.connectionId?.trim()
+
+  if (!target) {
+    return false
+  }
+
+  return target !== (activeConnectionId?.trim() || 'local')
+}
+
 export async function desktopSessionCreateParams(
   cwd: string,
   capturedRoute = resolveNewChatOwnerRoute(),
@@ -154,6 +168,8 @@ export async function desktopSessionCreateParams(
   // model. Omit model/provider unless the source is 'manual'.
   const picked = getComposerModelSelection()
   const isManualSelection = picked.source === 'manual'
+  const cwdExplicit = $currentCwdExplicit.get()
+  const effectiveCwd = !cwdExplicit && isCrossConnectionCreateRoute(capturedRoute) ? '' : cwd.trim()
 
   const selection = {
     effort: $currentReasoningEffort.get().trim(),
@@ -180,10 +196,10 @@ export async function desktopSessionCreateParams(
   return {
     cols: 96,
     source: 'desktop',
-    ...(cwd && { cwd }),
+    ...(effectiveCwd && { cwd: effectiveCwd }),
     // #52589: explicit provenance for the shipped cwd — an inherited app-global
     // workspace must not override the target profile's configured terminal.cwd.
-    ...(cwd && { cwd_explicit: $currentCwdExplicit.get() }),
+    ...(effectiveCwd && { cwd_explicit: cwdExplicit }),
     ...(profile ? { profile: capturedRoute?.targetProfile || profile } : {}),
     ...(includeComposerSelection
       ? {

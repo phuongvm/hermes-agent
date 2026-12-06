@@ -2,7 +2,6 @@
 import { atom } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { setApiRequestConnection, setApiRequestProfile } from '@/api/client'
 import type { DesktopConnectionsRegistry } from '@/global'
 import { BACKEND_BOOT_WAIT_TIMEOUT_MS, SOURCE_SWITCH_DIAL_TIMEOUT_MS } from '@/lib/with-timeout'
 
@@ -12,13 +11,16 @@ const $activeGatewayProfile = atom('default')
 const $newChatProfile = atom<null | string>(null)
 const $newChatRoute = atom<null | { connectionId: string; profile: string }>(null)
 const $newChatConnectionId = atom<null | string>(null)
-// Every new-chat owner intent bumps this, like the real profile store.
 let newChatIntent = 0
 
 const captureNewChatSource = vi.fn((connectionId: null | string = null) => {
   newChatIntent += 1
   $newChatConnectionId.set(connectionId)
 })
+
+const resetNewChatIntent = () => {
+  newChatIntent = 0
+}
 
 const $freshSessionRequest = atom(0)
 const $showAllProfiles = atom(false)
@@ -30,19 +32,19 @@ const $connection = atom<null | {
   registryScoped?: boolean
 }>(null)
 
-// The runtime session id minted by the CURRENT backend — the binding a pick
-// must drop before the next gateway is published (#93937).
 const $activeSessionId = atom<null | string>(null)
-
-interface ActivationOptions {
-  beforeActivate?: () => boolean
-  signal?: AbortSignal
-}
+const $currentCwd = atom('')
+const $currentBranch = atom('')
+const $newChatWorkspaceTarget = atom<null | string | undefined>(undefined)
+const $currentCwdExplicit = atom(false)
 
 const ensureGatewayAgent = vi.fn(
-  async (_connectionId: null | string, _profile: string, _options?: ActivationOptions): Promise<void> => undefined
+  async (
+    _connectionId: null | string,
+    _profile: string,
+    _options?: { beforeActivate?: () => boolean; signal?: AbortSignal }
+  ): Promise<void> => undefined
 )
-
 const openGatewayAgent = vi.fn(async (_connectionId: string, _profile: string): Promise<void> => undefined)
 const refreshActiveProfile = vi.fn(async () => undefined)
 const requestFreshSession = vi.fn()
@@ -53,8 +55,20 @@ const pinLegacyNewChatProfile = vi.fn()
 vi.mock('@/store/session', () => ({
   $connection,
   $activeSessionId,
+  $currentBranch,
+  $currentCwd,
+  $currentCwdExplicit,
+  $newChatWorkspaceTarget,
   $selectedStoredSessionId: atom(null),
   setActiveSessionId: (id: null | string) => $activeSessionId.set(id),
+  setCurrentBranch: (branch: string) => $currentBranch.set(branch),
+  setCurrentCwdExplicit: (explicit: boolean) => $currentCwdExplicit.set(explicit),
+  setCurrentCwdTransient: (cwd: string) => $currentCwd.set(cwd),
+  setNewChatWorkspaceTarget: (target: null | string | undefined) => {
+    $newChatWorkspaceTarget.set(target)
+
+    return 1
+  },
   setSelectedStoredSessionId: vi.fn()
 }))
 vi.mock('@/store/project-scope', () => ({ exitProjectScope }))
@@ -77,6 +91,7 @@ vi.mock('@/store/profile', () => ({
   requestFreshSession
 }))
 
+const { setApiRequestConnection, setApiRequestProfile } = await import('@/api/client')
 const {
   $activeConnectionId,
   $connectionsRegistry,
@@ -112,8 +127,12 @@ beforeEach(() => {
   $newChatProfile.set(null)
   $newChatRoute.set(null)
   $newChatConnectionId.set(null)
-  newChatIntent = 0
+  resetNewChatIntent()
   $showAllProfiles.set(false)
+  $currentCwd.set('')
+  $currentBranch.set('')
+  $newChatWorkspaceTarget.set(undefined)
+  $currentCwdExplicit.set(false)
   isLegacyNewChatProfile.mockReset()
   isLegacyNewChatProfile.mockReturnValue(false)
   pinLegacyNewChatProfile.mockClear()
@@ -1051,5 +1070,54 @@ describe('selectConnection', () => {
 
     expect(ensureGatewayAgent).not.toHaveBeenCalled()
     expect($connection.get()?.mode).toBe('remote')
+  })
+
+  it('clears Windows primary cwd and branch before publishing a Linux secondary connection and restores them on activation rollback', async () => {
+    setConnectionsRegistry(registry)
+    $connection.set({ connectionId: 'local', mode: 'local' })
+    $currentCwd.set('O:\\workspaces')
+    $currentBranch.set('main')
+    $newChatWorkspaceTarget.set('O:\\workspaces')
+    $currentCwdExplicit.set(true)
+
+    const published: Array<{ branch: string; connectionId?: string; cwd: string }> = []
+    const off = $connection.listen(next => {
+      published.push({
+        branch: $currentBranch.get(),
+        connectionId: next?.connectionId,
+        cwd: $currentCwd.get()
+      })
+    })
+
+    await selectConnection('homelab')
+    off()
+
+    expect(published).toEqual([{ branch: '', connectionId: 'homelab', cwd: '' }])
+    expect($currentCwd.get()).toBe('')
+    expect($currentBranch.get()).toBe('')
+    expect($newChatWorkspaceTarget.get()).toBeUndefined()
+    expect($currentCwdExplicit.get()).toBe(false)
+
+    // Switch back to local, set Windows workspace state again, and verify rollback on failed remote activation.
+    await selectConnection('local')
+    $currentCwd.set('O:\\workspaces')
+    $currentBranch.set('main')
+    $newChatWorkspaceTarget.set('O:\\workspaces\\app')
+    $currentCwdExplicit.set(true)
+
+    ensureGatewayAgent.mockImplementationOnce(async (_connectionId, _profile, options) => {
+      options?.beforeActivate?.()
+      expect($currentCwd.get()).toBe('')
+      expect($currentBranch.get()).toBe('')
+      throw new Error('vm-01 activation failed')
+    })
+
+    await expect(selectConnection('homelab')).rejects.toThrow('vm-01 activation failed')
+
+    expect($connection.get()?.connectionId).toBe('local')
+    expect($currentCwd.get()).toBe('O:\\workspaces')
+    expect($currentBranch.get()).toBe('main')
+    expect($newChatWorkspaceTarget.get()).toBe('O:\\workspaces\\app')
+    expect($currentCwdExplicit.get()).toBe(true)
   })
 })

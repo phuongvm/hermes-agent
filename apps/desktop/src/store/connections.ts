@@ -36,8 +36,16 @@ import { exitProjectScope } from '@/store/project-scope'
 import {
   $activeSessionId,
   $connection,
+  $currentBranch,
+  $currentCwd,
+  $currentCwdExplicit,
+  $newChatWorkspaceTarget,
   $selectedStoredSessionId,
   setActiveSessionId,
+  setCurrentBranch,
+  setCurrentCwdExplicit,
+  setCurrentCwdTransient,
+  setNewChatWorkspaceTarget,
   setSelectedStoredSessionId
 } from '@/store/session'
 import { currentUserSessionOpen, LAUNCH_USER_SESSION_OPEN } from '@/store/session-open-intent'
@@ -188,8 +196,17 @@ function snapshotNewChatDraft(): () => void {
   const route = $newChatRoute.get()
   const source = $newChatConnectionId.get()
   const legacy = profile !== null && isLegacyNewChatProfile(profile) ? profile : null
+  const cwd = $currentCwd.get()
+  const branch = $currentBranch.get()
+  const workspaceTarget = $newChatWorkspaceTarget.get()
+  const cwdExplicit = $currentCwdExplicit.get()
 
   return () => {
+    setCurrentCwdTransient(cwd)
+    setCurrentBranch(branch)
+    setNewChatWorkspaceTarget(workspaceTarget)
+    setCurrentCwdExplicit(cwdExplicit)
+
     if (legacy !== null) {
       pinLegacyNewChatProfile(legacy)
 
@@ -779,6 +796,21 @@ export async function selectConnection(connectionId: string, options: SelectConn
       setActiveSessionId(null)
       setSelectedStoredSessionId(null)
       const restore = draftBeforePick(ahead)
+
+      if (currentConnectionId !== connectionId) {
+        // Mirror gateway-switch.ts (#114306): the live workspace belongs to the
+        // outgoing machine. Clear it synchronously before the new descriptor
+        // publishes so neither Files (/api/fs/list) nor session.create ships a
+        // previous-host path onto the incoming connection.
+        setCurrentCwdTransient('')
+        setCurrentBranch('')
+
+        if (!restoreOnBoot || !$newChatRoute.get()) {
+          setNewChatWorkspaceTarget(undefined)
+          setCurrentCwdExplicit(false)
+        }
+      }
+
       rehomeNewChatDraft(targetProfile, restoreOnBoot, connectionId, options.preserveRoute)
 
       const rehome: DraftRehome = {
