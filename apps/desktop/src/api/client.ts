@@ -8,7 +8,6 @@ import {
   type ServerRequest,
   type ServerRequestHandler
 } from '@hermes/shared'
-import { map, type MapStore } from 'nanostores'
 
 import type { HermesApiRequest } from '@/global'
 import { desktopClientIdentity } from '@/lib/client-identity'
@@ -24,6 +23,7 @@ import {
   splitRewindSubmit
 } from './canonical-protocol'
 import { DialReadiness, GATEWAY_NOT_CONNECTED_MESSAGE, remainingRequestBudget } from './dial-readiness'
+import { $apiRequestScope, type ApiRequestScope } from './request-scope'
 
 // Desktop startup fires a burst of read-only data calls (config, profiles,
 // model info/options, cron) the moment the backend passes readiness. On a
@@ -841,13 +841,8 @@ export class HermesGateway extends JsonRpcGatewayClient {
 // REST handlers accept profile reuse the primary dashboard via ?profile=;
 // unscoped handlers retain a profile backend. Remote overrides still route to
 // their owning backend. Null → primary, so single-profile users are unaffected.
-interface ApiRequestScope {
-  profile: string | null
-  connectionId: string | null
-}
-
 // This is the request authority, not a second copy in a presentation store.
-export const $apiRequestScope: MapStore<ApiRequestScope> = map<ApiRequestScope>({ profile: null, connectionId: null })
+export { $apiRequestScope, type ApiRequestScope }
 
 export function setApiRequestProfile(profile: null | string): void {
   $apiRequestScope.setKey('profile', profile || null)

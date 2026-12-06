@@ -46,7 +46,6 @@ import type { Session } from 'electron'
 import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
 import { HERMES_API_EXPECTED_404 } from './api-expected-404'
 import {
-  type BackendFetchOptions,
   destroyKeepaliveAgents,
   htmlResponseError,
   httpStatusError,
@@ -275,6 +274,7 @@ import {
   stopFind
 } from './find-in-page'
 import { createFirstRunSetupGate, type LocalSetupKind } from './first-run-setup-gate'
+import { createForkBackendJsonFetcher } from './fork-backend-json-fetch'
 import { registerFsIpc } from './fs-ipc'
 import { directoryExists, fileExists, isGitCheckout } from './fs-probes'
 import { createDesktopGatewayConnectionsStore } from './gateway-connections-store'
@@ -407,7 +407,6 @@ import {
   NativeAuthChangedError
 } from './native-access-token'
 import {
-  executeWithNativeBearerSingleReplay,
   oauthSessionIsLive,
   resolveJsonBody,
   resolveReadinessProbeAuth
@@ -492,13 +491,10 @@ import {
   assembleSidebarSessionSlices,
   buildSidebarSessionSliceParams,
   composeUnifiedSessionResponse,
-  fetchAllProfilesAggregatePerProfile,
-  fetchAllProfilesSessionsPerProfile,
   fetchPrimaryProfileSessions,
   fetchRemoteProfileSessions,
   findRemoteOwnerProfileForSession,
   hasPinnedRegistrySessionSource,
-  isAllProfilesAggregateRequest,
   isAllProfilesSessionListRequest,
   isNotFoundApiError,
   isRemoteSessionRequestPath,
@@ -14648,93 +14644,11 @@ async function postJsonForBackend(descriptor, path, body, opts: any = {}) {
 // Any-method REST call against a resolved backend descriptor, the one sink for renderer-routed paths (so the
 // join refuses any path that would move the credentials off the backend origin). OAuth backends prefer a native
 // bearer (cookieless RFC 8252) and fall back to the cookie partition; token/local use the session-token header.
-async function fetchJsonForBackend(
-  descriptor,
-  path,
-  opts: BackendFetchOptions = {}
-) {
-  const url = joinBackendApiUrl(descriptor.baseUrl, path)
-
-  // A native grant names one profile and the gateway refuses `all`: assemble the unified
-  // session lists, project tree and PR scan from one read per profile, each carrying that
-  // profile's own grant.
-  if (descriptor.gatewayEndpoint && !opts.profileScoped) {
-    const sessions = isAllProfilesSessionListRequest(opts.method, path)
-
-    if (sessions || isAllProfilesAggregateRequest(opts.method, path)) {
-      const listing = (await fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: opts.timeoutMs })) as any
-
-      const profiles = (Array.isArray(listing?.profiles) ? listing.profiles : [])
-        .map(profile => profile?.name)
-        .filter(name => typeof name === 'string' && name)
-
-      const readProfile = (_profile, scoped) =>
-        fetchJsonForBackend(descriptor, scoped, { method: opts.method, body: opts.body, timeoutMs: opts.timeoutMs, profileScoped: true })
-
-      return sessions
-        ? fetchAllProfilesSessionsPerProfile(path, profiles, readProfile)
-        : fetchAllProfilesAggregatePerProfile(path, profiles, readProfile)
-    }
-  }
-
-  try {
-    if (descriptor.authMode === 'oauth') {
-      if (ensureNativeAccessToken.isTerminalSignedOut?.(descriptor.baseUrl)) {
-        const err = new Error('Authentication required (signed-out)')
-        Object.assign(err, { statusCode: 401, code: 'ERR_SIGNED_OUT' })
-        throw err
-      }
-      const { method, body, timeoutMs, freshSocket } = opts
-      const options = {
-        method,
-        body,
-        timeoutMs,
-        freshSocket,
-        headers: descriptor.headers
-      }
-
-      return await requestWithOauthFallback(descriptor.baseUrl, {
-        ensureNativeAccessToken,
-        requestWithBearer: bearer =>
-          executeWithNativeBearerSingleReplay(
-            descriptor.baseUrl,
-            bearer,
-            activeBearer => fetchJson(url, null, { ...options, upload: opts.upload, bearer: activeBearer }),
-            (rejectedBaseUrl, rejectedBearer) =>
-              ensureNativeAccessToken(rejectedBaseUrl, { forceRefresh: true, rejectedAccessToken: rejectedBearer })
-          ),
-        requestWithCookie: () => {
-          if (opts.upload) {
-            throw new Error('File uploads are not supported against OAuth-gated remote backends yet.')
-          }
-          return fetchJsonViaOauthSession(url, options)
-        }
-      })
-    }
-
-    return await fetchJson(url, descriptor.token, {
-      method: opts.method,
-      body: opts.body,
-      upload: opts.upload,
-      timeoutMs: opts.timeoutMs,
-      freshSocket: opts.freshSocket,
-      headers: descriptor.headers,
-      gatewayDescriptor: descriptor.gatewayEndpoint ? descriptor : undefined
-    })
-  } catch (error: any) {
-    // Graceful backward-compatibility fallback for optional capability probe endpoints
-    // on older remote backends that return 404 "No such API endpoint" (e.g. 0.21.1 backends).
-    if (error?.statusCode === 404 && typeof error?.message === 'string' && error.message.includes('No such API endpoint')) {
-      if (path.startsWith('/api/audio/voice-live/status')) {
-        return { ok: true, available: false, mode: 'chained', reason: 'Endpoint not supported on remote backend' }
-      }
-      if (path.includes('/timeline')) {
-        return { session_id: '', profile: '', entries: [], pagination: { limit: 500, offset: 0, has_more: false, next_cursor: null } }
-      }
-    }
-    throw error
-  }
-}
+const fetchJsonForBackend = createForkBackendJsonFetcher({
+  ensureNativeAccessToken,
+  fetchJson,
+  fetchJsonViaOauthSession
+})
 
 reauthModalLatch.setAuthStateResolver(async (connectionKey, _outcome) => {
   rememberLog(`[reauth] connection ${connectionKey} authenticated; revalidating pool`)
