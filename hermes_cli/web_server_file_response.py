@@ -22,17 +22,29 @@ class OpenedFileResponse(FileResponse):
         super().__init__(*args, **kwargs)
         self._opener = opener
 
+    async def _close_file(self):
+        if getattr(self, "_file", None) is not None:
+            file, self._file = self._file, None
+            with anyio.CancelScope(shield=True):
+                await file.aclose()
+
     async def __call__(self, scope, receive, send):
-        handle = await run_sync(self._opener)
-        self._file = anyio.wrap_file(handle)
+        with anyio.CancelScope(shield=True):
+            handle = await run_sync(self._opener)
+            self._file = anyio.wrap_file(handle)
+
+        async def closing_send(message):
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                await self._close_file()
+            await send(message)
+
         try:
             self.stat_result = os.fstat(handle.fileno())
             self._file_size = self.stat_result.st_size
             self.set_stat_headers(self.stat_result)
-            await super().__call__(scope, receive, send)
+            await super().__call__(scope, receive, closing_send)
         finally:
-            with anyio.CancelScope(shield=True):
-                await self._file.aclose()
+            await self._close_file()
 
     async def _send_range(self, send, start, end):
         await self._file.seek(start)

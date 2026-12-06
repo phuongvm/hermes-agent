@@ -1364,3 +1364,202 @@ def test_files_router_does_not_swallow_missing_file_safety_module(monkeypatch):
     monkeypatch.setitem(sys.modules, "agent.file_safety", None)
     with _without_files_router(), pytest.raises(ModuleNotFoundError):
         importlib.import_module("hermes_cli.web_routers.files")
+
+
+@pytest.fixture
+def live_managed_files_http_server(tmp_path, monkeypatch):
+    """Real ASGI + BaseHTTPMiddleware + Uvicorn HTTP/1.1 server for managed file routes."""
+    import secrets
+    import socket
+    import threading
+    import time
+    import httpx
+    import uvicorn
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    root = tmp_path / "managed-data"
+    root.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_DASHBOARD_FILES_ROOT", str(root))
+    monkeypatch.setattr(web_server, "_SESSION_TOKEN", secrets.token_urlsafe(32))
+    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
+    monkeypatch.setattr(web_server.app.state, "bound_host", "127.0.0.1", raising=False)
+    monkeypatch.setattr(web_server.app.state, "ui_surface", "webapp", raising=False)
+    web_server.set_startup_ready(True)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(
+        web_server.app, lifespan="off", access_log=False, log_level="error",
+    ))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.started
+
+    headers = {web_server._SESSION_HEADER_NAME: web_server._SESSION_TOKEN}
+    with httpx.Client(
+        base_url=f"http://127.0.0.1:{sock.getsockname()[1]}",
+        headers=headers,
+        trust_env=False,
+        timeout=10,
+    ) as http_client:
+        try:
+            yield http_client, root
+        finally:
+            server.should_exit = True
+            thread.join(10)
+            sock.close()
+            assert not thread.is_alive()
+
+
+def _managed_open_failure(kind: str) -> OSError:
+    import errno
+
+    if kind == "winerror_395":
+        err = OSError(errno.EINVAL, "The cloud file cannot be accessed")
+        err.winerror = 395
+        return err
+    if kind == "einval":
+        return OSError(errno.EINVAL, "Invalid argument")
+    if kind == "permission_denied":
+        return PermissionError(errno.EACCES, "Permission denied")
+    raise ValueError(kind)
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "expected_status", "expected_phrase"),
+    [
+        ("winerror_395", 403, "cloud placeholder"),
+        ("einval", 403, "cloud placeholder"),
+        ("permission_denied", 403, "file is not readable"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("endpoint", "ticket_route", "supports_head"),
+    [
+        ("/api/files/download", None, False),
+        ("/api/files/stream", None, True),
+        ("/api/files/stream", "stream", True),
+    ],
+    ids=["download-direct", "stream-direct", "stream-ticketed"],
+)
+def test_managed_file_response_rejects_unopenable_file_before_200_headers(
+    live_managed_files_http_server,
+    monkeypatch,
+    failure_kind,
+    expected_status,
+    expected_phrase,
+    endpoint,
+    ticket_route,
+    supports_head,
+):
+    """_managed_file_response (/api/files/download and /api/files/stream) must pre-open the target
+    file before sending HTTP 200 + Content-Length so offline cloud placeholders (WinError 395 /
+    EINVAL) and PermissionError return a clean 403 instead of truncating Content-Length at 0 bytes."""
+    import builtins
+    import io
+    import os
+
+    http_client, root = live_managed_files_http_server
+    target = root / "clip.mp4"
+    target.write_bytes(b"0123456789ab")
+    resolved_target = target.resolve()
+
+    params = {"path": str(target)}
+    req_headers = None
+    if ticket_route is not None:
+        minted = http_client.post("/api/files/ticket", json={"route": ticket_route, "path": str(target)})
+        assert minted.status_code == 200, minted.text
+        params = {"path": str(target), "ticket": minted.json()["ticket"]}
+        req_headers = {web_server._SESSION_HEADER_NAME: ""}
+
+    real_open = io.open
+    opened_handles = []
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        try:
+            candidate = Path(file).resolve() if isinstance(file, (str, os.PathLike)) else None
+        except OSError:
+            candidate = None
+        if candidate == resolved_target and "r" in mode and "b" in mode:
+            raise _managed_open_failure(failure_kind)
+        handle = real_open(file, mode, *args, **kwargs)
+        if candidate == resolved_target:
+            opened_handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(io, "open", guarded_open)
+
+    get_resp = http_client.get(endpoint, params=params, headers=req_headers)
+    assert get_resp.status_code == expected_status
+    detail = get_resp.json()["detail"].lower()
+    assert expected_phrase in detail
+    assert str(resolved_target).lower() not in detail
+
+    if supports_head:
+        head_resp = http_client.head(endpoint, params=params, headers=req_headers)
+        assert head_resp.status_code == expected_status
+        assert head_resp.content == b""
+
+    assert opened_handles == []
+
+
+def test_managed_file_response_preopen_closes_handles_and_enforces_size_cap(
+    live_managed_files_http_server, monkeypatch,
+):
+    """Managed download & stream routes close every pre-opened handle across GET, HEAD, Range,
+    and 413 cap checks, allowing immediate file deletion on Windows."""
+    import builtins
+    import io
+    import os
+
+    http_client, root = live_managed_files_http_server
+    target = root / "demo.mp4"
+    payload = b"0123456789"
+    target.write_bytes(payload)
+    resolved_target = target.resolve()
+
+    real_open = io.open
+    opened_handles = []
+
+    def tracking_open(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        try:
+            if isinstance(file, (str, os.PathLike)) and Path(file).resolve() == resolved_target:
+                opened_handles.append(handle)
+        except OSError:
+            pass
+        return handle
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+    monkeypatch.setattr(io, "open", tracking_open)
+
+    dl = http_client.get("/api/files/download", params={"path": str(target)})
+    assert (dl.status_code, dl.content) == (200, payload)
+
+    st_head = http_client.head("/api/files/stream", params={"path": str(target)})
+    assert st_head.status_code == 200
+    assert st_head.headers["content-length"] == str(len(payload))
+    assert st_head.headers["x-content-type-options"] == "nosniff"
+
+    st_range = http_client.get(
+        "/api/files/stream",
+        params={"path": str(target)},
+        headers={"Range": "bytes=3-6"},
+    )
+    assert (st_range.status_code, st_range.content) == (206, b"3456")
+
+    monkeypatch.setattr(web_server, "_MANAGED_FILE_MAX_BYTES", 4)
+    too_large = http_client.get("/api/files/download", params={"path": str(target)})
+    assert too_large.status_code == 413
+
+    assert len(opened_handles) >= 3
+    assert all(handle.closed for handle in opened_handles)
+    target.unlink()
+    assert not target.exists()

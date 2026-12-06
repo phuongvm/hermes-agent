@@ -1735,3 +1735,199 @@ def test_agent_fs_path_leaves_host_paths_to_fs_path(monkeypatch, tmp_path):
     assert web_server_files._agent_fs_path("note.txt", cwd=str(tmp_path)) == target.resolve()
     assert web_server_files._agent_container_path("//server/share/x") is None
     assert web_server_files._agent_container_path("C:/data/x") is None
+
+
+@pytest.fixture
+def live_fs_http_server(tmp_path, monkeypatch):
+    """Real ASGI + BaseHTTPMiddleware + Uvicorn HTTP/1.1 server so Content-Length framing is enforced."""
+    import secrets
+    import socket
+    import threading
+    import time
+    import httpx
+    import uvicorn
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_DASHBOARD_FILES_ROOT", raising=False)
+    monkeypatch.setattr(web_server, "_SESSION_TOKEN", secrets.token_urlsafe(32))
+    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
+    monkeypatch.setattr(web_server.app.state, "bound_host", "127.0.0.1", raising=False)
+    monkeypatch.setattr(web_server.app.state, "ui_surface", "webapp", raising=False)
+    web_server.set_startup_ready(True)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(
+        web_server.app, lifespan="off", access_log=False, log_level="error",
+    ))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.started
+
+    headers = {web_server._SESSION_HEADER_NAME: web_server._SESSION_TOKEN}
+    with httpx.Client(
+        base_url=f"http://127.0.0.1:{sock.getsockname()[1]}",
+        headers=headers,
+        trust_env=False,
+        timeout=10,
+    ) as http_client:
+        try:
+            yield http_client, tmp_path
+        finally:
+            server.should_exit = True
+            thread.join(10)
+            sock.close()
+            assert not thread.is_alive()
+
+
+def _make_open_failure(kind: str, target: Path) -> OSError:
+    import errno
+
+    if kind == "winerror_395":
+        err = OSError(errno.EINVAL, "The cloud file cannot be accessed")
+        err.winerror = 395
+        return err
+    if kind == "einval":
+        return OSError(errno.EINVAL, "Invalid argument")
+    if kind == "permission_denied":
+        return PermissionError(errno.EACCES, "Permission denied")
+    if kind == "io_error":
+        return OSError(errno.EIO, "Input/output error")
+    raise ValueError(kind)
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "expected_status", "expected_phrase"),
+    [
+        ("winerror_395", 403, "cloud placeholder"),
+        ("einval", 403, "cloud placeholder"),
+        ("permission_denied", 403, "file is not readable"),
+        ("io_error", 500, "could not read file"),
+    ],
+)
+@pytest.mark.parametrize("ticketed", [False, True], ids=["direct", "ticketed"])
+def test_fs_download_rejects_unopenable_file_before_sending_200_headers(
+    live_fs_http_server, monkeypatch, failure_kind, expected_status, expected_phrase, ticketed,
+):
+    """When stat() succeeds (e.g. Windows Cloud Filter / Synology Drive offline placeholder raising
+    WinError 395 / EINVAL, or PermissionError on open), /api/fs/download must fail cleanly BEFORE
+    committing HTTP 200 + Content-Length headers on both GET and HEAD."""
+    import builtins
+    import io
+
+    http_client, root = live_fs_http_server
+    target = root / "offline-placeholder.pdf"
+    target.write_bytes(b"0123456789ab")
+    resolved_target = target.resolve()
+
+    params = {"path": str(target)}
+    req_headers = None
+    if ticketed:
+        minted = http_client.post("/api/files/ticket", json={"route": "download", "path": str(target)})
+        assert minted.status_code == 200, minted.text
+        params = {"path": str(target), "ticket": minted.json()["ticket"]}
+        req_headers = {web_server._SESSION_HEADER_NAME: ""}
+
+    real_open = io.open
+    opened_handles = []
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        try:
+            candidate = Path(file).resolve() if isinstance(file, (str, os.PathLike)) else None
+        except OSError:
+            candidate = None
+        if candidate == resolved_target and "r" in mode and "b" in mode:
+            raise _make_open_failure(failure_kind, resolved_target)
+        handle = real_open(file, mode, *args, **kwargs)
+        if candidate == resolved_target:
+            opened_handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(io, "open", guarded_open)
+
+    get_resp = http_client.get("/api/fs/download", params=params, headers=req_headers)
+    assert get_resp.status_code == expected_status
+    detail = get_resp.json()["detail"].lower()
+    assert expected_phrase in detail
+    assert str(resolved_target).lower() not in detail
+
+    head_resp = http_client.head("/api/fs/download", params=params, headers=req_headers)
+    assert head_resp.status_code == expected_status
+    assert head_resp.content == b""
+    assert opened_handles == []
+
+
+def test_fs_download_preopen_preserves_head_ranges_and_closes_all_handles(
+    live_fs_http_server, monkeypatch,
+):
+    """Readable files stream cleanly across HEAD, GET, Range (206/416), and ticketed GET/HEAD with
+    zero leaked file descriptors (verified by handle state and immediate Windows unlink)."""
+    import builtins
+    import io
+
+    http_client, root = live_fs_http_server
+    target = root / "report with spaces.pdf"
+    payload = b"0123456789abcdef"
+    target.write_bytes(payload)
+    resolved_target = target.resolve()
+
+    real_open = io.open
+    opened_handles = []
+
+    def tracking_open(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        try:
+            if isinstance(file, (str, os.PathLike)) and Path(file).resolve() == resolved_target:
+                opened_handles.append(handle)
+        except OSError:
+            pass
+        return handle
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+    monkeypatch.setattr(io, "open", tracking_open)
+
+    head_resp = http_client.head("/api/fs/download", params={"path": str(target)})
+    assert head_resp.status_code == 200
+    assert head_resp.content == b""
+    assert head_resp.headers["content-length"] == str(len(payload))
+    assert "report%20with%20spaces.pdf" in head_resp.headers["content-disposition"]
+
+    full_resp = http_client.get("/api/fs/download", params={"path": str(target)})
+    assert full_resp.status_code == 200
+    assert full_resp.content == payload
+
+    range_resp = http_client.get(
+        "/api/fs/download",
+        params={"path": str(target)},
+        headers={"Range": "bytes=2-5"},
+    )
+    assert range_resp.status_code == 206
+    assert range_resp.content == b"2345"
+    assert range_resp.headers["content-range"] == f"bytes 2-5/{len(payload)}"
+
+    bad_range = http_client.get(
+        "/api/fs/download",
+        params={"path": str(target)},
+        headers={"Range": "bytes=999-1000"},
+    )
+    assert bad_range.status_code == 416
+
+    minted = http_client.post("/api/files/ticket", json={"route": "download", "path": str(target)})
+    assert minted.status_code == 200
+    ticket_params = {"path": str(target), "ticket": minted.json()["ticket"]}
+    no_token = {web_server._SESSION_HEADER_NAME: ""}
+    assert http_client.head("/api/fs/download", params=ticket_params, headers=no_token).status_code == 200
+    ticket_get = http_client.get("/api/fs/download", params=ticket_params, headers=no_token)
+    assert (ticket_get.status_code, ticket_get.content) == (200, payload)
+
+    assert len(opened_handles) >= 6
+    assert all(handle.closed for handle in opened_handles)
+    target.unlink()
+    assert not target.exists()

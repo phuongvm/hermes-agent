@@ -8,6 +8,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import errno
 import hashlib
 import importlib
 import logging
@@ -42,6 +43,7 @@ from hermes_cli.staged_uploads import (
     ensure_profile_subdir, is_staged_upload, removed_on_failure, resolve_upload_home,
 )
 from hermes_cli.web_deps import late
+from hermes_cli.web_server_file_response import OpenedFileResponse
 from hermes_cli.web_server_remote_media import remote_media_response
 from hermes_cli.web_upload_limit import CHAT_IMAGE_MAX_BYTES
 from hermes_cli.web_server_surface import route_on
@@ -351,6 +353,61 @@ def _refuse_live_database(target: Path) -> None:
     call it via ``asyncio.to_thread``."""
     with _serve_offline(target):
         pass
+
+
+# Windows Cloud Filter (cldflt.sys) / offline sync placeholder error codes:
+# ERROR_CLOUD_FILE_* (362..406, including 395 ERROR_CLOUD_FILE_ACCESS_DENIED),
+# ERROR_FILE_OFFLINE (4350), and ERROR_INVALID_REPARSE_DATA (4392).
+_CLOUD_PLACEHOLDER_WINERRORS = frozenset({*range(362, 407), 4350, 4392})
+
+
+def _is_cloud_placeholder_open_error(exc: OSError) -> bool:
+    winerror = getattr(exc, "winerror", None)
+    return winerror in _CLOUD_PLACEHOLDER_WINERRORS or exc.errno == errno.EINVAL
+
+
+def _open_regular_file(
+    target: Path,
+    *,
+    max_bytes: Optional[int] = None,
+    not_found_detail: str = "File not found",
+):
+    """Open *target* for binary reading before HTTP headers are sent, mapping offline cloud
+    placeholders and unreadable files to clean HTTPExceptions with zero leaked descriptors."""
+    _refuse_live_database(target)
+    try:
+        handle = target.open("rb")
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise HTTPException(status_code=404, detail=not_found_detail) from exc
+    except IsADirectoryError as exc:
+        raise HTTPException(status_code=400, detail="Path points to a directory") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="File is not readable") from exc
+    except OSError as exc:
+        if _is_cloud_placeholder_open_error(exc):
+            raise HTTPException(
+                status_code=403,
+                detail="File is not readable (offline cloud placeholder or unhydrated file)",
+            ) from exc
+        reason = exc.strerror or "I/O error"
+        raise HTTPException(status_code=500, detail=f"Could not read file: {reason}") from exc
+
+    try:
+        try:
+            opened = os.fstat(handle.fileno())
+        except OSError as exc:
+            reason = exc.strerror or "I/O error"
+            raise HTTPException(status_code=500, detail=f"Could not read file: {reason}") from exc
+        if stat.S_ISDIR(opened.st_mode):
+            raise HTTPException(status_code=400, detail="Path points to a directory")
+        if not stat.S_ISREG(opened.st_mode):
+            raise HTTPException(status_code=400, detail="Only regular files can be read")
+        if max_bytes is not None and opened.st_size > max_bytes:
+            raise HTTPException(status_code=413, detail="File is too large")
+        return handle
+    except BaseException:
+        handle.close()
+        raise
 
 
 def _fs_read_bytes(target: Path, limit: Optional[int] = None) -> bytes:
@@ -855,8 +912,6 @@ async def _managed_file_response(
     time, as an SSH profile's clip already is, so a long recording plays."""
     authority = getattr(request.state, "file_ticket_authority", None)
     if authority is not None:
-        from hermes_cli.web_server_file_response import OpenedFileResponse
-
         return OpenedFileResponse(
             path=str(authority.target),
             opener=lambda: _open_ticket_file(request, authority, media_only=media_only),
@@ -868,11 +923,12 @@ async def _managed_file_response(
     _policy, target, _display_path, max_bytes, mime_type = await asyncio.to_thread(_managed_readable_file, request, path)
     if media_only and target.suffix.lower() not in _STREAMABLE_MEDIA_EXTENSIONS:
         raise HTTPException(status_code=415, detail="Unsupported media type")
-    if not media_only:
-        _managed_file_size(target, max_bytes)
-    await asyncio.to_thread(_refuse_live_database, target)
-    return FileResponse(
+    cap = None if media_only else max_bytes
+    if cap is not None:
+        await asyncio.to_thread(_managed_file_size, target, cap)
+    return OpenedFileResponse(
         path=str(target),
+        opener=lambda: _open_regular_file(target, max_bytes=cap),
         media_type=mime_type,
         filename=target.name,
         content_disposition_type=content_disposition_type,
@@ -896,27 +952,17 @@ def _open_ticket_file(request: Request, authority: file_tickets.FileAuthority, *
 def _pin_ticket_file(authority: file_tickets.FileAuthority, checked):
     """Open the host file *authority* names once its profile homes are still live and ``checked()``
     (the route's own read rules) returns that same file and its size cap (None: no cap)."""
+    not_found = "File ticket profile or resource is unavailable"
     try:
         authority.check_live()
         target, max_bytes = checked()
-        if target != authority.target:
-            raise HTTPException(status_code=403, detail="File ticket target changed")
-        _refuse_live_database(target)
-        handle = target.open("rb")
-        try:
-            opened = os.fstat(handle.fileno())
-            if not stat.S_ISREG(opened.st_mode):
-                raise HTTPException(status_code=400, detail="Only regular files can be read")
-            if max_bytes is not None and opened.st_size > max_bytes:
-                raise HTTPException(status_code=413, detail="File is too large")
-            return handle
-        except BaseException:
-            handle.close()
-            raise
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="File ticket profile or resource is unavailable") from exc
+        raise HTTPException(status_code=404, detail=not_found) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="File is not readable") from exc
+    if target != authority.target:
+        raise HTTPException(status_code=403, detail="File ticket target changed")
+    return _open_regular_file(target, max_bytes=max_bytes, not_found_detail=not_found)
 
 
 @router.post("/api/files/ticket", dependencies=[Depends(route_on("browser_files"))])
@@ -1546,8 +1592,6 @@ async def _ticketed_fs_download(
         target, size = await _ticketed_remote_target(authority, _remote_download_target)
         return _remote_download_response(request, authority.workspace, target, size)
 
-    from hermes_cli.web_server_file_response import OpenedFileResponse
-
     def checked():
         _hosted_fs_read_guard(authority.target, request)
         target, _st = _fs_regular_file(authority.target, _fs_profile_home(profile))
@@ -1580,9 +1624,9 @@ async def fs_download(
     target = await _fs_download_path(path, profile, session_id, session=session)
     await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     target, _st = await asyncio.to_thread(_fs_regular_file, target, _fs_profile_home(profile))
-    await asyncio.to_thread(_refuse_live_database, target)
-    return FileResponse(
+    return OpenedFileResponse(
         path=str(target),
+        opener=lambda: _open_regular_file(target),
         media_type=_fs_mime_type(target),
         filename=target.name,
         content_disposition_type="attachment",
