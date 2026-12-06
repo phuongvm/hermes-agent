@@ -73,3 +73,22 @@ def _request_agent_overrides(
     if isinstance(model_options, dict):
         overrides["model_options"] = dict(model_options)
     return overrides
+
+
+def _routable_runtime_provider(mapping: Any) -> Optional[str]:
+    """Routable provider identity from a runtime or override mapping.
+
+    ``resolve_runtime_provider`` normalizes named custom entries (``ai-router``, ``custom:<slug>``)
+    to ``provider="custom"`` while keeping the routable entry name in ``requested_provider``; passing
+    bare ``"custom"`` back into ``resolve_runtime_provider`` loses the named entry and falls back to
+    OpenRouter. ``"auto"`` yields to an already-resolved concrete ``provider`` when present.
+    """
+    from gateway.platforms.api_server import _clean_request_string
+
+    if not isinstance(mapping, dict):
+        return None
+    requested = _clean_request_string(mapping.get("requested_provider"))
+    provider = _clean_request_string(mapping.get("provider"))
+    if requested and requested.lower() != "auto":
+        return requested
+    return provider or requested
