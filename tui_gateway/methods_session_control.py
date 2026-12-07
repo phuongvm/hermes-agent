@@ -86,6 +86,14 @@ def _safe_goal_snapshot(state) -> dict | None:
 def _extract_wait_barrier(state) -> dict | None:
     """Expose absolute barriers; countdown presentation belongs to the client."""
     reason = state.waiting_reason or ""
+    if getattr(state, "waiting_on_bridge_correlation", None) is not None:
+        if not state.waiting_until or time.time() < state.waiting_until:
+            return {
+                "type": "bridge",
+                "target": state.waiting_on_bridge_correlation,
+                "until_at": state.waiting_until,
+                "reason": reason,
+            }
     if state.waiting_until and time.time() < state.waiting_until:
         return {"type": "until", "until_at": state.waiting_until, "reason": reason}
     if state.waiting_on_session is not None:

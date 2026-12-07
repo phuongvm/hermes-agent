@@ -686,6 +686,86 @@ class GatewayGoalsMixin:
         # Viewers swap the countdown for "running now" (or re-anchor it after a slash tick settled).
         await self._publish_local_control(source)
 
+    async def _expire_bridge_parked_goal_one(
+        self, sid: str, state: Any, now: float, profile: Optional[str] = None,
+    ) -> bool:
+        """Lift an expired outbound bridge REQUEST WAIT barrier on an idle gateway session and inject
+        the continuation prompt so a crashed peer never leaves `/goal` parked indefinitely."""
+        from agent.estop import check_paused
+        from gateway.session_authorities import active_authority
+        from gateway.session_viewer_automation import viewer_driven
+        from hermes_cli.goals import GoalManager
+
+        if not getattr(state, "waiting_on_bridge_correlation", None):
+            return False
+        if not state.waiting_until or now < state.waiting_until:
+            return False
+
+        source, session_key = await self._run_in_executor_with_context(
+            self._orphaned_loop_source, sid, profile
+        )
+        if source is None:
+            authority = active_authority(self)
+            live = authority.sessions.get(sid) if authority is not None else None
+            if live is not None and not viewer_driven(authority, sid):
+                source, session_key = live.source, live.route
+        if source is None:
+            return False
+        if session_key and session_key in getattr(self, "_running_agents", ()):
+            return False
+        if check_paused("goal", logger):
+            return False
+
+        def _lift_if_expired() -> tuple[str, str] | None:
+            mgr = GoalManager(session_id=sid, default_max_turns=self._goal_max_turns_from_config())
+            cur = mgr.state
+            expired_cid = cur.waiting_on_bridge_correlation if cur is not None else None
+            if cur is None or cur.status != "active" or not expired_cid:
+                return None
+            if mgr.is_waiting():
+                return None
+            base_prompt = mgr.next_continuation_prompt()
+            if not base_prompt:
+                return None
+            timeout_note = (
+                f"[Bridge REQUEST correlation {expired_cid} timed out without a peer REPLY — "
+                f"verify peer liveness or proceed within authorized bounds]\n\n"
+            )
+            return expired_cid, timeout_note + base_prompt
+
+        lifted = await self._run_in_executor_with_context(_lift_if_expired)
+        if lifted is None:
+            return False
+        expired_cid, prompt = lifted
+        if getattr(source, "platform", None) == Platform.LOCAL:
+            from gateway.session_automation import admit_route_wake
+
+            try:
+                await admit_route_wake(
+                    self,
+                    self._delivery_adapter_for(source),
+                    source,
+                    prompt,
+                    "goal-continuation",
+                    request_id=f"bridge-timeout:{expired_cid}",
+                )
+            except Exception:
+                logger.debug("expired bridge goal wakeup: local admission failed", exc_info=True)
+                return False
+        else:
+            adapter = self._delivery_adapter_for(source)
+            eff_key = session_key
+            if not eff_key:
+                with suppress(Exception):
+                    eff_key = self._session_key_for_source(source)
+            if adapter is None or not eff_key:
+                return False
+            self._enqueue_fifo(eff_key, self._synthetic_prompt_event(source, prompt), adapter)
+
+        with suppress(Exception):
+            await self._publish_local_control(source, only_if_present=True)
+        return True
+
     async def _loop_wakeup_watcher(self, interval: float = 5.0) -> None:
         """Fire due /loop wakeups for idle gateway sessions: a coarse ticker scans persisted loops
         (SessionDB ``loop:*`` rows) and injects each due prompt via the synthetic-message path.
@@ -697,7 +777,7 @@ class GatewayGoalsMixin:
         profile's store is scanned under its own runtime scope (same shape as ``_handoff_watcher``),
         and each hit is fired against that profile's adapters."""
         from gateway.run import _async_profile_runtime_scope, _resolve_handoff_watch_scopes
-        from gateway.run_idle_gates import profile_has_active_loop
+        from gateway.run_idle_gates import profile_has_active_loop, profile_has_parked_bridge_goal
         await asyncio.sleep(5)  # let platforms finish connecting
         warned_no_route: set = set()
 
@@ -710,6 +790,7 @@ class GatewayGoalsMixin:
             return async_launch_profile_scope_if_multiplexed()
 
         async def _scan_one_store(profile_name: Optional[str]) -> None:
+            from hermes_cli.goals import list_active_bridge_parked_goals
             from hermes_cli.loops import list_active_loops
 
             # Warm once per scan: the scan reads every persisted loop and a cold cache would
@@ -720,6 +801,9 @@ class GatewayGoalsMixin:
             now = time.time()
             for sid, state in active_loops:
                 await self._loop_wakeup_fire_one(sid, state, now, warned_no_route, profile_name)
+            parked_bridge_goals = await self._run_in_executor_with_context(list_active_bridge_parked_goals)
+            for sid, goal_state in parked_bridge_goals:
+                await self._expire_bridge_parked_goal_one(sid, goal_state, now, profile_name)
 
         while self._running:
             try:
@@ -727,9 +811,11 @@ class GatewayGoalsMixin:
                 # trips the loop-liveness watchdog (exit 75).
                 for profile_name, profile_home in await _resolve_handoff_watch_scopes(self):
                     # Idle gate (run_idle_gates): skip the scope entry when the profile's store holds
-                    # no active loop. The root scan (None) is unscoped and stays cheap.
-                    if profile_home is not None and not await self._run_in_executor_with_context(
-                            profile_has_active_loop, profile_home):
+                    # neither an active loop nor a bridge-parked goal.
+                    if profile_home is not None and not (
+                        await self._run_in_executor_with_context(profile_has_active_loop, profile_home)
+                        or await self._run_in_executor_with_context(profile_has_parked_bridge_goal, profile_home)
+                    ):
                         continue
                     async with _scope(profile_home):
                         await _scan_one_store(profile_name)

@@ -307,3 +307,197 @@ class TestHermesSurfacePromptRendering:
                 assert b2["admission_id"] == b1["admission_id"]
         finally:
             close_stores_under(tmp_path)
+
+    def test_worktree_auto_iterate_envelope_validation_rounds_anchored_objective_and_reply_continuation(
+        self,
+    ) -> None:
+        # 1. Invalid safety_mode, rounds, scope_tier, and commander_objective fail closed
+        for bad_sm in ("full_write", "", "   ", 123):
+            with pytest.raises(handoff_mod.HandoffError) as exc_sm:
+                handoff_mod.parse_handoff_envelope(
+                    _valid_envelope(safety_mode=bad_sm), session_id="sess-1"
+                )
+            assert exc_sm.value.status_code == 400
+            assert exc_sm.value.code == "invalid_safety_mode"
+
+        for bad_r in (0, -1, "1", True):
+            with pytest.raises(handoff_mod.HandoffError) as exc_r:
+                handoff_mod.parse_handoff_envelope(
+                    _valid_envelope(workflow_round=bad_r), session_id="sess-1"
+                )
+            assert exc_r.value.status_code == 400
+            assert exc_r.value.code == "invalid_workflow_round"
+
+        for bad_mr in (0, 11, "3", False):
+            with pytest.raises(handoff_mod.HandoffError) as exc_mr:
+                handoff_mod.parse_handoff_envelope(
+                    _valid_envelope(max_rounds=bad_mr), session_id="sess-1"
+                )
+            assert exc_mr.value.status_code == 400
+            assert exc_mr.value.code == "invalid_max_rounds"
+
+        with pytest.raises(handoff_mod.HandoffError) as exc_ceil:
+            handoff_mod.parse_handoff_envelope(
+                _valid_envelope(intent="REQUEST", workflow_round=4, max_rounds=3),
+                session_id="sess-1",
+            )
+        assert exc_ceil.value.status_code == 429
+        assert exc_ceil.value.code == "max_rounds_exceeded"
+
+        with pytest.raises(handoff_mod.HandoffError) as exc_tier:
+            handoff_mod.parse_handoff_envelope(
+                _valid_envelope(scope_tier="UNKNOWN_TIER"), session_id="sess-1"
+            )
+        assert exc_tier.value.status_code == 400
+        assert exc_tier.value.code == "invalid_scope_tier"
+
+        # 2. REQUEST with worktree_auto_iterate + anchored objective + scope_tier renders Axis 0 & worktree bounds
+        req_env, _ = handoff_mod.parse_handoff_envelope(
+            _valid_envelope(
+                intent="REQUEST",
+                safety_mode="worktree_auto_iterate",
+                workflow_round=1,
+                max_rounds=3,
+                commander_objective="Fix bridge STOP and /goal WAIT barrier",
+                scope_tier="BUGFIX_TRACK_B",
+            ),
+            session_id="sess-wt-1",
+        )
+        req_prompt = handoff_mod.render_envelope_prompt(req_env)
+        assert "Safety-Mode: worktree_auto_iterate [Round 1/3]" in req_prompt
+        assert "Original-Commander-Objective: Fix bridge STOP and /goal WAIT barrier" in req_prompt
+        assert "Approved-Scope-Tier: BUGFIX_TRACK_B" in req_prompt
+        assert "Axis 0" in req_prompt
+        assert "REJECTED: SCOPE_DRIFT" in req_prompt
+
+        # 3. REPLY at round 1/3 closes corr-X while authorizing bounded round 2 continuation inside wt-*
+        rep_r1, _ = handoff_mod.parse_handoff_envelope(
+            _valid_envelope(
+                intent="REPLY",
+                correlation_id="corr-wt-r1",
+                hop_count=2,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=1,
+                max_rounds=3,
+            ),
+            session_id="sess-wt-1",
+        )
+        rep_r1_prompt = handoff_mod.render_envelope_prompt(rep_r1)
+        assert "Correlation-ID corr-wt-r1 is CLOSED" in rep_r1_prompt
+        assert "workflow_round=2" in rep_r1_prompt
+        assert "fresh correlation_id" in rep_r1_prompt
+        assert "git push" in rep_r1_prompt
+        assert "HKLM" in rep_r1_prompt
+
+        # 4. REPLY at ceiling round 3/3 stops auto-iteration without minting round 4
+        rep_r3, _ = handoff_mod.parse_handoff_envelope(
+            _valid_envelope(
+                intent="REPLY",
+                correlation_id="corr-wt-r3",
+                hop_count=2,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=3,
+                max_rounds=3,
+            ),
+            session_id="sess-wt-1",
+        )
+        rep_r3_prompt = handoff_mod.render_envelope_prompt(rep_r3)
+        assert "ceiling reached (round 3/3)" in rep_r3_prompt
+        assert "do NOT mint round 4" in rep_r3_prompt
+
+    @pytest.mark.asyncio
+    async def test_handoff_reply_releases_goal_manager_pending_bridge_wait_barrier_and_closes_correlation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from hermes_cli import goals
+        from hermes_cli.bridge_correlations import (
+            list_open_bridge_correlations,
+            record_open_bridge_correlation,
+        )
+        from hermes_cli.goals import GoalManager
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        goals._DB_CACHE.clear()
+        app, _adapter, authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        profile_dir = Path(authority.persistence.scope.profile_dir)
+        try:
+            tok = set_hermes_home_override(str(profile_dir))
+            try:
+                mgr = GoalManager(session_id=desktop_sid, default_max_turns=10)
+                mgr.set("Deliver verified worktree remediation")
+                record_open_bridge_correlation(
+                    desktop_sid,
+                    "corr-bridge-e2e-1",
+                    hermes_home=profile_dir,
+                    target_node="agent4070",
+                    summary="Round 1 pytest review",
+                    safety_mode="worktree_auto_iterate",
+                    ttl_seconds=900,
+                )
+                d_wait = mgr.evaluate_after_turn("Dispatched corr-bridge-e2e-1.")
+                assert d_wait["verdict"] == "wait"
+                assert mgr.is_waiting() is True
+                assert mgr.state is not None
+                assert mgr.state.waiting_on_bridge_correlation == "corr-bridge-e2e-1"
+            finally:
+                reset_hermes_home_override(tok)
+
+            reply_payload = _valid_envelope(
+                idempotency_key="idem-bridge-reply-1",
+                correlation_id="corr-bridge-e2e-1",
+                intent="REPLY",
+                hop_count=2,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=1,
+                max_rounds=3,
+                commander_objective="Deliver verified worktree remediation",
+                scope_tier="BUGFIX_TRACK_B",
+                summary="Round 1 review: 1 blocker test failure",
+                body="Verdict: CHANGES_REQUESTED\nFix assertion in wt-* and re-run pytest.",
+            )
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=reply_payload,
+                    headers=_auth_headers(),
+                )
+                assert resp.status == 202
+                body = await resp.json()
+                assert body["ok"] is True
+                assert body["correlation_closed"] is True
+
+                # Correlation is closed in file store AND GoalManager wait barrier is lifted!
+                assert list_open_bridge_correlations(desktop_sid, hermes_home=profile_dir) == []
+                tok2 = set_hermes_home_override(str(profile_dir))
+                try:
+                    mgr_after = GoalManager(session_id=desktop_sid)
+                    assert mgr_after.state is not None
+                    assert mgr_after.state.waiting_on_bridge_correlation is None
+                    assert mgr_after.is_waiting() is False
+                finally:
+                    reset_hermes_home_override(tok2)
+
+                rows = list_session_admissions(_db(authority), session_id=desktop_sid, pending_only=False)
+                assert len(rows) == 1
+                admitted_text = rows[0]["payload"]["text"]
+                assert "Bounded auto-iterate REPLY" in admitted_text
+                assert "Correlation-ID corr-bridge-e2e-1 is CLOSED" in admitted_text
+                assert "workflow_round=2" in admitted_text
+
+                # Reusing closed corr-bridge-e2e-1 returns 409 correlation_closed
+                resp_reuse = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(
+                        idempotency_key="idem-bridge-reuse-2",
+                        correlation_id="corr-bridge-e2e-1",
+                        intent="REPLY",
+                        hop_count=3,
+                    ),
+                    headers=_auth_headers(),
+                )
+                assert resp_reuse.status == 409
+        finally:
+            goals._DB_CACHE.clear()
+            close_stores_under(tmp_path)

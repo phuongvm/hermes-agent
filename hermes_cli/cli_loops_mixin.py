@@ -723,7 +723,12 @@ class CLILoopsMixin:
             state = getattr(mgr, "state", None) if mgr is not None else None
             if state is None or state.status != "active":
                 return
-            if not (state.waiting_on_pid is not None or state.waiting_on_session is not None or state.waiting_until):
+            if not (
+                state.waiting_on_pid is not None
+                or state.waiting_on_session is not None
+                or getattr(state, "waiting_on_bridge_correlation", None) is not None
+                or state.waiting_until
+            ):
                 return  # not parked
             if mgr.is_waiting():
                 return  # barrier still holds (is_waiting() also applies the age cap)

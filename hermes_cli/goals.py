@@ -456,6 +456,7 @@ class GoalState:
     # resume/clear. Defaults empty so old state_meta rows load unchanged.
     waiting_on_pid: Optional[int] = None
     waiting_on_session: Optional[str] = None
+    waiting_on_bridge_correlation: Optional[str] = None
     waiting_until: float = 0.0
     # Live delegation batches when a timed WAIT was set because of them; the barrier lifts as soon
     # as that count drops (a batch returned), not only when the timer runs out.
@@ -490,6 +491,11 @@ class GoalState:
             subgoals=[str(s).strip() for s in raw_subgoals if str(s).strip()] if isinstance(raw_subgoals, list) else [],
             waiting_on_pid=(int(data["waiting_on_pid"]) if data.get("waiting_on_pid") else None),
             waiting_on_session=(str(data["waiting_on_session"]) if data.get("waiting_on_session") else None),
+            waiting_on_bridge_correlation=(
+                str(data["waiting_on_bridge_correlation"]).strip()
+                if data.get("waiting_on_bridge_correlation")
+                else None
+            ),
             waiting_reason=data.get("waiting_reason"),
             contract=GoalContract.from_dict(data.get("contract")),
             gates=[
@@ -513,6 +519,7 @@ class GoalState:
     def clear_wait(self) -> None:
         self.waiting_on_pid = None
         self.waiting_on_session = None
+        self.waiting_on_bridge_correlation = None
         self.waiting_until = 0.0
         self.waiting_on_delegations = 0
         self.waiting_reason = None
@@ -758,11 +765,56 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
         save_goal(new_session_id, state)
         # Archive the parent's row so it isn't double-counted as active.
         clear_goal(old_session_id)
+        try:
+            from hermes_cli.bridge_correlations import migrate_session_bridge_correlations
+
+            migrate_session_bridge_correlations(old_session_id, new_session_id)
+        except Exception as bridge_exc:
+            logger.debug("GoalManager: bridge correlation migration failed: %s", bridge_exc)
         logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
         return True
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("GoalManager: goal migration failed: %s", exc)
         return False
+
+
+def list_active_bridge_parked_goals() -> list[tuple[str, GoalState]]:
+    """Return `[(session_id, GoalState), ...]` for active goals parked on `waiting_on_bridge_correlation`."""
+    db = _get_session_db()
+    if db is None:
+        return []
+    out: list[tuple[str, GoalState]] = []
+    prefix = "goal:"
+    try:
+        entries = db.state_meta.list_prefix(prefix)
+    except Exception as exc:
+        logger.debug("GoalManager: list_prefix(goal:) failed: %s", exc)
+        return []
+    for entry in entries:
+        sid = entry.key[len(prefix):]
+        if not sid or not entry.value:
+            continue
+        try:
+            st = GoalState.from_json(entry.value)
+        except Exception:
+            continue
+        if st.status == "active" and st.waiting_on_bridge_correlation:
+            out.append((sid, st))
+    return out
+
+
+def store_has_parked_bridge_goal(db: Any) -> bool:
+    """Idle-gate helper: True when *db* holds an active goal parked on a bridge correlation."""
+    for entry in db.state_meta.list_prefix("goal:"):
+        if not entry.value:
+            continue
+        try:
+            st = GoalState.from_json(entry.value)
+        except Exception:
+            return True
+        if st.status == "active" and st.waiting_on_bridge_correlation:
+            return True
+    return False
 
 
 # ── Judge ─────────────────────────────────────────────────────────────
@@ -1189,6 +1241,10 @@ class GoalManager:
         gat = f", {len(s.gates)} gate{'s' if len(s.gates) != 1 else ''}" if s.gates else ""
         meta = f"{turns}{sub}{con}{gat}"
         if s.status == "active":
+            if s.waiting_on_bridge_correlation and (not s.waiting_until or time.time() < s.waiting_until):
+                rem = max(0, int(s.waiting_until - time.time())) if s.waiting_until else 0
+                wr = s.waiting_reason or f"bridge {s.waiting_on_bridge_correlation}"
+                return f"⏳ Goal (parked {rem}s on bridge {s.waiting_on_bridge_correlation} — {wr}, {meta}): {s.goal}"
             if s.waiting_on_session and _session_waiting(s.waiting_on_session):
                 return f"⏳ Goal (parked on {s.waiting_reason or f'session {s.waiting_on_session}'}, {meta}): {s.goal}"
             if s.waiting_on_pid and _pid_alive(s.waiting_on_pid):
@@ -1258,6 +1314,7 @@ class GoalManager:
         self._state.status = "paused"
         self._state.paused_reason = reason
         self._state.clear_wait()   # a wait barrier is meaningless once paused
+        self._dismiss_session_bridge_correlations("paused")
         return self._save()
 
     def resume(self, *, reset_budget: bool = True) -> Optional[GoalState]:
@@ -1266,6 +1323,7 @@ class GoalManager:
         self._state.status = "active"
         self._state.paused_reason = None
         self._state.clear_wait()   # resuming starts fresh
+        self._dismiss_session_bridge_correlations("resumed")
         if reset_budget:
             self._state.turns_used = 0
         return self._save()
@@ -1274,6 +1332,7 @@ class GoalManager:
         if self._state is None:
             return
         self._state.status = "cleared"
+        self._dismiss_session_bridge_correlations("cleared")
         self._save()
         self._state = None
 
@@ -1466,10 +1525,84 @@ class GoalManager:
             raise ValueError("seconds must be a positive integer")
         return self._park(reason, waiting_until=time.time() + seconds, waiting_on_delegations=max(0, int(on_delegations)))
 
-    def stop_waiting(self) -> bool:
-        """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
+    @staticmethod
+    def _format_bridge_wait_reason(corr_record: Mapping[str, Any]) -> str:
+        cid = str(corr_record.get("correlation_id") or "").strip()
+        node = str(corr_record.get("target_node") or "antigravity").strip()
+        summary = str(corr_record.get("summary") or "").strip()
+        tail = f" — {summary[:80]}" if summary else ""
+        return f"awaiting peer bridge REPLY for {cid} on {node}{tail}"
+
+    def _dismiss_session_bridge_correlations(self, reason: str) -> int:
+        try:
+            from hermes_cli.bridge_correlations import clear_session_bridge_correlations
+
+            return clear_session_bridge_correlations(self.session_id, reason=reason)
+        except Exception:
+            return 0
+
+    def wait_on_bridge_correlation(
+        self,
+        correlation_id: str,
+        *,
+        expires_at: Optional[float] = None,
+        ttl_seconds: int = 900,
+        reason: str = "",
+    ) -> GoalState:
+        """Park the goal loop on an open outbound bridge REQUEST correlation with bounded TTL."""
+        self._require_active()
+        clean_cid = str(correlation_id or "").strip()
+        if not clean_cid:
+            raise ValueError("correlation_id must be a non-empty string")
+        deadline = float(expires_at) if expires_at and expires_at > 0 else (time.time() + max(1, int(ttl_seconds)))
+        return self._park(
+            reason,
+            waiting_on_bridge_correlation=clean_cid,
+            waiting_until=deadline,
+        )
+
+    def release_bridge_correlation(self, correlation_id: str) -> bool:
+        """Lift a bridge WAIT barrier when its terminal REPLY/FYI is admitted (or re-anchor to next open REQUEST)."""
         s = self._state
-        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
+        clean_cid = str(correlation_id or "").strip()
+        if s is None or s.status != "active" or not clean_cid:
+            return False
+        if s.waiting_on_bridge_correlation != clean_cid:
+            return False
+        try:
+            from hermes_cli.bridge_correlations import list_open_bridge_correlations
+
+            remaining = [
+                c for c in list_open_bridge_correlations(self.session_id)
+                if str(c.get("correlation_id") or "") != clean_cid
+            ]
+        except Exception:
+            remaining = []
+        if remaining:
+            nxt = remaining[-1]
+            self.wait_on_bridge_correlation(
+                str(nxt["correlation_id"]),
+                expires_at=float(nxt.get("expires_at") or 0.0) or None,
+                reason=self._format_bridge_wait_reason(nxt),
+            )
+            return True
+        s.clear_wait()
+        self._save()
+        return True
+
+    def stop_waiting(self) -> bool:
+        """Clear any active wait barrier (pid / session / bridge / time). Returns True if one was cleared."""
+        s = self._state
+        if s is None:
+            return False
+        had_barrier = bool(
+            s.waiting_on_pid is not None
+            or s.waiting_on_session is not None
+            or s.waiting_on_bridge_correlation is not None
+            or s.waiting_until
+        )
+        dismissed = self._dismiss_session_bridge_correlations("unwait")
+        if not had_barrier and dismissed == 0:
             return False
         s.clear_wait()
         self._save()
@@ -1484,6 +1617,39 @@ class GoalManager:
         s = self._state
         if s is None:
             return False
+        if s.waiting_on_bridge_correlation is not None:
+            now = time.time()
+            not_expired = (not s.waiting_until) or (now < s.waiting_until)
+            open_corrs: list[dict[str, Any]] = []
+            if not_expired:
+                try:
+                    from hermes_cli.bridge_correlations import list_open_bridge_correlations
+
+                    open_corrs = list_open_bridge_correlations(self.session_id, now=now)
+                except Exception:
+                    open_corrs = []
+            still = not_expired and any(
+                str(c.get("correlation_id") or "") == s.waiting_on_bridge_correlation
+                for c in open_corrs
+            )
+            if not still:
+                if open_corrs:
+                    nxt = open_corrs[-1]
+                    self.wait_on_bridge_correlation(
+                        str(nxt["correlation_id"]),
+                        expires_at=float(nxt.get("expires_at") or 0.0) or None,
+                        reason=self._format_bridge_wait_reason(nxt),
+                    )
+                    return True
+                logger.info(
+                    "goal %s: bridge correlation barrier %s lifted/expired; resuming judging",
+                    self.session_id,
+                    s.waiting_on_bridge_correlation,
+                )
+                s.clear_wait()
+                self._save()
+                return False
+            return True
         if s.waiting_on_session is not None:
             still = _session_waiting(s.waiting_on_session)
         elif s.waiting_on_pid is not None:
@@ -1508,7 +1674,10 @@ class GoalManager:
     # --- the main entry point called after every turn -----------------
 
     def _waiting_decision(self, state: GoalState) -> dict[str, Any]:
-        if state.waiting_on_session is not None:
+        if state.waiting_on_bridge_correlation is not None:
+            rem = max(0, int(state.waiting_until - time.time())) if state.waiting_until else 0
+            tgt = f"bridge correlation {state.waiting_on_bridge_correlation} ({rem}s remaining)"
+        elif state.waiting_on_session is not None:
             tgt = f"session {state.waiting_on_session}"
         elif state.waiting_on_pid is not None:
             tgt = f"pid {state.waiting_on_pid}"
@@ -1579,6 +1748,34 @@ class GoalManager:
         # Step 2 of on_new_user_prompt_authorize_release() (affirmative release command) — S-01.
         if state.active_verification_receipt is not None:
             state.promote_with_receipt(gates_passed=True)
+
+        # Deterministic outbound bridge REQUEST barrier: when notify_antigravity.py received HTTP 202
+        # during this turn, park cleanly in WAIT (0 judge calls, 0 re-poke continuation turns) until
+        # POST /api/sessions/{id}/handoff admits the peer REPLY or the bounded TTL expires.
+        try:
+            from hermes_cli.bridge_correlations import list_open_bridge_correlations
+
+            open_bridge_corrs = list_open_bridge_correlations(self.session_id)
+        except Exception:
+            open_bridge_corrs = []
+        if open_bridge_corrs:
+            active_corr = open_bridge_corrs[-1]
+            corr_id = str(active_corr["correlation_id"])
+            exp_at = float(active_corr.get("expires_at") or (time.time() + 900.0))
+            wait_reason = self._format_bridge_wait_reason(active_corr)
+            self.wait_on_bridge_correlation(corr_id, expires_at=exp_at, reason=wait_reason)
+            state.last_verdict = "wait"
+            state.last_reason = wait_reason
+            self._save()
+            rem = max(0, int(exp_at - time.time()))
+            return _decision(
+                "active",
+                False,
+                None,
+                "wait",
+                wait_reason,
+                f"⏳ Goal parked — waiting on bridge correlation {corr_id} ({rem}s TTL): {wait_reason}",
+            )
 
         verdict, reason, parse_failed, wait_directive, transport_failed = judge_goal(
             state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
