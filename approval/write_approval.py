@@ -71,7 +71,7 @@ def _pending_path(subsystem: str, pending_id: str) -> Path:
 
 def _pending_files(subsystem: str) -> list:
     d = _pending_path(subsystem, "").parent
-    return list(d.glob("*.json")) if d.exists() else []
+    return [p for p in d.glob("*.json") if not p.name.startswith(".")] if d.exists() else []
 
 
 def stage_write(subsystem: str, payload: dict[str, Any], *, summary: str, origin: str) -> dict[str, Any]:
@@ -137,7 +137,7 @@ def pending_count(subsystem: str) -> int:
     if not d.exists():
         return 0
     with suppress(Exception):
-        return sum(1 for _ in d.glob("*.json"))
+        return sum(1 for p in d.glob("*.json") if not p.name.startswith("."))
     return 0
 
 

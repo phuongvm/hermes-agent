@@ -115,7 +115,13 @@ def _fuzzy_basename_items(root: str, path_part: str, prefix_tag: str) -> list[di
     # and the non-git fallback walk can burn the whole budget on one deep subtree.
     with contextlib.suppress(OSError):
         for entry in os.listdir(root):
-            if entry not in _FUZZY_FALLBACK_EXCLUDES:
+            if entry not in _FUZZY_FALLBACK_EXCLUDES and not (
+                os.name == "nt" and entry.split(".", 1)[0].rstrip(" ").upper() in {
+                    "CON", "PRN", "AUX", "NUL",
+                    *(f"COM{i}" for i in range(1, 10)),
+                    *(f"LPT{i}" for i in range(1, 10)),
+                }
+            ):
                 _consider(entry, entry, os.path.isdir(os.path.join(root, entry)))
     for rel in _list_repo_files(root):
         _consider(rel, os.path.basename(rel), False)
@@ -212,13 +218,26 @@ def _dir_listing_items(root: str, word: str, path_part: str, prefix_tag: str, is
             continue
         if prefix_tag and (prefix_tag == "folder") != is_dir:  # explicit `@folder:`/`@file:` skip the other kind
             continue
+        if local and os.name == "nt" and entry.split(".", 1)[0].rstrip(" ").upper() in {
+            "CON", "PRN", "AUX", "NUL",
+            *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10)),
+        }:
+            continue
         full = pth.join(search_dir, entry)
-        rel = pth.relpath(full, root).replace(os.sep, "/")
+        try:
+            rel = pth.relpath(full, root).replace(os.sep, "/")
+        except ValueError:
+            continue
         suffix = "/" if is_dir else ""
         if is_context:
             text = f"@{prefix_tag or ('folder' if is_dir else 'file')}:{rel}{suffix}"
         elif word.startswith("~"):
-            text = "~/" + pth.relpath(full, os.path.expanduser("~") if local else "~") + suffix
+            try:
+                home_rel = pth.relpath(full, os.path.expanduser("~") if local else "~").replace(os.sep, "/")
+            except ValueError:
+                continue
+            text = "~/" + home_rel + suffix
         else:
             text = ("./" if word.startswith("./") else "") + rel + suffix
         items.append(_item(text, "dir" if is_dir else "", entry + suffix))

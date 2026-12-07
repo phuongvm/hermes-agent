@@ -250,7 +250,7 @@ def _read_frontmatter_name(skill_md: Path) -> Optional[str]:
 
 def _normalize_categorized_skill_name(name: str) -> Optional[str]:
     """Return normalized POSIX relative skill path when safe, else ``None``."""
-    from tools.path_security import has_traversal_component, has_unsafe_path_chars
+    from utils.path_safety import has_traversal_component, has_unsafe_path_chars
 
     if not isinstance(name, str) or not name.strip() or has_unsafe_path_chars(name):
         return None
@@ -344,7 +344,7 @@ def _find_skill(name: str) -> Optional[dict[str, Any]]:
     resolves everywhere instead of failing with a misleading "not found in active
     profile" error when the two names diverge."""
     from agent.skill_utils import get_all_skills_dirs, provably_same_skill
-    from tools.path_security import has_traversal_component
+    from utils.path_safety import has_traversal_component
 
     if not isinstance(name, str) or not name.strip():
         return None

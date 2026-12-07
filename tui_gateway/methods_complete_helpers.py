@@ -6,6 +6,7 @@ method_ctx.bind_module), so they reference server.py globals bare.
 
 from __future__ import annotations
 
+import os
 import threading
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -17,8 +18,18 @@ _FUZZY_CACHE_MAX_FILES = 20000
 _FUZZY_FALLBACK_EXCLUDES = frozenset(
     {".git", ".hg", ".svn", ".next", ".cache", ".venv", "venv", "node_modules", "__pycache__",
      "dist", "build", "target", ".mypy_cache", ".pytest_cache", ".ruff_cache"})
+_WINDOWS_RESERVED_DEVICE_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
 _fuzzy_cache_lock = threading.Lock()
 _fuzzy_cache: dict[str, tuple[float, list[str]]] = {}
+
+
+def _is_windows_reserved_device_entry(name: str) -> bool:
+    if os.name != "nt" or not name:
+        return False
+    stem = name.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WINDOWS_RESERVED_DEVICE_STEMS
 
 
 def _git_repo_files(root: str):
@@ -45,8 +56,11 @@ def _git_repo_files(root: str):
     except (OSError, subprocess.TimeoutExpired):
         return
     for p in list_result.stdout.decode("utf-8", "replace").split("\0"):
-        if p:
-            rel = os.path.relpath(os.path.join(top, p), root).replace(os.sep, "/")
+        if p and not _is_windows_reserved_device_entry(os.path.basename(p)):
+            try:
+                rel = os.path.relpath(os.path.join(top, p), root).replace(os.sep, "/")
+            except ValueError:
+                continue
             if not rel.startswith("../"):
                 yield rel
 
@@ -56,9 +70,17 @@ def _walk_repo_files(root: str):
     (the ranker decides based on whether the query starts with `.`)."""
     try:
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = [d for d in dirnames if d not in _FUZZY_FALLBACK_EXCLUDES and not d.startswith(".")]
-            rel_dir = os.path.relpath(dirpath, root)
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in _FUZZY_FALLBACK_EXCLUDES and not d.startswith(".") and not _is_windows_reserved_device_entry(d)
+            ]
+            try:
+                rel_dir = os.path.relpath(dirpath, root)
+            except ValueError:
+                continue
             for f in filenames:
+                if _is_windows_reserved_device_entry(f):
+                    continue
                 yield (f if rel_dir == "." else f"{rel_dir}/{f}").replace(os.sep, "/")
     except OSError:
         return

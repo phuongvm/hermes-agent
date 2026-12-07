@@ -689,13 +689,28 @@ _auth_failure_warn_lock = threading.Lock()
 _auth_failure_warned: dict[str, tuple[int, float]] = {}
 
 
-def _usage_failure_log_level(slug: str, exc: BaseException, now_monotonic: float) -> int:
+def _sanitize_slot_label(identity_id: Optional[str]) -> str:
+    if not identity_id:
+        return ""
+    return "".join(ch if (ch.isalnum() or ch in "._:@-") else "_" for ch in str(identity_id).strip())[:64]
+
+
+def _usage_failure_log_level(
+    slug: str,
+    exc: BaseException,
+    now_monotonic: float,
+    *,
+    identity_id: Optional[str] = None,
+    read_only: bool = False,
+) -> int:
     if isinstance(exc, UsageCredentialUnavailable):
         return logging.DEBUG
     if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
         code = exc.response.status_code
         if code in (401, 403):
-            key = slug or "<configured>"
+            base_key = slug or "<configured>"
+            safe_slot = _sanitize_slot_label(identity_id)
+            key = f"{base_key}|{safe_slot}|{int(bool(read_only))}" if (safe_slot or read_only) else base_key
             with _auth_failure_warn_lock:
                 prev = _auth_failure_warned.get(key)
                 if prev is not None and prev[0] == code and (now_monotonic - prev[1]) < _AUTH_FAILURE_WARN_COOLDOWN_S:
@@ -738,15 +753,36 @@ def fetch_account_usage(
         # A pool in cooldown is an expected state, not a failure: every background refresh would
         # otherwise write a WARNING to agent.log/errors.log for the whole cooldown.
         if logger.hasHandlers():
-            logger.log(_usage_failure_log_level(slug, exc, _time.monotonic()),
-                       "Account usage fetch failed for provider %r: %s",
-                       slug or "<configured>", describe_fetch_error(exc))
+            lvl = _usage_failure_log_level(
+                slug, exc, _time.monotonic(), identity_id=identity_id, read_only=read_only
+            )
+            safe_slot = _sanitize_slot_label(identity_id)
+            if safe_slot or read_only:
+                logger.log(
+                    lvl,
+                    "Account usage fetch failed for provider %r (slot=%s, read_only=%s): %s",
+                    slug or "<configured>",
+                    safe_slot or "<default>",
+                    bool(read_only),
+                    describe_fetch_error(exc),
+                )
+            else:
+                logger.log(
+                    lvl,
+                    "Account usage fetch failed for provider %r: %s",
+                    slug or "<configured>",
+                    describe_fetch_error(exc),
+                )
         if on_error is not None:
             on_error(exc)
         return None
     if snapshot is not None:
+        base_key = slug or "<configured>"
+        safe_slot = _sanitize_slot_label(identity_id)
+        slot_key = f"{base_key}|{safe_slot}|{int(bool(read_only))}" if (safe_slot or read_only) else base_key
         with _auth_failure_warn_lock:
-            _auth_failure_warned.pop(slug or "<configured>", None)
+            _auth_failure_warned.pop(base_key, None)
+            _auth_failure_warned.pop(slot_key, None)
     # Every fetch (``/usage``, the per-turn ``session.usage``) keeps the picker's cache current.
     # A per-credential fetch is remembered under its account slot only; the provider-wide fetch
     # keeps both the legacy gauge slot and (when the fetcher identifies the account) that

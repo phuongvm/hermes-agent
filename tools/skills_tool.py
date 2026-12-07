@@ -607,7 +607,7 @@ def _find_archived_skill(
     14-digit UTC collision suffix ``<name>-YYYYMMDDHHMMSS``, then frontmatter ``name:``) so
     prefix lookalikes (``git`` vs ``git-helpers``) and support subdirectories never match."""
     from agent.skill_utils import TIER_LOCAL, iter_skill_index_files
-    from tools.path_security import validate_within_dir
+    from utils.path_safety import validate_within_dir
     from tools.skill_usage import _archive_dir, read_skill_name
 
     if skill_lookup_path_error(name):

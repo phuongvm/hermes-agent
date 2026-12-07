@@ -437,7 +437,7 @@ def _find_canonical_skill_matches(name: str) -> list[Path]:
     """
     if not isinstance(name, str) or not name.strip():
         return []
-    from tools.path_security import has_traversal_component
+    from utils.path_safety import has_traversal_component
     if has_traversal_component(name) or has_traversal_component(name.replace("\\", "/")) or Path(name).is_absolute():
         return []
 
