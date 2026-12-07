@@ -96,6 +96,7 @@ def record_open_bridge_correlation(
     safety_mode: str = "read_only_default",
     workflow_round: int = 1,
     max_rounds: int = 3,
+    commander_objective: str | None = None,
     scope_tier: str | None = None,
     ttl_seconds: int = DEFAULT_BRIDGE_CORRELATION_TTL_S,
     now: float | None = None,
@@ -121,6 +122,7 @@ def record_open_bridge_correlation(
         "safety_mode": safety_mode,
         "workflow_round": int(workflow_round),
         "max_rounds": int(max_rounds),
+        "commander_objective": commander_objective,
         "scope_tier": scope_tier,
         "opened_at": ts,
         "ttl_seconds": eff_ttl,
@@ -199,6 +201,33 @@ def list_open_bridge_correlations(
 
     open_items.sort(key=lambda r: float(r.get("opened_at") or 0.0))
     return open_items
+
+
+def get_bridge_correlation_for_sessions(
+    session_ids: Iterable[str],
+    correlation_id: str,
+    *,
+    hermes_home: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Return retained outbound REQUEST correlation record (`open` or `closed`) for deterministic REPLY inheritance."""
+    clean_cid = (correlation_id or "").strip()
+    if not clean_cid:
+        return None
+    seen: set[str] = set()
+    for raw_sid in session_ids:
+        sid = (raw_sid or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        doc = _read_doc(bridge_correlation_file(sid, hermes_home=hermes_home))
+        if not doc:
+            continue
+        raw_corrs = doc.get("correlations")
+        if isinstance(raw_corrs, Mapping):
+            entry = raw_corrs.get(clean_cid)
+            if isinstance(entry, Mapping):
+                return dict(entry)
+    return None
 
 
 def resolve_bridge_correlation(

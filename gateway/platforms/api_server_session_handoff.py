@@ -18,7 +18,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -530,6 +530,31 @@ def _quote_cli_arg(value: str) -> str:
     return shlex.quote(cleaned)
 
 
+def _build_continuation_flags(
+    env: HandoffEnvelope,
+    *,
+    secrets: Iterable[str],
+    workflow_round: int | None = None,
+) -> str:
+    eff_round = env.workflow_round if workflow_round is None else workflow_round
+    parts: list[str] = []
+    if (
+        env.safety_mode != DEFAULT_SAFETY_MODE
+        or eff_round != DEFAULT_WORKFLOW_ROUND
+        or env.max_rounds != DEFAULT_MAX_ROUNDS
+    ):
+        parts.append(
+            f"--safety-mode {_quote_cli_arg(env.safety_mode)} "
+            f"--workflow-round {eff_round} --max-rounds {env.max_rounds}"
+        )
+    if env.commander_objective:
+        safe_obj = scrub_secrets(env.commander_objective, secrets)
+        parts.append(f"--commander-objective {_quote_cli_arg(safe_obj)}")
+    if env.scope_tier:
+        parts.append(f"--scope-tier {_quote_cli_arg(env.scope_tier)}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
 def _build_hermes_reply_cmd(
     *,
     node: str,
@@ -537,12 +562,72 @@ def _build_hermes_reply_cmd(
     session_id: str | None,
     correlation_id: str,
     next_hop: int,
+    continuation_flags: str = "",
 ) -> str:
     session_arg = f" --session {_quote_cli_arg(session_id)}" if session_id else ""
     return (
         f"hermes_control.py --node {_quote_cli_arg(node)} handoff --from-surface hermes "
         f"--profile {_quote_cli_arg(profile)}{session_arg} --intent REPLY "
-        f"--correlation-id {_quote_cli_arg(correlation_id)} --hop {next_hop}"
+        f"--correlation-id {_quote_cli_arg(correlation_id)} --hop {next_hop}{continuation_flags}"
+    )
+
+
+def _build_agy_reply_cmd(
+    *,
+    target_node: str,
+    target_session: str | None,
+    from_profile: str,
+    from_session: str | None,
+    correlation_id: str,
+    next_hop: int,
+    continuation_flags: str = "",
+) -> str:
+    ts_arg = f" --target-session {_quote_cli_arg(target_session)}" if target_session else ""
+    fp_arg = (
+        f" --from-profile {_quote_cli_arg(from_profile)}"
+        if from_profile and from_profile != "default"
+        else ""
+    )
+    fs_arg = f" --from-session {_quote_cli_arg(from_session)}" if from_session else ""
+    return (
+        f"notify_antigravity.py --target-node {_quote_cli_arg(target_node)}{ts_arg}"
+        f"{fp_arg}{fs_arg} --intent REPLY --correlation-id {_quote_cli_arg(correlation_id)} "
+        f"--hop {next_hop}{continuation_flags}"
+    )
+
+
+def _build_next_request_cmd(
+    env: HandoffEnvelope,
+    *,
+    next_round: int,
+    secrets: Iterable[str],
+) -> str:
+    safe_node = scrub_secrets(env.sender.node, secrets)
+    safe_sender_session = (
+        scrub_secrets(env.sender.session_id, secrets) if env.sender.session_id else None
+    )
+    cont_flags = _build_continuation_flags(env, secrets=secrets, workflow_round=next_round)
+    if env.sender.surface == "hermes":
+        safe_prof = scrub_secrets(env.sender.profile, secrets)
+        sess_arg = f" --session {_quote_cli_arg(safe_sender_session)}" if safe_sender_session else ""
+        return (
+            f"hermes_control.py --node {_quote_cli_arg(safe_node)} handoff --from-surface hermes "
+            f"--profile {_quote_cli_arg(safe_prof)}{sess_arg} --intent REQUEST --hop 1{cont_flags}"
+        )
+    ts_arg = f" --target-session {_quote_cli_arg(safe_sender_session)}" if safe_sender_session else ""
+    safe_target_prof = scrub_secrets(env.target.profile, secrets)
+    fp_arg = (
+        f" --from-profile {_quote_cli_arg(safe_target_prof)}"
+        if safe_target_prof and safe_target_prof != "default"
+        else ""
+    )
+    safe_target_sess = (
+        scrub_secrets(env.target.session_id, secrets) if env.target.session_id else None
+    )
+    fs_arg = f" --from-session {_quote_cli_arg(safe_target_sess)}" if safe_target_sess else ""
+    return (
+        f"notify_antigravity.py --target-node {_quote_cli_arg(safe_node)}{ts_arg}"
+        f"{fp_arg}{fs_arg} --intent REQUEST --hop 1{cont_flags}"
     )
 
 
@@ -606,6 +691,7 @@ def render_envelope_prompt(env: HandoffEnvelope, *, secrets: Iterable[str] = ())
             if is_worktree_mode
             else "stay read-only/advisory unless your local user has authorized writes/installs/commits."
         )
+        cont_flags = _build_continuation_flags(env, secrets=secrets)
         if is_hermes_sender:
             reply_cmd = _build_hermes_reply_cmd(
                 node=safe_node,
@@ -613,6 +699,7 @@ def render_envelope_prompt(env: HandoffEnvelope, *, secrets: Iterable[str] = ())
                 session_id=safe_sender_session,
                 correlation_id=scrub_secrets(env.correlation_id, secrets),
                 next_hop=next_hop,
+                continuation_flags=cont_flags,
             )
             directive = (
                 f"Agent turn reply expected (intent=REQUEST, delivery_mode=agent_turn) -> process this "
@@ -621,15 +708,31 @@ def render_envelope_prompt(env: HandoffEnvelope, *, secrets: Iterable[str] = ())
                 f"operator session via `{reply_cmd}` once processed; {safety_tail}{axis_zero_clause}"
             )
         else:
+            safe_target_prof = scrub_secrets(env.target.profile, secrets)
+            safe_target_sess = (
+                scrub_secrets(env.target.session_id, secrets) if env.target.session_id else None
+            )
+            reply_cmd = _build_agy_reply_cmd(
+                target_node=safe_node,
+                target_session=safe_sender_session,
+                from_profile=safe_target_prof,
+                from_session=safe_target_sess,
+                correlation_id=scrub_secrets(env.correlation_id, secrets),
+                next_hop=next_hop,
+                continuation_flags=cont_flags,
+            )
             directive = (
                 f"Agent turn reply expected (intent=REQUEST, delivery_mode=agent_turn) -> process this "
                 f"cross-agent task and send REPLY (delivery_mode=agent_turn) with "
                 f"correlation_id={env.correlation_id}, hop_count={next_hop} back to the calling agent "
-                f"across the bridge once processed; {safety_tail}{axis_zero_clause}"
+                f"across the bridge via `{reply_cmd}` once processed; {safety_tail}{axis_zero_clause}"
             )
     elif env.intent == "REPLY" and is_worktree_mode:
         if env.workflow_round < env.max_rounds:
             next_round = env.workflow_round + 1
+            next_req_cmd = _build_next_request_cmd(
+                env, next_round=next_round, secrets=secrets
+            )
             directive = (
                 f"Bounded auto-iterate REPLY (intent=REPLY, delivery_mode=agent_turn, round {env.workflow_round}/{env.max_rounds}) -> "
                 f"Correlation-ID {env.correlation_id} is CLOSED (do NOT reply on or reuse correlation_id={env.correlation_id}). "
@@ -637,9 +740,9 @@ def render_envelope_prompt(env: HandoffEnvelope, *, secrets: Iterable[str] = ())
                 f"within the anchored objective and O:/workspaces/.worktrees/wt-*, autonomously remediate and re-verify "
                 f"inside the isolated worktree without waiting for local user 'proceed', then mint a NEW REQUEST with a "
                 f"fresh correlation_id, hop_count=1, safety_mode={env.safety_mode}, and workflow_round={next_round} "
-                f"(max_rounds={env.max_rounds}). STOP and report to your local user ONLY when: (1) verdict is APPROVED "
-                f"and requested scope is complete, (2) REJECTED: SCOPE_DRIFT is raised, or (3) hitting an authority "
-                f"boundary (git push, HKLM/secrets/infra, live service cutover/deploy)."
+                f"(max_rounds={env.max_rounds}) via `{next_req_cmd}`. STOP and report to your local user ONLY when: "
+                f"(1) verdict is APPROVED and requested scope is complete, (2) REJECTED: SCOPE_DRIFT is raised, or "
+                f"(3) hitting an authority boundary (git push, HKLM/secrets/infra, live service cutover/deploy)."
             )
         else:
             directive = (
@@ -1386,6 +1489,66 @@ def _release_pending_bridge_wait_barrier(
     return released_any
 
 
+def _inherit_outbound_bridge_correlation_context(
+    authority: Any,
+    *,
+    session_id: str,
+    owner_id: str,
+    env: HandoffEnvelope,
+) -> HandoffEnvelope:
+    """ deterministically inherit outbound REQUEST context onto bare REPLY envelopes across replays."""
+    if env.intent != "REPLY" or authority is None:
+        return env
+    store, _holder = _authority_store_and_holder(authority)
+    profile_dir = getattr(getattr(store, "scope", None), "profile_dir", None)
+    from hermes_cli.bridge_correlations import get_bridge_correlation_for_sessions
+    from hermes_constants import get_hermes_home
+
+    eff_home = Path(profile_dir) if profile_dir is not None else Path(get_hermes_home())
+    candidates: list[str] = [owner_id, session_id]
+    if store is not None:
+        with suppress(Exception):
+            tip_sid = store.lineage.tip(owner_id)
+            if tip_sid:
+                candidates.append(str(tip_sid))
+    dedup_sids = list(dict.fromkeys(s for s in candidates if s))
+    orig = get_bridge_correlation_for_sessions(
+        dedup_sids,
+        env.correlation_id,
+        hermes_home=eff_home,
+    )
+    if orig is None:
+        return env
+
+    inh_sm = env.safety_mode
+    rec_sm = str(orig.get("safety_mode") or "").strip()
+    if inh_sm == DEFAULT_SAFETY_MODE and rec_sm in WORKTREE_WRITE_SAFETY_MODES:
+        inh_sm = rec_sm
+    inh_round = env.workflow_round
+    rec_round = orig.get("workflow_round")
+    if inh_round == DEFAULT_WORKFLOW_ROUND and isinstance(rec_round, int) and rec_round >= 1:
+        inh_round = rec_round
+    inh_max = env.max_rounds
+    rec_max = orig.get("max_rounds")
+    if inh_max == DEFAULT_MAX_ROUNDS and isinstance(rec_max, int) and 1 <= rec_max <= HARD_MAX_ROUNDS:
+        inh_max = rec_max
+    inh_obj = env.commander_objective or (
+        str(orig.get("commander_objective") or "").strip() or None
+    )
+    inh_tier = env.scope_tier
+    rec_tier = str(orig.get("scope_tier") or "").strip()
+    if inh_tier is None and rec_tier in ALLOWED_SCOPE_TIERS:
+        inh_tier = rec_tier
+    return replace(
+        env,
+        safety_mode=inh_sm,
+        workflow_round=inh_round,
+        max_rounds=inh_max,
+        commander_objective=inh_obj,
+        scope_tier=inh_tier,
+    )
+
+
 async def _admit_validated_handoff(
     authority: Any,
     *,
@@ -1402,6 +1565,15 @@ async def _admit_validated_handoff(
         request_id,
     )
     owner_id = eligibility.owner_id
+    if env.intent == "REPLY":
+        with suppress(Exception):
+            env = await asyncio.to_thread(
+                _inherit_outbound_bridge_correlation_context,
+                authority,
+                session_id=session_id,
+                owner_id=owner_id,
+                env=env,
+            )
     rendered_text = render_envelope_prompt(env, secrets=secrets)
     profile_id = str(getattr(authority, "profile_id", "default"))
     actor = SessionActor(

@@ -32,7 +32,7 @@ class TestHermesSurfacePromptRendering:
             "From: Phuong / Antigravity (agent4070) (antigravity:agent4070, session=af6ff0ac-1d63-460a-b633-228ca68bb5a4)\n"
             "To: hermes:asus-vb (profile=default, session=sess-agy-target)\n"
             "Safety-Mode: read_only_default — Stay read-only/advisory by default; pause for explicit local user authorization before modifying files, installing packages, writing databases, or committing.\n"
-            "Directive: Agent turn reply expected (intent=REQUEST, delivery_mode=agent_turn) -> process this cross-agent task and send REPLY (delivery_mode=agent_turn) with correlation_id=corr-handoff-001, hop_count=2 back to the calling agent across the bridge once processed; stay read-only/advisory unless your local user has authorized writes/installs/commits.\n"
+            "Directive: Agent turn reply expected (intent=REQUEST, delivery_mode=agent_turn) -> process this cross-agent task and send REPLY (delivery_mode=agent_turn) with correlation_id=corr-handoff-001, hop_count=2 back to the calling agent across the bridge via `notify_antigravity.py --target-node agent4070 --target-session af6ff0ac-1d63-460a-b633-228ca68bb5a4 --from-session sess-agy-target --intent REPLY --correlation-id corr-handoff-001 --hop 2` once processed; stay read-only/advisory unless your local user has authorized writes/installs/commits.\n"
             "Summary: Verify IRIS migration readiness\n"
             "\n"
             "Please inspect current IRIS schema state read-only."
@@ -498,6 +498,160 @@ class TestHermesSurfacePromptRendering:
                     headers=_auth_headers(),
                 )
                 assert resp_reuse.status == 409
+        finally:
+            goals._DB_CACHE.clear()
+            close_stores_under(tmp_path)
+
+    def test_agy_to_hermes_request_and_reply_render_exact_notify_antigravity_cli_with_shell_quoting(
+        self,
+    ) -> None:
+        secret = "agy-to-hermes-secret-8181"
+        req_env, _ = handoff_mod.parse_handoff_envelope(
+            _valid_envelope(
+                intent="REQUEST",
+                correlation_id="corr; id",
+                hop_count=1,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=2,
+                max_rounds=3,
+                commander_objective=f"Verify symmetry ({secret})",
+                scope_tier="BUGFIX_TRACK_B",
+                **{
+                    "from": {
+                        "surface": "antigravity",
+                        "node": "agent4070",
+                        "session_id": "af6ff0ac-1d63-460a-b633-228ca68bb5a4",
+                        "author_label": "Phuong / Antigravity (agent4070)",
+                    },
+                    "to": {
+                        "surface": "hermes",
+                        "node": "agent4070",
+                        "profile": "coder",
+                        "session_id": "sess-coder-55",
+                    },
+                },
+            ),
+            session_id="sess-coder-55",
+            secrets=(secret,),
+        )
+        rendered_req = handoff_mod.render_envelope_prompt(req_env, secrets=(secret,))
+        assert secret not in rendered_req
+        assert (
+            "notify_antigravity.py --target-node agent4070 "
+            "--target-session af6ff0ac-1d63-460a-b633-228ca68bb5a4 "
+            "--from-profile coder --from-session sess-coder-55 "
+            "--intent REPLY --correlation-id 'corr; id' --hop 2 "
+            "--safety-mode worktree_auto_iterate --workflow-round 2 --max-rounds 3 "
+            "--commander-objective 'Verify symmetry (<REDACTED_TOKEN>)' "
+            "--scope-tier BUGFIX_TRACK_B"
+        ) in rendered_req
+
+        rep_env, _ = handoff_mod.parse_handoff_envelope(
+            _valid_envelope(
+                intent="REPLY",
+                correlation_id="corr-r1-closed",
+                hop_count=2,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=1,
+                max_rounds=3,
+                commander_objective="Verify symmetry",
+                scope_tier="BUGFIX_TRACK_B",
+                **{
+                    "from": {
+                        "surface": "antigravity",
+                        "node": "agent4070",
+                        "session_id": "af6ff0ac-1d63-460a-b633-228ca68bb5a4",
+                        "author_label": "Phuong / Antigravity (agent4070)",
+                    },
+                    "to": {
+                        "surface": "hermes",
+                        "node": "agent4070",
+                        "profile": "coder",
+                        "session_id": "sess-coder-55",
+                    },
+                },
+            ),
+            session_id="sess-coder-55",
+        )
+        rendered_rep = handoff_mod.render_envelope_prompt(rep_env)
+        assert (
+            "notify_antigravity.py --target-node agent4070 "
+            "--target-session af6ff0ac-1d63-460a-b633-228ca68bb5a4 "
+            "--from-profile coder --from-session sess-coder-55 "
+            "--intent REQUEST --hop 1 --safety-mode worktree_auto_iterate "
+            "--workflow-round 2 --max-rounds 3 "
+            "--commander-objective 'Verify symmetry' --scope-tier BUGFIX_TRACK_B"
+        ) in rendered_rep
+
+    @pytest.mark.asyncio
+    async def test_handoff_bare_reply_inherits_open_outbound_bridge_correlation_context_and_replays_deterministically(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from hermes_cli import goals
+        from hermes_cli.bridge_correlations import record_open_bridge_correlation
+
+        goals._DB_CACHE.clear()
+        app, _adapter, authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        profile_dir = Path(authority.persistence.scope.profile_dir)
+        try:
+            record_open_bridge_correlation(
+                desktop_sid,
+                "corr-inh-h2a-1",
+                hermes_home=profile_dir,
+                target_node="agent4070",
+                target_session="af6ff0ac-1d63-460a-b633-228ca68bb5a4",
+                summary="Round 2 review",
+                safety_mode="worktree_auto_iterate",
+                workflow_round=2,
+                max_rounds=3,
+                commander_objective="Lock 100% bidirectional symmetry",
+                scope_tier="BUGFIX_TRACK_B",
+                ttl_seconds=900,
+            )
+
+            # Antigravity sends a BARE REPLY (default read_only_default, omitting rounds/objective/scope_tier)
+            bare_reply = _valid_envelope(
+                idempotency_key="idem-bare-reply-inh-1",
+                correlation_id="corr-inh-h2a-1",
+                intent="REPLY",
+                hop_count=2,
+                safety_mode="read_only_default",
+                summary="Round 2 review: 1 blocker remaining",
+                body="Verdict: CHANGES_REQUESTED\nFix edge case in wt-*.",
+            )
+            async with TestClient(TestServer(app)) as client:
+                r1 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=bare_reply,
+                    headers=_auth_headers(),
+                )
+                assert r1.status == 202
+                b1 = await r1.json()
+                assert b1["ok"] is True
+                assert b1["replayed"] is False
+
+                rows = list_session_admissions(_db(authority), session_id=desktop_sid, pending_only=False)
+                assert len(rows) == 1
+                admitted_text = rows[0]["payload"]["text"]
+                assert "Safety-Mode: worktree_auto_iterate [Round 2/3]" in admitted_text
+                assert "Bounded auto-iterate REPLY (intent=REPLY, delivery_mode=agent_turn, round 2/3)" in admitted_text
+                assert "workflow_round=3" in admitted_text
+                assert "Original-Commander-Objective: Lock 100% bidirectional symmetry" in admitted_text
+                assert "Approved-Scope-Tier: BUGFIX_TRACK_B" in admitted_text
+
+                # Exact idempotency_key replay AFTER correlation was closed still replays 202 deterministically!
+                r2 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=bare_reply,
+                    headers=_auth_headers(),
+                )
+                assert r2.status == 202
+                b2 = await r2.json()
+                assert b2["ok"] is True
+                assert b2["replayed"] is True
+                assert b2["admission_id"] == b1["admission_id"]
         finally:
             goals._DB_CACHE.clear()
             close_stores_under(tmp_path)
