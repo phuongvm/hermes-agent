@@ -106,7 +106,6 @@ def _normalize_role(r: Optional[str]) -> str:
         return "leaf"
     return r_norm
 
-DEFAULT_MAX_ITERATIONS = 250
 # One delegated slice is bounded to 30 minutes; longer requests fail preflight.
 from tools.sliced_delegation import MAX_SLICE_TIMEOUT_S, validate_slice_timeout
 
@@ -703,7 +702,7 @@ def delegate_task(
         )
 
     cfg = delegate_tool_config._load_config()
-    default_max_iter = cfg.get("max_iterations", DEFAULT_MAX_ITERATIONS)
+    default_max_iter = delegate_tool_config._get_max_iterations()
     # Caller-supplied max_iterations is ignored: the config value is authoritative
     # so budgets stay predictable (kwarg kept for internal callers/tests).
     if max_iterations is not None and max_iterations != default_max_iter:

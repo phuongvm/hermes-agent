@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 from agent.compression_marker import elide
 from agent.delegation_context import _ResumeIntent, native_task_intent, revoke_task_intent, stop_child_task_intent
 from agent.interrupt_compat import request_hard_interrupt
+from agent.session_activity import format_iteration_progress
 from dataclasses import dataclass, field
 from pathlib import Path
 from tools import file_state
@@ -421,9 +422,10 @@ class _Heartbeat:
                 self.settled.set()
                 return False
             if child_tool:
-                desc = f"delegate_task: subagent running {child_tool} (iteration {child_iter}/{child_max})"
+                desc = f"delegate_task: subagent running {child_tool} ({format_iteration_progress(child_iter, child_max)})"
             elif child_summary.get("last_activity_desc", ""):
-                desc = f"delegate_task: subagent {child_summary.get('last_activity_desc', '')} (iteration {child_iter}/{child_max})"
+                desc = (f"delegate_task: subagent {child_summary.get('last_activity_desc', '')} "
+                        f"({format_iteration_progress(child_iter, child_max)})")
         except Exception:
             pass
         if self._subagent_hb is not None:
