@@ -91,7 +91,50 @@ def _push_slow(params, is_change, error_diag):
                               "diagnostics": [] if is_change else error_diag}})
 
 
-_PUSH_HANDLERS = {"by_content": _push_by_content, "slow_push": _push_slow}
+_PULL_ONLY_DOCS: dict[str, str] = {}
+_PULL_ONLY_ANSWERED: set[str] = set()
+_PULL_ONLY_CANCEL_REMAINING: list[int] = []
+
+
+def _record_pull_only_doc(params, is_change, _error_diag):
+    """``pull_only``: mirror synced document bytes without emitting ``publishDiagnostics`` (Astral ``ty``)."""
+    td = params.get("textDocument") or {}
+    uri = td.get("uri", "")
+    _PULL_ONLY_DOCS[uri] = (params.get("contentChanges") or [{}])[-1].get("text", "") if is_change else td.get("text", "")
+
+
+def _pull_only(msg: dict) -> bool:
+    """``pull_only``: handle ``textDocument/diagnostic`` with optional cancel, cold-index delay, or unchanged reply."""
+    if msg.get("method") != "textDocument/diagnostic":
+        return False
+    if not _PULL_ONLY_CANCEL_REMAINING:
+        _PULL_ONLY_CANCEL_REMAINING.append(int(os.environ.get("MOCK_LSP_SERVER_CANCEL_COUNT", "0")))
+    if _PULL_ONLY_CANCEL_REMAINING[0] > 0:
+        _PULL_ONLY_CANCEL_REMAINING[0] -= 1
+        write_message({"jsonrpc": "2.0", "id": msg["id"], "error": {
+            "code": -32802, "message": "diagnostic snapshot cancelled by workspace indexing",
+            "data": {"retriggerRequest": True},
+        }})
+        return True
+    delay = float(os.environ.get("MOCK_LSP_PULL_DELAY", "0"))
+    if delay > 0:
+        # health: allow HX013 -- models cold workspace indexing before pull answers
+        time.sleep(delay)
+    uri = ((msg.get("params") or {}).get("textDocument") or {}).get("uri", "")
+    if os.environ.get("MOCK_LSP_PULL_UNCHANGED") == "1" and uri in _PULL_ONLY_ANSWERED:
+        write_message({"jsonrpc": "2.0", "id": msg["id"], "result": {"kind": "unchanged", "resultId": "r1"}})
+        return True
+    _PULL_ONLY_ANSWERED.add(uri)
+    items = [{
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+        "severity": 1, "code": "MOCK001", "source": "mock-ty",
+        "message": "synthetic pull diagnostic from mock-ty",
+    }] if "bad" in _PULL_ONLY_DOCS.get(uri, "") else []
+    write_message({"jsonrpc": "2.0", "id": msg["id"], "result": {"kind": "full", "items": items}})
+    return True
+
+
+_PUSH_HANDLERS = {"by_content": _push_by_content, "pull_only": _record_pull_only_doc, "slow_push": _push_slow}
 _IGNORED_NOTIFICATIONS = {"initialized", "workspace/didChangeConfiguration", "workspace/didChangeWatchedFiles"}
 
 
@@ -106,6 +149,9 @@ def _late_pull(msg: dict) -> bool:
         fh.write(f"{cancelled}\n")
     write_message({"jsonrpc": "2.0", "id": cancelled, "result": {"kind": "full", "items": [{"late": True}]}})
     return True
+
+
+_SCRIPT_HANDLERS = {"late_pull": _late_pull, "pull_only": _pull_only}
 
 
 def read_message():
@@ -304,7 +350,7 @@ def main():
             }})
             continue
 
-        if script == "late_pull" and _late_pull(msg):
+        if script in _SCRIPT_HANDLERS and _SCRIPT_HANDLERS[script](msg):
             continue
 
         if msg.get("method") == "textDocument/diagnostic":

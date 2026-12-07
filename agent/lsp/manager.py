@@ -371,7 +371,13 @@ class LSPService:
             return self._wait_timeout
         with self._state_lock:
             client = self._clients.get(self._live_key(srv, key[1]))
-        return self._wait_timeout if client is not None and client.is_running else self._warmup_timeout
+        root_norm = os.path.normcase(os.path.abspath(key[1]))
+        warm = (
+            client is not None
+            and client.is_running
+            and any(os.path.normcase(os.path.abspath(f)) == root_norm for f in client.workspace_folders)
+        )
+        return self._wait_timeout if warm else self._warmup_timeout
 
     def snapshot_baseline(self, file_path: str) -> None:
         """Snapshot current diagnostics for ``file_path`` as the delta baseline (call BEFORE a write).

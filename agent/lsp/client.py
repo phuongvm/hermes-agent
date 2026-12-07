@@ -23,8 +23,8 @@ from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.process_identity import own_process_groups, register_child, release_process_group_once_empty
 
 from agent.lsp.protocol import (
-    ERROR_CONTENT_MODIFIED, ERROR_METHOD_NOT_FOUND, LSPProtocolError, LSPRequestError, classify_message,
-    encode_message, make_error_response, make_notification, make_request, make_response, read_message,
+    ERROR_CONTENT_MODIFIED, ERROR_METHOD_NOT_FOUND, ERROR_SERVER_CANCELLED, LSPProtocolError, LSPRequestError,
+    classify_message, encode_message, make_error_response, make_notification, make_request, make_response, read_message,
 )
 from agent.lsp.workspace import resolve_spawn_cwd
 
@@ -527,14 +527,27 @@ class LSPClient:
             pass
 
     async def _send_request_with_retry(self, method: str, params: Any, *, timeout: float) -> Any:
-        """Send a request, retrying ``ContentModified`` (-32801) with backoff; other errors propagate."""
+        """Send a request, retrying transient ``ContentModified`` (-32801) and ``ServerCancelled`` (-32802,
+        unless ``retriggerRequest`` is explicitly false) within ``timeout``; other errors propagate."""
+        now = asyncio.get_running_loop().time
+        deadline = now() + timeout
         for attempt in range(MAX_CONTENT_MODIFIED_RETRIES + 1):
+            remaining = deadline - now()
+            if remaining <= 0:
+                raise TimeoutError()
             try:
-                return await asyncio.wait_for(self._send_request(method, params), timeout=timeout)
+                return await asyncio.wait_for(self._send_request(method, params), timeout=remaining)
             except LSPRequestError as e:
-                if e.code != ERROR_CONTENT_MODIFIED or attempt >= MAX_CONTENT_MODIFIED_RETRIES:
+                retryable = e.code == ERROR_CONTENT_MODIFIED or (
+                    e.code == ERROR_SERVER_CANCELLED
+                    and not (isinstance(e.data, dict) and e.data.get("retriggerRequest") is False)
+                )
+                if not retryable or attempt >= MAX_CONTENT_MODIFIED_RETRIES:
                     raise
-                await asyncio.sleep(RETRY_BASE_DELAY * (2 ** attempt))
+                delay = min(RETRY_BASE_DELAY * (2 ** attempt), deadline - now())
+                if delay <= 0:
+                    raise TimeoutError()
+                await asyncio.sleep(delay)
 
     async def _send_notification(self, method: str, params: Any) -> None:
         self._require_open(method)
@@ -704,7 +717,7 @@ class LSPClient:
 
     # ---- diagnostics: pull + wait ----
 
-    async def _pull_document_diagnostics(self, path: str) -> None:
+    async def _pull_document_diagnostics(self, path: str, *, timeout: float = DIAGNOSTICS_REQUEST_TIMEOUT) -> None:
         """Send ``textDocument/diagnostic`` for one file into the pull store.  Results are tagged with the
         version captured at send time, so a didChange racing past the request makes them stale
         automatically.  Silently no-ops on errors (server may not support pull)."""
@@ -714,7 +727,7 @@ class LSPClient:
         try:
             result = await self._send_request_with_retry(
                 "textDocument/diagnostic", {"textDocument": {"uri": file_uri(abs_path)}},
-                timeout=DIAGNOSTICS_REQUEST_TIMEOUT,
+                timeout=timeout,
             )
         except (TimeoutError, LSPRequestError, LSPProtocolError) as e:
             if isinstance(e, LSPRequestError) and e.code == ERROR_METHOD_NOT_FOUND:
@@ -729,11 +742,17 @@ class LSPClient:
             # Related docs get the same send-anchored tagging: fresh only if unchanged since.
             reports += [(uri_to_path(uri), sub, None) for uri, sub in related.items()]
         for doc_path, report, tag in reports:
-            items = report.get("items") if isinstance(report, dict) else None
+            if not isinstance(report, dict):
+                continue
+            items = report.get("items")
             if isinstance(items, list):
                 d = self._docs.setdefault(doc_path, _DocState(version=-1))
                 d.pull = items
                 d.pull_version = d.version if tag is None else tag
+            elif report.get("kind") == "unchanged":
+                d = self._docs.get(doc_path)
+                if d is not None and d.pull_version >= 0:
+                    d.pull_version = d.version if tag is None else tag
 
     async def wait_for_diagnostics(self, path: str, version: int, *, mode: str = "document",
                                    timeout: Optional[float] = None) -> bool:
@@ -748,11 +767,10 @@ class LSPClient:
         now = asyncio.get_event_loop().time
         deadline = now() + timeout
         abs_path = os.path.abspath(path)
-        # Document pull + push wait run concurrently.  A pull that settles without a fresh verdict
-        # (push-only servers such as typescript-language-server reject it at once) is NOT re-sent:
-        # re-sending it spun this loop hundreds of thousands of times per wait.  The push wait alone
-        # then runs to the deadline.
-        pull = asyncio.create_task(self._pull_document_diagnostics(abs_path)) if self._pull_supported else None
+        # Document pull + push wait run concurrently.  Pull-only servers (Astral ty) never publish
+        # notifications, so the pull gets the full wait budget rather than a shorter sub-timeout that
+        # would cancel cold indexing early; push-only servers reject pull immediately and wait on push.
+        pull = asyncio.create_task(self._pull_document_diagnostics(abs_path, timeout=timeout)) if self._pull_supported else None
         push = asyncio.create_task(self._wait_for_fresh_push(abs_path, version, timeout))
         try:
             while True:

@@ -173,24 +173,61 @@ def nearest_root(
     return None
 
 
+def _hermes_ephemeral_cache_roots() -> list[str]:
+    """Normalized Hermes ``<home>/cache`` and ``$HERMES_SCRATCH_DIR`` trees (ephemeral runtime temp/cache)."""
+    from hermes_constants import SCRATCH_DIR_MARKER_ENV, get_default_hermes_root, get_hermes_home
+
+    roots: list[str] = []
+    seen: set[str] = set()
+    candidates: list[str] = []
+    if scratch_env := os.environ.get(SCRATCH_DIR_MARKER_ENV, "").strip():
+        candidates.append(scratch_env)
+    for getter in (get_hermes_home, get_default_hermes_root):
+        try:
+            candidates.append(str(getter() / "cache"))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    for cand in candidates:
+        try:
+            norm = normalize_path(cand)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        key = os.path.normcase(norm)
+        if key not in seen:
+            seen.add(key)
+            roots.append(norm)
+    return roots
+
+
+def _is_enclosed_ephemeral_path(file_path: str, worktree_root: str) -> bool:
+    """True iff ``file_path`` lies under a Hermes runtime cache/scratch dir whose ``.git`` came from an
+    enclosing ancestor repo rather than a git worktree cloned strictly inside that cache/scratch dir."""
+    return any(
+        is_inside_workspace(file_path, cache_root) and is_inside_workspace(cache_root, worktree_root)
+        for cache_root in _hermes_ephemeral_cache_roots()
+    )
+
+
 def resolve_workspace_for_file(file_path: str, *, cwd: Optional[str] = None) -> tuple[Optional[str], bool]:
-    """Return ``(workspace_root, gated_in)`` for a file.  The cwd's worktree wins when the file is
-    inside it; otherwise the file's own worktree is the fallback anchor (monorepos / unrelated
-    checkouts).  ``(None, False)`` when neither is in a git worktree."""
-    try:
-        cwd_anchor = cwd or os.getcwd()
-    except OSError:
-        # The process cwd was removed underneath us (a scratch workspace cleaned up at
-        # card completion); getcwd keeps raising even after the path is recreated, so
-        # there is simply no cwd anchor — fall through to the file's own worktree.
-        cwd_anchor = None
-    cwd_root = find_git_worktree(cwd_anchor) if cwd_anchor else None
-    if cwd_root is not None and is_inside_workspace(file_path, cwd_root):
-        return cwd_root, True
-    file_root = find_git_worktree(file_path)
-    if file_root is not None:
-        return file_root, True
-    return None, False
+    """Return ``(workspace_root, gated_in)`` for a file.  The file's own nearest git worktree wins (so
+    nested worktrees/submodules are never swallowed by an outer superproject ``cwd``), falling back to
+    ``cwd``'s worktree when it encloses ``file_path``.  Ephemeral ``<HERMES_HOME>/cache`` scratch files
+    never inherit an enclosing repo's ``.git``.  ``(None, False)`` when not in a git worktree."""
+    resolved = find_git_worktree(file_path)
+    if resolved is None:
+        try:
+            cwd_anchor = cwd or os.getcwd()
+        except OSError:
+            # The process cwd was removed underneath us (a scratch workspace cleaned up at
+            # card completion); getcwd keeps raising even after the path is recreated, so
+            # there is simply no cwd anchor.
+            cwd_anchor = None
+        cwd_root = find_git_worktree(cwd_anchor) if cwd_anchor else None
+        if cwd_root is not None and is_inside_workspace(file_path, cwd_root):
+            resolved = cwd_root
+    if resolved is None or _is_enclosed_ephemeral_path(file_path, resolved):
+        return None, False
+    return resolved, True
 
 
 def operator_workspace_roots() -> set[str]:

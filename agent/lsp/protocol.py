@@ -16,6 +16,7 @@ logger = logging.getLogger("agent.lsp.protocol")
 
 # LSP error codes we care about (spec 3.17 #errorCodes).
 ERROR_CONTENT_MODIFIED = -32801
+ERROR_SERVER_CANCELLED = -32802
 ERROR_METHOD_NOT_FOUND = -32601
 
 _MAX_HEADER_BYTES = 8192  # a well-behaved server fits in well under 200 bytes
@@ -134,6 +135,7 @@ def classify_message(msg: dict) -> tuple[str, Any]:
 __all__ = [
     "ERROR_CONTENT_MODIFIED",
     "ERROR_METHOD_NOT_FOUND",
+    "ERROR_SERVER_CANCELLED",
     "LSPProtocolError",
     "LSPRequestError",
     "classify_message",
