@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from contextvars import copy_context
 from dataclasses import dataclass, replace
+from pathlib import Path
 from threading import Lock, Thread, current_thread
 from typing import Any, Optional
 from datetime import UTC
@@ -1163,3 +1165,69 @@ def _moa_provider_row(current_provider: str = "") -> dict | None:
             warning="Aggregator is the acting model billed for the run; references only advise once per user turn by default.")
     except Exception:
         return None
+
+
+def _write_utf8_json_stdout(envelope: dict[str, Any]) -> None:
+    """Write a single UTF-8 JSON object to stdout safely across Windows codepages."""
+    import json
+    import sys
+
+    line = json.dumps(envelope, ensure_ascii=False) + "\n"
+    stdout = sys.stdout
+    buf = getattr(stdout, "buffer", None)
+    if buf is not None:
+        buf.write(line.encode("utf-8"))
+        buf.flush()
+    else:
+        stdout.write(line)
+        stdout.flush()
+
+
+def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
+    """Out-of-process model inventory CLI entrypoint for code-skew delegation."""
+    import argparse
+
+    from hermes_cli.version_info import get_version_info
+    from hermes_cli.web_server_profiles import _config_profile_scope
+
+    parser = argparse.ArgumentParser(
+        prog="python -m hermes_cli.inventory",
+        description="Emit Hermes model picker inventory payload with revision provenance.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit UTF-8 JSON provenance envelope.")
+    parser.add_argument("--profile", default=None, help="Optional Hermes profile name to scope config/secrets.")
+    parser.add_argument("--explicit-only", action="store_true", help="Restrict to explicitly configured providers.")
+    parser.add_argument("--include-unconfigured", action="store_true", help="Include unconfigured provider rows.")
+    parser.add_argument("--refresh", action="store_true", help="Bypass cached provider catalogs and probe fresh.")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    with _config_profile_scope(args.profile):
+        ctx = load_picker_context()
+        payload = build_model_options_payload(
+            ctx,
+            explicit_only=bool(args.explicit_only),
+            include_unconfigured=bool(args.include_unconfigured),
+            refresh=bool(args.refresh),
+        )
+
+    loaded_commit = str(get_version_info().commit or "").strip()
+    if not loaded_commit:
+        from gateway.code_skew import current_code_sha
+
+        loaded_commit = str(current_code_sha() or "").strip()
+
+    profile_label = (args.profile or "").strip() or "default"
+    envelope: dict[str, Any] = {
+        "ok": True,
+        "loaded_commit": loaded_commit,
+        "loaded_short_commit": loaded_commit.lower()[:10],
+        "module_file": str(Path(__file__).resolve()),
+        "profile": profile_label,
+        "payload": payload,
+    }
+    _write_utf8_json_stdout(envelope)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

@@ -5,10 +5,21 @@ close the check/use race: every source of new work must reserve admission before
 """
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import logging
 import secrets
 import threading
 import time
+
+
+@dataclass(frozen=True)
+class LifecycleSnapshot:
+    preparing: bool
+    committed: bool
+    active_work: int
+    has_permit: bool
+    draining: bool
+    admission_open: bool
 
 
 class RetirementFence:
@@ -46,6 +57,24 @@ class RetirementFence:
     def active_count(self):
         with self._lock:
             return self._active
+
+    def is_committed(self) -> bool:
+        with self._lock:
+            return self._committed
+
+    def snapshot(self) -> LifecycleSnapshot:
+        with self._lock:
+            self._expire()
+            has_permit = self._token is not None
+            draining = bool(self._preparing or self._committed or has_permit)
+            return LifecycleSnapshot(
+                preparing=self._preparing,
+                committed=self._committed,
+                active_work=self._active,
+                has_permit=has_permit,
+                draining=draining,
+                admission_open=not draining,
+            )
 
     @contextmanager
     def work(self):

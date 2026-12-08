@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException
 
 from hermes_cli.web_deps import LateState, late
 from hermes_cli.web_server_config import (
+    InventoryAdapterProtocol, InventoryRequest, SubprocessInventoryError,
     _AUX_TASK_SLOTS, _UNSET, _apply_model_assignment_sync, _dashboard_code_skew_guard,
     _plugin_aux_tasks, _prepare_main_assignment,
 )
@@ -33,6 +34,8 @@ _profile_scope = late("_profile_scope", "hermes_cli.web_server_profiles")
 load_config = late("load_config", "hermes_cli.config")
 save_config = late("save_config", "hermes_cli.config")
 require_readable_config_before_write = late("require_readable_config_before_write", "hermes_cli.config")
+get_inventory_adapter = late("get_inventory_adapter", "hermes_cli.web_server_config")
+_inventory_adapter: Optional[InventoryAdapterProtocol] = None
 
 
 _EMPTY_MODEL_INFO: dict = {
@@ -185,10 +188,40 @@ async def get_model_options(
     /api/model/set writes. ``refresh`` busts the per-provider model-id disk cache
     (picker's explicit "Refresh Models"); normal opens stay on the 1h cache."""
     with http_failure("GET /api/model/options failed", 500, detail="Failed to list model options"):
+        from gateway.code_skew import detect_code_skew
+
+        skew = detect_code_skew()
         skew_msg = _dashboard_code_skew_guard()
-        if skew_msg:
-            _log.warning("GET /api/model/options refused: %s", skew_msg)
-            raise HTTPException(status_code=503, detail=f"Restart required: {skew_msg}")
+        if skew is not None or skew_msg:
+            detail_msg = skew_msg or (
+                f"This process is running code from {skew[0]} but the checkout on disk is now {skew[1]}."
+                if skew is not None
+                else "Code skew detected."
+            )
+            if skew is None:
+                _log.warning("GET /api/model/options refused: %s", detail_msg)
+                raise HTTPException(status_code=503, detail=f"Restart required: {detail_msg}")
+
+            _, disk_rev = skew
+            req = InventoryRequest(
+                disk_rev=disk_rev,
+                profile=profile,
+                explicit_only=bool(explicit_only),
+                include_unconfigured=bool(include_unconfigured),
+                refresh=bool(refresh),
+            )
+            adapter = _inventory_adapter if _inventory_adapter is not None else get_inventory_adapter()
+            try:
+                resp = await run_in_threadpool(lambda: adapter.fetch_options(req))
+            except HTTPException:
+                raise
+            except SubprocessInventoryError as exc:
+                _log.warning("GET /api/model/options refused (%s): %s", exc, detail_msg)
+                raise HTTPException(status_code=503, detail=f"Restart required: {detail_msg}") from exc
+            except Exception as exc:  # health: allow BLE001 -- fail closed with HTTP 503 on any unexpected skew inventory adapter failure
+                _log.warning("GET /api/model/options skew fallback error: %s", detail_msg, exc_info=True)
+                raise HTTPException(status_code=503, detail=f"Restart required: {detail_msg}") from exc
+            return resp.payload
 
         from hermes_cli.inventory import build_model_options_payload, load_picker_context
 

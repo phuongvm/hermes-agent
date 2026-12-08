@@ -71,6 +71,9 @@ load_config = late("load_config", "hermes_cli.config")
 read_runtime_status = late("read_runtime_status", "gateway.status")
 _open_session_db_for_profile = late("_open_session_db_for_profile", "hermes_cli.web_server_sessions")
 _session_db_path_for_profile = late("_session_db_path_for_profile", "hermes_cli.web_server_sessions")
+current_code_sha = late("current_code_sha", "gateway.code_skew")
+detect_code_skew = late("detect_code_skew", "gateway.code_skew")
+is_desktop_owned_backend = late("is_desktop_owned_backend")
 
 
 _STATUS_ACTIVE_SESSIONS_TIMEOUT = 0.75
@@ -432,10 +435,20 @@ async def get_health():
     ``web_server`` import): Desktop refuses to attach to a backend whose commit differs from
     its checkout, so a serve that outlived ``hermes update`` is never re-adopted.
     """
+    from hermes_cli.backend_retirement import retirement
+
     info = get_version_info()
-    return {"ok": True, "version": info.base_version, "displayVersion": info.display_version,
-            "commit": info.commit,
-            "auth_required": bool(getattr(app.state, "auth_required", False))}
+    has_boot_commit = info.commit is not None
+    return {
+        "ok": True,
+        "version": info.base_version,
+        "displayVersion": info.display_version,
+        "commit": info.commit,
+        "disk_commit": current_code_sha() if has_boot_commit else None,
+        "code_skew": bool(detect_code_skew()) if has_boot_commit else False,
+        "draining": retirement.snapshot().draining,
+        "auth_required": bool(getattr(app.state, "auth_required", False)),
+    }
 
 
 @router.get("/api/host/identity")
@@ -496,7 +509,15 @@ async def post_health_retirement(request: Request):
     token = body.get("token")
     if not isinstance(token, str) or not token:
         raise HTTPException(status_code=400, detail="token required")
-    return getattr(retirement, action)(token)
+    result = getattr(retirement, action)(token)
+    if action == "commit" and result.get("ok") is True:
+        from hermes_cli.web_server_skew_exit import apply_committed_retirement_shutdown
+
+        apply_committed_retirement_shutdown(
+            request.app.state,
+            desktop_owned=bool(is_desktop_owned_backend()),
+        )
+    return result
 
 
 # Platform segment mirrors the Platform enum's normalized values: built-in members plus plugin

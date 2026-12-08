@@ -1,11 +1,25 @@
 """Dashboard config schema and model-assignment logic: CONFIG_SCHEMA construction, dynamic provider options, web<->config normalisation, main/aux model assignment.
 """
 
+import concurrent.futures
+import contextlib
+import contextvars
+import copy
+from dataclasses import dataclass
+import json
 import logging
 import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import threading
+import time
 from fastapi import HTTPException
-from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, TYPE_CHECKING, runtime_checkable
 from agent.process_transport import is_local_server
+from hermes_cli._startup_fast import project_root_str
+from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     DEFAULT_CONFIG,
     cfg_get,
@@ -513,6 +527,477 @@ def _dashboard_skew_restart_hint() -> str:
         "restart this Hermes process to load the new code "
         "(hermes dashboard --port <port>, or the equivalent service restart for this install)"
     )
+
+
+# ---------------------------------------------------------------------------
+# Out-of-process model inventory adapter (code-skew read seam)
+# ---------------------------------------------------------------------------
+
+PROJECT_ROOT = Path(project_root_str())
+MAX_INVENTORY_STDOUT_BYTES = 1_048_576  # 1 MiB bounded stdout capture
+DEFAULT_INVENTORY_TIMEOUT_S = 10.0
+DEFAULT_INVENTORY_CACHE_TTL_S = 60.0
+_INVENTORY_PIPE_CHUNK_BYTES = 16_384
+_INVENTORY_STDERR_CAP_BYTES = 65_536
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+class SubprocessInventoryError(RuntimeError):
+    """Raised when out-of-process model inventory execution or SHA attestation fails."""
+
+
+@dataclass(frozen=True)
+class InventoryRequest:
+    disk_rev: str
+    profile: Optional[str] = None
+    explicit_only: bool = False
+    include_unconfigured: bool = False
+    refresh: bool = False
+
+
+@dataclass(frozen=True)
+class InventoryResponse:
+    ok: bool
+    loaded_commit: str
+    loaded_short_commit: str
+    module_file: str
+    profile: str
+    payload: dict[str, Any]
+
+
+@runtime_checkable
+class InventoryAdapterProtocol(Protocol):
+    def fetch_options(self, req: InventoryRequest) -> InventoryResponse: ...
+
+
+@dataclass(frozen=True)
+class _CachedInventoryEntry:
+    response: InventoryResponse
+    cached_at: float
+
+
+def normalize_rev_prefix(rev: Optional[str]) -> Optional[str]:
+    """Normalize a git commit/fingerprint token to a 10-char lowercase hex prefix, or None."""
+    if not isinstance(rev, str):
+        return None
+    clean = rev.strip()
+    if not clean:
+        return None
+    if clean.lower().startswith("git:") and ":" in clean[4:]:
+        clean = clean.rsplit(":", 1)[-1].strip()
+    lowered = clean.lower()
+    if len(lowered) < 10 or len(lowered) > 64 or any(ch not in _HEX_CHARS for ch in lowered):
+        return None
+    return lowered[:10]
+
+
+def _is_full_hex_sha(value: Optional[str]) -> bool:
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip().lower()
+    return len(stripped) == 40 and all(ch in _HEX_CHARS for ch in stripped)
+
+
+def _normalize_inventory_profile_key(profile: Optional[str]) -> str:
+    cleaned = (profile or "").strip()
+    if not cleaned or cleaned.lower() == "current":
+        return "current"
+    return cleaned
+
+
+def _is_within_project_root(module_file: str, project_root: Path) -> bool:
+    try:
+        resolved_mod = Path(module_file).resolve()
+        resolved_root = project_root.resolve()
+        return resolved_mod.is_relative_to(resolved_root)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _terminate_process_tree(proc: Any) -> None:
+    """Best-effort termination of an inventory child process and any descendants."""
+    if proc.poll() is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    if sys.platform == "win32":
+        if pid is not None:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=windows_hide_flags(),
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                with contextlib.suppress(OSError):
+                    proc.kill()
+    elif pid is not None and hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGKILL)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+    try:
+        proc.wait(timeout=1.0)
+    except (OSError, subprocess.TimeoutExpired):
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
+class SubprocessInventoryAdapter:
+    """Production out-of-process model inventory reader with SHA & PROJECT_ROOT attestation."""
+
+    def __init__(
+        self,
+        *,
+        project_root: Optional[Path] = None,
+        timeout_s: float = DEFAULT_INVENTORY_TIMEOUT_S,
+        max_stdout_bytes: int = MAX_INVENTORY_STDOUT_BYTES,
+        cache_ttl_s: float = DEFAULT_INVENTORY_CACHE_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+        code_sha_fn: Optional[Callable[[], Optional[str]]] = None,
+        popen_fn: Optional[Callable[..., Any]] = None,
+        terminate_fn: Optional[Callable[[Any], None]] = None,
+    ) -> None:
+        self._project_root = Path(project_root) if project_root is not None else PROJECT_ROOT
+        self._timeout_s = float(timeout_s)
+        self._max_stdout_bytes = int(max_stdout_bytes)
+        self._cache_ttl_s = float(cache_ttl_s)
+        self._clock = clock
+        self._code_sha_fn = code_sha_fn
+        self._popen_fn = popen_fn
+        self._terminate_fn = terminate_fn or _terminate_process_tree
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[str, str, bool, bool], _CachedInventoryEntry] = {}
+        self._inflight: dict[
+            tuple[tuple[str, str, bool, bool], bool],
+            concurrent.futures.Future[InventoryResponse],
+        ] = {}
+
+    def _read_code_sha(self) -> Optional[str]:
+        if self._code_sha_fn is not None:
+            return self._code_sha_fn()
+        from gateway.code_skew import current_code_sha
+
+        return current_code_sha()
+
+    def _spawn_popen(self, argv: list[str], **kwargs: Any) -> Any:
+        if self._popen_fn is not None:
+            return self._popen_fn(argv, **kwargs)
+        return subprocess.Popen(argv, **kwargs)
+
+    @staticmethod
+    def _cache_key(req: InventoryRequest) -> tuple[str, str, bool, bool]:
+        return (
+            normalize_rev_prefix(req.disk_rev) or "unknown",
+            _normalize_inventory_profile_key(req.profile),
+            bool(req.explicit_only),
+            bool(req.include_unconfigured),
+        )
+
+    @staticmethod
+    def _build_cli_argv(req: InventoryRequest) -> list[str]:
+        argv = [sys.executable, "-B", "-E", "-m", "hermes_cli.inventory", "--json"]
+        if req.profile is not None and req.profile.strip():
+            argv.extend(["--profile", req.profile.strip()])
+        if req.explicit_only:
+            argv.append("--explicit-only")
+        if req.include_unconfigured:
+            argv.append("--include-unconfigured")
+        if req.refresh:
+            argv.append("--refresh")
+        return argv
+
+    def fetch_options(self, req: InventoryRequest) -> InventoryResponse:
+        cache_key = self._cache_key(req)
+        inflight_key = (cache_key, bool(req.refresh))
+        follower_future: Optional[concurrent.futures.Future[InventoryResponse]] = None
+        leader_future: Optional[concurrent.futures.Future[InventoryResponse]] = None
+
+        with self._lock:
+            if not req.refresh:
+                cached = self._cache.get(cache_key)
+                if cached is not None and (self._clock() - cached.cached_at) < self._cache_ttl_s:
+                    return cached.response
+            existing = self._inflight.get(inflight_key)
+            if existing is not None:
+                follower_future = existing
+            else:
+                leader_future = concurrent.futures.Future()
+                self._inflight[inflight_key] = leader_future
+
+        if follower_future is not None:
+            try:
+                return follower_future.result(timeout=self._timeout_s + 2.0)
+            except concurrent.futures.TimeoutError as exc:
+                raise SubprocessInventoryError("Timed out awaiting coalesced inventory request") from exc
+
+        assert leader_future is not None
+        try:
+            response = self._execute_once(req)
+        except BaseException as exc:
+            with self._lock:
+                if self._inflight.get(inflight_key) is leader_future:
+                    self._inflight.pop(inflight_key, None)
+            leader_future.set_exception(exc)
+            raise
+
+        with self._lock:
+            self._cache[cache_key] = _CachedInventoryEntry(response=response, cached_at=self._clock())
+            if self._inflight.get(inflight_key) is leader_future:
+                self._inflight.pop(inflight_key, None)
+        leader_future.set_result(response)
+        return response
+
+    def _execute_once(self, req: InventoryRequest) -> InventoryResponse:
+        expected_prefix = normalize_rev_prefix(req.disk_rev)
+        if expected_prefix is None:
+            raise SubprocessInventoryError(f"Invalid disk_rev for SHA attestation: {req.disk_rev!r}")
+
+        pre_sha = self._read_code_sha()
+        if _is_full_hex_sha(pre_sha) and normalize_rev_prefix(pre_sha) != expected_prefix:
+            raise SubprocessInventoryError(
+                f"Pre-spawn disk SHA {(pre_sha or '')[:10]} does not match expected {expected_prefix}"
+            )
+
+        proc, rc, stdout_bytes = self._spawn_and_capture(self._build_cli_argv(req))
+        post_sha = self._read_code_sha()
+        try:
+            return self._validate_and_parse(
+                rc=rc,
+                stdout_bytes=stdout_bytes,
+                expected_prefix=expected_prefix,
+                pre_sha=pre_sha,
+                post_sha=post_sha,
+            )
+        except SubprocessInventoryError:
+            self._terminate_fn(proc)
+            raise
+
+    def _spawn_and_capture(self, argv: list[str]) -> tuple[Any, int, bytes]:
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(self._project_root),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = windows_hide_flags()
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        try:
+            proc = self._spawn_popen(argv, **popen_kwargs)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SubprocessInventoryError(f"Failed to spawn inventory CLI: {exc}") from exc
+
+        stdout_chunks: list[bytes] = []
+        oversize = threading.Event()
+        term_lock = threading.Lock()
+        terminated = False
+
+        def _terminate_once() -> None:
+            nonlocal terminated
+            with term_lock:
+                if terminated:
+                    return
+                terminated = True
+            self._terminate_fn(proc)
+
+        def _drain_stdout() -> None:
+            pipe = proc.stdout
+            if pipe is None:
+                return
+            total = 0
+            while True:
+                try:
+                    chunk = pipe.read(_INVENTORY_PIPE_CHUNK_BYTES)
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > self._max_stdout_bytes:
+                    oversize.set()
+                    _terminate_once()
+                    break
+                stdout_chunks.append(chunk)
+
+        def _drain_stderr() -> None:
+            pipe = proc.stderr
+            if pipe is None:
+                return
+            retained = 0
+            while True:
+                try:
+                    chunk = pipe.read(_INVENTORY_PIPE_CHUNK_BYTES)
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                if retained < _INVENTORY_STDERR_CAP_BYTES:
+                    retained += len(chunk)
+
+        stdout_thread = threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(_drain_stdout,),
+            name="hermes-inventory-stdout",
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(_drain_stderr,),
+            name="hermes-inventory-stderr",
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+
+        try:
+            rc = proc.wait(timeout=self._timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_once()
+            raise SubprocessInventoryError(
+                f"Out-of-process inventory timed out after {self._timeout_s:.1f}s"
+            ) from exc
+        finally:
+            stdout_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=1.0)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+
+        if oversize.is_set():
+            _terminate_once()
+            raise SubprocessInventoryError(
+                f"Out-of-process inventory exceeded {self._max_stdout_bytes} byte stdout cap"
+            )
+        return proc, int(rc), b"".join(stdout_chunks)
+
+    def _validate_and_parse(
+        self,
+        *,
+        rc: int,
+        stdout_bytes: bytes,
+        expected_prefix: str,
+        pre_sha: Optional[str],
+        post_sha: Optional[str],
+    ) -> InventoryResponse:
+        if rc != 0:
+            raise SubprocessInventoryError(f"Out-of-process inventory exited with status {rc}")
+
+        try:
+            data = json.loads(stdout_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SubprocessInventoryError("Out-of-process inventory returned invalid JSON") from exc
+
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            raise SubprocessInventoryError("Out-of-process inventory returned non-ok envelope")
+
+        payload = data.get("payload")
+        if not isinstance(payload, dict) or not isinstance(payload.get("providers"), list):
+            raise SubprocessInventoryError("Out-of-process inventory payload missing providers list")
+
+        module_file = data.get("module_file")
+        if not isinstance(module_file, str) or not _is_within_project_root(module_file, self._project_root):
+            raise SubprocessInventoryError("Out-of-process inventory module_file outside PROJECT_ROOT")
+
+        loaded_commit = data.get("loaded_commit")
+        loaded_prefix = normalize_rev_prefix(loaded_commit if isinstance(loaded_commit, str) else None)
+        if loaded_prefix is None or loaded_prefix != expected_prefix:
+            raise SubprocessInventoryError(
+                f"Attested commit {loaded_prefix!r} mismatched expected disk_rev {expected_prefix!r}"
+            )
+
+        pre_full = _is_full_hex_sha(pre_sha)
+        post_full = _is_full_hex_sha(post_sha)
+        if pre_full != post_full:
+            raise SubprocessInventoryError("Disk checkout SHA availability drifted mid-inventory")
+        if pre_full and post_full:
+            pre_norm = (pre_sha or "").strip().lower()
+            post_norm = (post_sha or "").strip().lower()
+            if pre_norm != post_norm or pre_norm[:10] != loaded_prefix:
+                raise SubprocessInventoryError("Disk checkout SHA drifted during inventory execution")
+            if isinstance(loaded_commit, str) and _is_full_hex_sha(loaded_commit):
+                if loaded_commit.strip().lower() != post_norm:
+                    raise SubprocessInventoryError("Full 40-char loaded_commit mismatched disk SHA")
+
+        profile_val = str(data.get("profile") or "default")
+        return InventoryResponse(
+            ok=True,
+            loaded_commit=str(loaded_commit),
+            loaded_short_commit=loaded_prefix,
+            module_file=module_file,
+            profile=profile_val,
+            payload=payload,
+        )
+
+
+class FakeInventorySubprocessAdapter:
+    """Deterministic in-memory test adapter satisfying InventoryAdapterProtocol."""
+
+    def __init__(
+        self,
+        *,
+        loaded_commit: str,
+        payload: Optional[dict[str, Any]] = None,
+        module_file: Optional[str] = None,
+        project_root: Optional[Path] = None,
+        error: Optional[Exception] = None,
+        ok: bool = True,
+    ) -> None:
+        self._project_root = Path(project_root) if project_root is not None else PROJECT_ROOT
+        self._loaded_commit = loaded_commit
+        self._payload: dict[str, Any] = (
+            copy.deepcopy(payload)
+            if payload is not None
+            else {"providers": [], "model": "", "provider": ""}
+        )
+        self._module_file = (
+            module_file
+            if module_file is not None
+            else str((self._project_root / "hermes_cli" / "inventory.py").resolve())
+        )
+        self._error = error
+        self._ok = ok
+        self.requests: list[InventoryRequest] = []
+
+    def fetch_options(self, req: InventoryRequest) -> InventoryResponse:
+        self.requests.append(req)
+        if self._error is not None:
+            if isinstance(self._error, SubprocessInventoryError):
+                raise self._error
+            raise SubprocessInventoryError(str(self._error)) from self._error
+
+        expected_prefix = normalize_rev_prefix(req.disk_rev)
+        loaded_prefix = normalize_rev_prefix(self._loaded_commit)
+        if not self._ok or not isinstance(self._payload.get("providers"), list):
+            raise SubprocessInventoryError("Fake inventory response rejected")
+        if not _is_within_project_root(self._module_file, self._project_root):
+            raise SubprocessInventoryError("Fake inventory module_file outside PROJECT_ROOT")
+        if expected_prefix is None or loaded_prefix != expected_prefix:
+            raise SubprocessInventoryError(
+                f"Fake inventory SHA {loaded_prefix!r} != {expected_prefix!r}"
+            )
+
+        return InventoryResponse(
+            ok=True,
+            loaded_commit=self._loaded_commit,
+            loaded_short_commit=loaded_prefix,
+            module_file=self._module_file,
+            profile=(req.profile or "").strip() or "default",
+            payload=copy.deepcopy(self._payload),
+        )
+
+
+_inventory_adapter: InventoryAdapterProtocol = SubprocessInventoryAdapter()
+
+
+def get_inventory_adapter() -> InventoryAdapterProtocol:
+    """Return the active out-of-process model inventory adapter."""
+    return _inventory_adapter
 
 
 def _resolve_assignment_credentials(model_cfg: dict, provider: str, provider_entry: Any) -> None:

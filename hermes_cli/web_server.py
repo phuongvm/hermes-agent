@@ -1334,6 +1334,51 @@ def _publish_host_rendezvous(host: str, port: int) -> None:
     hr.cleanup_on_exit(role)
 
 
+def _arm_code_skew_watchdog(server, *, headless: bool) -> None:
+    """Arm code-skew retirement for SSH/Desktop backends or standalone supervised dashboards."""
+    from hermes_cli.web_server_skew_exit import (
+        DASHBOARD_CODE_SKEW_RELOAD_EXIT_CODE,
+        STANDALONE_SKEW_POLL_S,
+        is_supervised_dashboard_env,
+        start_code_skew_watchdog,
+    )
+
+    if getattr(app.state, "ssh_isolated_clients", None) is not None or is_desktop_owned_backend():
+        # The host's updater never restarts this backend (SSH-isolated: only the remote Desktop
+        # client holds its token and owner nonce, #91668/#101626; Desktop-owned local serve:
+        # the updater defers to the app's ledger-verified restart and the backend otherwise
+        # outlives the handoff, #99859), so it retires itself (between turns) when the install
+        # moves on. The retirement fence closes admission process-wide before the exit, so a
+        # connected Desktop just sees its next request reconnect-respawn the backend on new code.
+        start_code_skew_watchdog(server)
+    elif is_supervised_dashboard_env() and not headless:
+        def _mark_skew_exit() -> None:
+            app.state.exit_code = DASHBOARD_CODE_SKEW_RELOAD_EXIT_CODE
+
+        start_code_skew_watchdog(
+            server,
+            standalone=True,
+            poll_s=STANDALONE_SKEW_POLL_S,
+            on_committed=_mark_skew_exit,
+        )
+
+
+def _maybe_raise_supervised_skew_exit() -> None:
+    """Authoritative post-Uvicorn exit-75 bridge for standalone supervised dashboards."""
+    from hermes_cli.web_server_skew_exit import (
+        DASHBOARD_CODE_SKEW_RELOAD_EXIT_CODE,
+        is_supervised_dashboard_env,
+    )
+
+    if (
+        getattr(app.state, "exit_code", None) == DASHBOARD_CODE_SKEW_RELOAD_EXIT_CODE
+        and is_supervised_dashboard_env()
+        and not is_desktop_owned_backend()
+        and getattr(app.state, "ssh_isolated_clients", None) is None
+    ):
+        raise SystemExit(DASHBOARD_CODE_SKEW_RELOAD_EXIT_CODE)
+
+
 def _on_server_started(
     server,
     *,
@@ -1384,16 +1429,7 @@ def _on_server_started(
         except (TypeError, ValueError):
             grace = DEFAULT_IDLE_GRACE_S
         start_idle_watchdog(server, app.state.ssh_isolated_clients, grace_s=grace)
-    if getattr(app.state, "ssh_isolated_clients", None) is not None or is_desktop_owned_backend():
-        # The host's updater never restarts this backend (SSH-isolated: only the remote Desktop
-        # client holds its token and owner nonce, #91668/#101626; Desktop-owned local serve:
-        # the updater defers to the app's ledger-verified restart and the backend otherwise
-        # outlives the handoff, #99859), so it retires itself (between turns) when the install
-        # moves on. The retirement fence closes admission process-wide before the exit, so a
-        # connected Desktop just sees its next request reconnect-respawn the backend on new code.
-        from hermes_cli.web_server_skew_exit import start_code_skew_watchdog
-
-        start_code_skew_watchdog(server)
+    _arm_code_skew_watchdog(server, headless=headless)
     if getattr(app.state, "ssh_isolated_clients", None) is not None and ssh_lock_path and _SSH_OWNER_NONCE:
         # A reconnect that cannot prove this pid is its own drops the lock without signalling us
         # and spawns a new nonce (#132034); retire (between turns) once the lock names that spawn.
@@ -1554,6 +1590,7 @@ def _run_serve(serve, config, host: str, port: int, *, headless: Optional[bool] 
         if exc.code == 1 and _port_bind_conflict(host, port):
             raise SystemExit(_report_port_in_use(host, port, headless=headless)) from None
         raise
+    _maybe_raise_supervised_skew_exit()
 
 
 def start_server(*args, **kwargs):
@@ -1630,6 +1667,8 @@ def _start_server_runtime(
 
     config, server = _build_uvicorn_server(host, port, ssh_isolated=bool(ssh_session_token),
                                            external_supervisor=external_supervisor)
+    app.state.uvicorn_server = server
+    app.state.exit_code = None
 
     # Flush-on-kill guard (#94724): chaining SIGTERM/SIGINT handlers persist
     # in-memory transcripts to state.db before shutdown. Installed BEFORE
@@ -1695,4 +1734,8 @@ def _start_server_runtime(
             if server.started:
                 await server.shutdown()
 
-    _run_serve(_serve, config, host, port, headless=headless)
+    try:
+        _run_serve(_serve, config, host, port, headless=headless)
+    finally:
+        app.state.uvicorn_server = None
+        app.state.exit_code = None
