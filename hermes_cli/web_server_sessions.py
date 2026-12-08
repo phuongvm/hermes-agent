@@ -379,6 +379,80 @@ async def _maintain_via_gateway_owner(profile, owner_params, operation, *args):
         raise HTTPException(status_code=503, detail='owner_unreachable') from exc
 
 
+async def _backfill_owners_via_gateway_owner(profile, operation):
+    """Run ``POST /api/sessions/owner-backfill`` offline under the exclusive lock, or delegate to
+    the live gateway owner over loopback HTTP with a minted ``native-http`` ticket when a gateway
+    already owns *profile*. Never opens a second writer; keeps 409 when no ready owner answers."""
+    import httpx
+    from fastapi import HTTPException
+    from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
+    from hermes_cli.gateway_client import GatewayClientError, _session_ticket
+    from hermes_cli.gateway_runtime import discover_gateway_endpoint
+    from hermes_cli.gateway_runtime_discovery import DiscoveryError
+
+    home = await asyncio.to_thread(lambda: _session_db_path_for_profile(profile).parent)
+
+    def offline():
+        with exclusive_maintenance([home]):
+            return operation()
+    try:
+        return await asyncio.to_thread(offline)
+    except OwnershipConflict as exc:
+        conflict = exc
+
+    def refused():
+        _log.warning('session write refused for %s: %s', home, conflict)
+        return HTTPException(status_code=409, detail=str(conflict))
+
+    from hermes_cli import web_server_session_relay as relay
+    from hermes_cli.hosting import hosted_by_nous_cloud
+    if hosted_by_nous_cloud() and relay.sessions_mode() != relay.GATEWAY:
+        raise refused() from conflict
+
+    discovery = await asyncio.to_thread(discover_gateway_endpoint, home, timeout=1.5)
+    endpoint = discovery.endpoint
+    if endpoint is None:
+        raise refused() from conflict
+
+    if not getattr(endpoint, 'control_home', True):
+        from dataclasses import replace
+        endpoint = replace(endpoint, control_home=str(home.expanduser().resolve()))
+
+    try:
+        ticket = await asyncio.to_thread(_session_ticket, home, endpoint, purpose='native-http')
+        url = f"{endpoint.api_origin.rstrip('/')}/api/sessions/owner-backfill"
+        payload_body = {'profile': profile} if profile else {}
+        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+            response = await client.post(
+                url,
+                json=payload_body,
+                headers={'X-Hermes-Gateway-Ticket': ticket},
+            )
+    except (httpx.HTTPError, GatewayClientError, DiscoveryError, OSError, TimeoutError) as exc:
+        raise HTTPException(status_code=503, detail='owner_unreachable') from exc
+
+    if response.status_code == 200:
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail='owner_unreachable') from exc
+        if isinstance(data, dict) and data.get('ok') is True:
+            return int(data.get('stamped', 0))
+        raise HTTPException(status_code=503, detail='owner_unreachable')
+
+    if response.status_code in (400, 403, 404, 409):
+        detail = response.text
+        try:
+            body = response.json()
+            if isinstance(body, dict) and 'detail' in body:
+                detail = body['detail']
+        except ValueError:
+            pass
+        raise HTTPException(status_code=response.status_code, detail=detail)
+
+    raise HTTPException(status_code=503, detail='owner_unreachable')
+
+
 _SCHEMA_UNAVAILABLE = (
     "Session store schema is unavailable or corrupt. Start or restart this profile's "
     "gateway to reconcile it; if it persists, run `hermes doctor` for diagnosis. "

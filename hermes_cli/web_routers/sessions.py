@@ -1198,9 +1198,13 @@ async def backfill_session_owner_profiles(body: SessionOwnerBackfill, request: R
             # would 409 every Desktop boot), so the idempotent stamp runs on its own connection.
             stamped = await asyncio.to_thread(owner_store.sessions.backfill_session_owners, stamp=stamp)
         else:
-            stamped = await asyncio.to_thread(
-                _with_db, body.profile, lambda store: store.sessions.backfill_session_owners(stamp=stamp),
-                read_only=False)
+            from hermes_cli.web_server_sessions import _backfill_owners_via_gateway_owner
+
+            def _offline_backfill():
+                with _profile_store(body.profile, read_only=False) as store:
+                    return store.sessions.backfill_session_owners(stamp=stamp)
+
+            stamped = await _backfill_owners_via_gateway_owner(body.profile, _offline_backfill)
 
     if stamped:
         _log.info(
