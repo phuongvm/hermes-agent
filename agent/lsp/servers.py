@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from agent.lsp import compat
-from agent.lsp.workspace import nearest_root
+from agent.lsp.workspace import nearest_root, resolve_spawn_cwd
 from hermes_platform.host.facts import os_family, process_arch
 
 logger = logging.getLogger("agent.lsp.servers")
@@ -156,7 +156,7 @@ def _make_spec(root: str, ctx: ServerContext, server_id: str, command: list[str]
     init = ctx.init_overrides.get(server_id, {}) if base_init is None else {**base_init, **ctx.init_overrides.get(server_id, {})}
     env = env_for("node")
     env.update(ctx.env_overrides.get(server_id, {}))
-    return SpawnSpec(command, root, root, env=env,
+    return SpawnSpec(command, root, resolve_spawn_cwd(root), env=env,
                      initialization_options=init, seed_diagnostics_on_first_push=seed)
 
 
@@ -402,7 +402,7 @@ def _spawn_powershell_es(root: str, ctx: ServerContext) -> Optional[SpawnSpec]:
     )
     return SpawnSpec(
         [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", inner],
-        root, root, env=ctx.env_overrides.get("powershell", {}),
+        root, resolve_spawn_cwd(root), env=ctx.env_overrides.get("powershell", {}),
         initialization_options={k: v for k, v in ctx.init_overrides.get("powershell", {}).items() if k != "bundlePath"},
     )
 

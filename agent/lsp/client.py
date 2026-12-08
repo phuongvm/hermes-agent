@@ -26,6 +26,7 @@ from agent.lsp.protocol import (
     ERROR_CONTENT_MODIFIED, ERROR_METHOD_NOT_FOUND, LSPProtocolError, LSPRequestError, classify_message,
     encode_message, make_error_response, make_notification, make_request, make_response, read_message,
 )
+from agent.lsp.workspace import resolve_spawn_cwd
 
 logger = logging.getLogger("agent.lsp.client")
 
@@ -160,7 +161,7 @@ class LSPClient:
         self.workspace_folders: list[str] = [workspace_root]
         self._command = list(command)
         self._env = env
-        self._cwd = cwd or workspace_root
+        self._cwd = resolve_spawn_cwd(cwd or workspace_root)
         self._init_options = initialization_options or {}
         self._seed_first_push = seed_diagnostics_on_first_push
 

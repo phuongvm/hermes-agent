@@ -77,6 +77,45 @@ def find_git_worktree(start: str) -> Optional[str]:
     return resolved
 
 
+def resolve_spawn_cwd(cwd: str) -> str:
+    """Return a safe OS working directory for an LSP server subprocess.
+
+    When ``cwd`` sits inside a linked git worktree (``.git`` is a ``gitdir:`` file
+    pointing into ``<common_dir>/worktrees/<name>``), Windows holds an open kernel
+    directory handle on the subprocess's OS ``cwd`` for the lifetime of the server,
+    blocking ``git worktree remove`` even for multi-root servers (``ty``, ``pyright``)
+    or external worktree cleanup.  Anchoring the subprocess OS ``cwd`` to the primary
+    repository root (the parent of ``commondir`` when named ``.git``, else ``commondir``)
+    keeps ``rootUri`` / ``workspaceFolders`` pointed at the worktree while leaving zero
+    OS directory lock on the ephemeral worktree tree.
+    """
+    wt_root = find_git_worktree(cwd)
+    if wt_root is None:
+        return cwd
+    dot_git = Path(wt_root) / ".git"
+    try:
+        if not dot_git.is_file():
+            return cwd
+        header = dot_git.read_text(encoding="utf-8-sig", errors="replace").strip()
+        if not header.startswith("gitdir:"):
+            return cwd
+        gitdir = Path(os.path.normpath(Path(wt_root) / header[len("gitdir:"):].strip()))
+        commondir_file = gitdir / "commondir"
+        if not commondir_file.is_file():
+            return cwd
+        common_raw = commondir_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+        if not common_raw:
+            return cwd
+        common_dir = Path(os.path.normpath(gitdir / common_raw))
+        if common_dir.name == ".git" and common_dir.parent.is_dir():
+            return str(common_dir.parent)
+        if common_dir.is_dir():
+            return str(common_dir)
+    except (OSError, RuntimeError, ValueError):
+        return cwd
+    return cwd
+
+
 def is_inside_workspace(path: str, workspace_root: str) -> bool:
     """True iff ``path`` is inside (or equal to) ``workspace_root``.  Symlinks are not resolved: a
     symlink pointing outside still counts as outside, matching servers that reject didOpen for
@@ -206,5 +245,6 @@ __all__ = [
     "nearest_root",
     "normalize_path",
     "operator_workspace_roots",
+    "resolve_spawn_cwd",
     "resolve_workspace_for_file",
 ]
