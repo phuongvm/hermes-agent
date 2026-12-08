@@ -14,6 +14,8 @@ import {
   $currentReasoningEffortWire,
   $gatewayState,
   getCurrentModelSource,
+  setComposerSelectionOwner,
+  setConnection,
   setCurrentModel,
   setCurrentModelSource,
   setCurrentProvider,
@@ -674,6 +676,28 @@ describe('useModelControls', () => {
     expect($currentModel.get()).toBe('claude-sonnet-4.6')
     expect($currentProvider.get()).toBe('anthropic')
     expect(getCurrentModelSource()).toBe('manual')
+  })
+
+  it('drops a model refresh if its composer owner changed before the reply', async () => {
+    const previous = deferred<Awaited<ReturnType<typeof getGlobalModelInfo>>>()
+    vi.mocked(getGlobalModelInfo).mockReturnValueOnce(previous.promise)
+    setComposerSelectionOwner('studio', 'previous')
+
+    try {
+      const { result } = renderHook(() => useModelControls({ queryClient: new QueryClient(), requestGateway: vi.fn() }))
+      const pending = result.current.refreshCurrentModel(true)
+
+      setComposerSelectionOwner('studio', 'project')
+      setCurrentModel('project-model')
+      setCurrentProvider('project-provider')
+      previous.resolve({ model: 'previous-model', provider: 'previous-provider' })
+      await pending
+
+      expect($currentModel.get()).toBe('project-model')
+      expect($currentProvider.get()).toBe('project-provider')
+    } finally {
+      setConnection({ mode: 'local', baseUrl: '' } as never)
+    }
   })
 
   it('does not let an older profile refresh overwrite a newer profile', async () => {

@@ -6,6 +6,7 @@ connector batches). The three Tool Search bridge tools are caught here by name. 
 ``tools.arg_coercion``: the inline executors import it without loading the tools.
 """
 
+import importlib
 import json
 import logging
 import time
@@ -20,7 +21,26 @@ from tools.context import CallIds
 from tools.registry import registry, tool_error
 from tools.results import _sanitize_tool_error
 from tools.todo_tool import TODO_LEGACY_ALIASES, TODO_SCHEMA
-from tools.toolsets import _select_tool_names, is_parked_mcp_tool_selected
+from tools.toolsets import _select_tool_names
+from tools.user_device.dispatch import device_dispatch
+
+
+def _legacy_parked_mcp_tool_selected(
+    _tool_name: str,
+    _server_name: str,
+    _enabled_toolsets: Optional[list[str]],
+    _disabled_toolsets: Optional[list[str]],
+) -> bool:
+    """Fail closed: parked-MCP revival stays disabled in a v0.23.6 process until restart."""
+    return False
+
+
+# v0.23.6 processes cache tools.toolsets at boot before is_parked_mcp_tool_selected existed.
+is_parked_mcp_tool_selected = getattr(
+    importlib.import_module("tools.toolsets"),
+    "is_parked_mcp_tool_selected",
+    _legacy_parked_mcp_tool_selected,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -317,7 +337,9 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
             if probe_err := ts.validate_deferred_call_args(function_name, next_args):
                 return probe_err
             next_args = coerce_tool_args(function_name, next_args)
-        return registry.dispatch(function_name, next_args, **dispatch_kwargs)
+        # ``device="user"`` runs the same handler on the user's computer (tools/user_device).
+        return device_dispatch(function_name, next_args, dispatch_kwargs, ids.tool_call_id,
+                               lambda args, kwargs: registry.dispatch(function_name, args, **kwargs))
 
     with _approval_observability(ids):
         if skip_tool_execution_middleware:

@@ -43,6 +43,21 @@ export const jaOverrides = {
     branch: 'ブランチ',
     privateRepo: 'プライベートリポジトリ'
   },
+  linearIssueLink: {
+    stateTriage: 'トリアージ',
+    stateBacklog: 'バックログ',
+    stateUnstarted: '未着手',
+    stateStarted: '進行中',
+    stateCompleted: '完了',
+    stateCanceled: 'キャンセル',
+    priorityUrgent: '緊急',
+    priorityHigh: '高',
+    priorityMedium: '中',
+    priorityLow: '低',
+    priority: '優先度',
+    assignee: '担当者',
+    labels: 'ラベル'
+  },
   simplifiedAgents: simplifiedAgentsCopy['ja'],
   keybinds: {
     actions: { 'agents.new': '新しいプロファイル（プロファイルページ）', 'nav.back': '戻る', 'nav.forward': '進む' }
@@ -170,6 +185,10 @@ export const jaOverrides = {
       disable: '無効化',
       disabledMessage: name => `${name} MCP を無効にしました。機能 → MCP からいつでも再有効化できます。`,
       disableFailed: name => `${name} MCP を無効にできませんでした。`
+    },
+    configIssues: {
+      title: 'config.yaml に問題があります',
+      message: (count: number) => `config.yaml に ${count} 件の問題が見つかりました。修正するまで該当の設定は無視される場合があります。`
     },
     errors: {
       elevenLabsNeedsKey: 'ElevenLabs STT には ELEVENLABS_API_KEY が必要です。',
@@ -428,6 +447,7 @@ export const jaOverrides = {
       keybinds: 'キーボードショートカット',
       keysTools: 'ツール',
       keysSettings: '設定',
+      keysCustom: 'カスタム',
       mcp: 'MCP',
       archivedChats: 'アーカイブ済みチャット',
       sessions: 'セッション',
@@ -485,6 +505,16 @@ export const jaOverrides = {
       optional: '（任意）',
       createdOn: date => `追加日 ${date}`,
       deleteAction: '保存済み項目を削除',
+      editAction: '保存済み項目を編集',
+      editTitle: '保存済み項目を編集',
+      editDescription:
+        '保存したシークレットは再表示されません。保存済みの値を残すには、シークレット欄を空欄のままにしてください。',
+      editConfirm: '変更を保存',
+      saving: '保存中…',
+      updated: '保存済み項目を更新しました',
+      keepSecretPlaceholder: '空欄で現在の値を保持',
+      editUnsupported:
+        'このバージョンの Hermes では保存済み項目をまだ編集できません。Hermes を更新するか、この項目を削除して追加し直してください。',
       otpField: '認証キー',
       otpPlaceholder: 'Base32 シークレットまたは otpauth:// リンク',
       otpHint: '2FA を有効にするときにサイトが表示する「セットアップキー」。保存すると Hermes がコードを生成します。',
@@ -1176,7 +1206,16 @@ export const jaOverrides = {
     keys: {
       loading: 'API キーと認証情報を読み込み中...',
       failedLoad: 'API キーの読み込みに失敗しました',
-      empty: 'このカテゴリーにはまだ設定がありません。'
+      empty: 'このカテゴリーにはまだ設定がありません。',
+      customTitle: 'カスタムキー',
+      customHint:
+        '.env にある、Hermes 自身が定義していない環境変数です。スキル、スクリプト、MCP サーバー、独自のツールに使えます。',
+      addCustomKey: 'カスタムキーを追加',
+      customKeyName: '変数名',
+      customKeyNamePlaceholder: '例: MY_SERVICE_API_KEY',
+      customKeyExists: '同じ名前の変数がすでに存在します。',
+      invalidKeyName: '英字・数字・アンダースコアのみ使用できます（英字またはアンダースコアで始める必要があります）。',
+      add: '追加'
     },
     search: {
       placeholder: 'すべての設定を検索...',
@@ -2398,11 +2437,14 @@ export const jaOverrides = {
       copyId: 'ID をコピー',
       export: 'エクスポート',
       branchFrom: '分岐',
+      branchTag: branch => `ブランチ ${branch}`,
       rename: '名前を変更…',
       archive: 'アーカイブ',
       unarchive: 'アーカイブを解除',
       newWindow: '新しいウィンドウ',
       openInTerminal: 'ターミナルで開く',
+      alreadyOpen: 'すでに開いています',
+      openInNewTabAlreadyOpen: '新しいタブで開く、利用できません、すでに開いています',
       copyIdFailed: 'セッション ID をコピーできませんでした',
 
       sessionActions: 'セッションアクション',
@@ -3430,6 +3472,12 @@ export const jaOverrides = {
     advanced: {
       label: '詳細',
       description: '開発者向け。ターミナル、ファイル、差分、ステータスバー、レイアウトを設定したとおりに。'
+    },
+    actions: {
+      switchToAdvanced: '詳細モードに切り替え',
+      switchToSimple: 'シンプルモードに切り替え',
+      currentlySimple: '現在はシンプルモード',
+      currentlyAdvanced: '現在は詳細モード'
     }
   },
 
@@ -3648,6 +3696,7 @@ export const jaOverrides = {
       errorRetryScheduledCancel: 'キャンセル',
       errorStartNewSession: '新しいセッションを開始',
       errorSwitchProvider: 'プロバイダーを切り替え',
+      errorConnectProvider: '別のプロバイダーを使う',
       errorSignInAgain: provider => `${provider} に再度サインイン`,
       errorOauthExpired: provider =>
         `${provider} のサインインが期限切れか取り消されました。続けるには再度サインインしてください。`,
@@ -3664,6 +3713,11 @@ export const jaOverrides = {
       copyFullResponse: '回答全体をコピー',
       readAloudFullResponseHint: 'Shiftを押しながらクリック: 回答全体を読み上げ',
       contentRefusedNotice: 'このメッセージはモデルの安全フィルターによって拒否されました。別の内容でお試しください。',
+      failedTurnRetry: {
+        before: 'リクエストは処理されませんでした。まだ実行したい場合は、',
+        action: 'もう一度送信',
+        after: 'してください。'
+      },
       editMessage: 'メッセージを編集',
       pinPrompts: 'プロンプトを固定',
       unpinPrompts: 'プロンプトの固定を解除',
@@ -3937,6 +3991,8 @@ export const jaOverrides = {
     openImage: '画像を開く',
     downloadImage: '画像をダウンロード',
     savingImage: '画像を保存中',
+    previousImage: '前の画像',
+    nextImage: '次の画像',
     zoomIn: '拡大',
     zoomOut: '縮小',
     resetZoom: 'ズームをリセット',

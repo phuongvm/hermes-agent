@@ -25,6 +25,7 @@ vi.mock('@/store/gateway-kept-routes', () => ({ keepRoute }))
 
 const { $connectionsRegistry } = await import('@/store/connection-registry-state')
 const { $primaryGatewayRoute } = await import('@/store/gateway-primary-route')
+const { $fleetRoster } = await import('@/store/fleet-roster')
 const { startPersistentGateways } = await import('./gateway-persistence')
 
 const registry = (ids: string[]): DesktopConnectionsRegistry => ({
@@ -60,6 +61,7 @@ beforeEach(() => {
   openGatewayForAgent.mockResolvedValue(undefined)
   $primaryGatewayRoute.set({ connectionId: 'local', mode: 'local' })
   $connectionsRegistry.set(registry(['local', 'homelab', 'vps']))
+  $fleetRoster.set(null)
 })
 
 afterEach(() => {
@@ -440,4 +442,47 @@ it('ignores a reauth rejection from a dial that started before the primary route
   await vi.advanceTimersByTimeAsync(30_000)
 
   expect(openGatewayForAgent.mock.calls.filter(([id]) => id === 'homelab')).toHaveLength(1)
+})
+
+it('never keeps a synced Hermes Cloud machine the roster defers (asleep), and keeps it once the roster finds it awake', () => {
+  const cloud = (id: string) => ({
+    id,
+    kind: 'cloud' as const,
+    label: id,
+    cloudAccountId: 'acct',
+    cloudMachineId: `m-${id}`,
+    tokenPreview: null,
+    tokenSet: false
+  })
+  $connectionsRegistry.set({
+    ...registry(['local']),
+    connections: [...registry(['local']).connections, cloud('night-owl'), cloud('studio')]
+  })
+  stop = startPersistentGateways()
+  // No roster yet: neither machine is known awake, so neither is dialed.
+  expect(openGatewayForAgent).not.toHaveBeenCalled()
+
+  const source = (connectionId: string, error?: string) => ({
+    connectionId,
+    label: connectionId,
+    kind: 'cloud' as const,
+    reachable: true,
+    ...(error ? { error } : {})
+  })
+  $fleetRoster.set({ agents: [], sources: [source('night-owl', 'connect-on-demand'), source('studio')] })
+  expect(openGatewayForAgent.mock.calls).toEqual([['studio', 'default']])
+
+  openGatewayForAgent.mockClear()
+  vi.advanceTimersByTime(30_000)
+  expect(openGatewayForAgent.mock.calls).toEqual([['studio', 'default']])
+
+  // Studio falls asleep: its kept route is released and it is no longer redialed.
+  $fleetRoster.set({
+    agents: [],
+    sources: [source('night-owl', 'connect-on-demand'), source('studio', 'connect-on-demand')]
+  })
+  expect(released).toEqual(['studio'])
+  openGatewayForAgent.mockClear()
+  vi.advanceTimersByTime(30_000)
+  expect(openGatewayForAgent).not.toHaveBeenCalled()
 })

@@ -15,10 +15,13 @@ import {
   $sidebarStatusFilter
 } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
+import { machineOrderKey } from '@/store/portal-agent-order'
 import { $portalNonExplicitShelfSessions, $portalProjectSessions } from '@/store/portal-projects'
 import {
   $portalCarriedSessions,
+  $portalNoProjectPreviewSessions,
   sidebarPortalCarriedRows,
+  sidebarPortalNoProjectPreviewRows,
   withPortalCarriedMembership
 } from '@/store/portal-projects-carried'
 import { $sessionListProfileScope, messagingTotalsKey, sidebarProfileForScope } from '@/store/profile'
@@ -40,8 +43,10 @@ import { $removedSessionIds } from '@/store/session-removal'
 import { $archivedSessions, $archivedSessionsLoading, loadArchivedSessions } from '@/store/sidebar-archive'
 
 import { messagingPageOwners } from './portal/agent-paging'
+import { isDelegatedSubagent } from './portal/portal-branch-groups'
 import { filterPortalSessions, hasPortalSessionFilter } from './portal/portal-session-filter'
-import { sessionRowKey } from './simplified-session-identity'
+import { openProvisionalChat, useProvisionalChats } from './provisional-chats'
+import { sessionOwnerKey, sessionRowKey, useAmbientOwnerConnectionId } from './simplified-session-identity'
 import { ambiguousSessionIds, simplifiedPins } from './simplified-session-model'
 import { useIaSearchMetrics } from './use-ia-search-metrics'
 import { agentKey, sessionAgentKey, type SimplifiedAgent, useSimplifiedAgents, useSimplifiedOwner } from './use-simplified-agents'
@@ -63,6 +68,9 @@ function withReportedActivity(row: SessionInfo, reportedActivity: ReadonlyMap<st
 export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
   const { t } = useI18n()
   const owner = useSimplifiedOwner()
+  // The twin guard and the merged search rows read the ambient owner at render; subscribing
+  // here keys their memos on it, so a connection switch cannot leave them on the old machine.
+  const ambientOwner = useAmbientOwnerConnectionId()
   const pinWrites = useSimplifiedPinWrites(owner, props.onRetrySessions)
   const sessions = useStore($sessions)
   const messaging = useStore($messagingSessions)
@@ -71,6 +79,7 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
   const carried = useStore($portalCarriedSessions)
   const portalProjectSessions = useStore($portalProjectSessions)
   const portalNonExplicitShelf = useStore($portalNonExplicitShelfSessions)
+  const portalNoProjectPreview = useStore($portalNoProjectPreviewSessions)
   const pinIds = useStore($pinnedSessionIds)
   const unconfirmed = useStore($unconfirmedPinWrites)
   const activeSessionId = useStore($focusedStoredSessionId)
@@ -87,6 +96,9 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
   const archivedSessions = useStore($archivedSessions)
   const dotStates = useStore($sessionDotStateById)
   const filtering = hasPortalSessionFilter(statusFilter, showArchived)
+  // Unsent new chats are never in `$sessions`; they ride one provisional row each
+  // until a send turns the same identity into a listed chat (HADESK-587).
+  const provisionalChats = useProvisionalChats()
 
   useEffect(() => {
     if (showArchived) {
@@ -158,19 +170,28 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
       }
     }
 
-    // Older chats this window moved or pinned/running shelf rows come first, so a loaded row for the same chat replaces them.
+    const noProjectPreviewRows = sidebarPortalNoProjectPreviewRows(portalNoProjectPreview, owner).filter(
+      shelfRowAllowed
+    )
+
+    // Older chats this window moved or pinned/running/loose-preview rows come first, so a loaded row for the same chat replaces them.
     const pinned = withPortalCarriedMembership(pinWrites.rows, carriedRows, keyFor)
 
     return [
       ...new Map(
-        [...shelfRows, ...carriedRows, ...pinned, ...cron, ...messaging, ...sessions].map(row => [keyFor(row), row])
+        [...noProjectPreviewRows, ...shelfRows, ...carriedRows, ...pinned, ...cron, ...messaging, ...sessions].map(
+          row => [keyFor(row), row]
+        )
       ).values()
     ]
-      .filter(row => !row.hidden && !removed.has(row.id) && !removed.has(sessionRowKey(row)))
+      .filter(
+        row => !row.hidden && !isDelegatedSubagent(row) && !removed.has(row.id) && !removed.has(sessionRowKey(row))
+      )
       .sort((a, b) => (b.last_active ?? b.started_at) - (a.last_active ?? a.started_at))
   }, [
     carried,
     connectionsRegistry,
+    portalNoProjectPreview,
     portalNonExplicitShelf,
     portalProjectSessions,
     owner,
@@ -214,12 +235,13 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
                 ...(showArchived ? archivedCandidates : allCandidates)
                   .filter(matches)
                   .map(row => withReportedActivity(row, search.reportedActivity))
-              ].map(row => [sessionRowKey(row), row])
+              ].map(row => [sessionOwnerKey(row, row.id, ambientOwner), row])
             ).values()
           ]
         : restingPool,
     [
       allCandidates,
+      ambientOwner,
       archivedCandidates,
       isSearching,
       matches,
@@ -238,6 +260,7 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
     const visible = searchRows.filter(
       row =>
         !row.hidden &&
+        !isDelegatedSubagent(row) &&
         (showArchived
           ? Boolean(row.archived)
           : isSearching || (!row.archived && normalizeSessionSource(row.source) !== 'cron')) &&
@@ -245,8 +268,20 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
         !removed.has(sessionRowKey(row))
     )
 
-    return filterPortalSessions(visible, statusFilter, dotStates)
-  }, [dotStates, isSearching, removed, searchRows, showArchived, statusFilter])
+    const filtered = filterPortalSessions(visible, statusFilter, dotStates)
+    // Provisional rows belong to the resting, unfiltered list: a status filter
+    // (running, unread, …) has nothing to say about a chat that has never run,
+    // and the archived view is history the draft is not part of yet. In a search
+    // they compete by their own title like any other row.
+    const provisional =
+      showArchived || filtering
+        ? []
+        : isSearching
+          ? provisionalChats.filter(row => matches(row))
+          : provisionalChats
+
+    return provisional.length ? [...provisional, ...filtered] : filtered
+  }, [dotStates, filtering, isSearching, matches, provisionalChats, removed, searchRows, showArchived, statusFilter])
   useIaSearchMetrics(trimmedQuery, search.pending, search.failed, rows.length)
   const agents = useSimplifiedAgents(rows)
 
@@ -256,17 +291,31 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
     () =>
       showArchived
         ? []
-        : filterPortalSessions(simplifiedPins(all, pinIds, unconfirmed, pinWrites.value), statusFilter, dotStates),
-    [all, dotStates, pinIds, pinWrites.value, showArchived, statusFilter, unconfirmed]
+        : filterPortalSessions(simplifiedPins(all, pinIds, unconfirmed, pinWrites.value, ambientOwner), statusFilter, dotStates),
+    [all, ambientOwner, dotStates, pinIds, pinWrites.value, showArchived, statusFilter, unconfirmed]
   )
   const pinnedIds = useMemo(() => new Set(pinnedBase.map(row => sessionRowKey(row))), [pinnedBase])
-  const ambiguousIds = useMemo(() => ambiguousSessionIds([...all, ...rows]), [all, rows])
+  const ambiguousIds = useMemo(
+    () => ambiguousSessionIds([...all, ...rows], ambientOwner),
+    [all, ambientOwner, rows]
+  )
   const shared = {
+    contextSessions: all,
     searching: Boolean(query.trim()),
     activeSessionId,
     pinnedIds,
     pinPending: pinWrites.pending,
-    onResumeSession: props.onResumeSession,
+    onResumeSession: (id: string, row?: SessionInfo) => {
+      // A provisional row has no stored conversation to resume: it fronts the
+      // draft tab (or main workspace) that already owns the unsent prompt.
+      if (row?.provisional) {
+        openProvisionalChat(row.id)
+
+        return
+      }
+
+      props.onResumeSession(id, row)
+    },
     onDeleteSession: props.onDeleteSession,
     onArchiveSession: props.onArchiveSession,
     onBranchSession: props.onBranchSession,
@@ -314,7 +363,7 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
       const owner = row.connection_id || agents.owner
       setExpanded(current => ({
         ...current,
-        [JSON.stringify(['gateway', owner])]: true,
+        [JSON.stringify(['gateway', machineOrderKey(owner)])]: true,
         [sessionAgentKey(row, agents.owner)]: true
       }))
     }
