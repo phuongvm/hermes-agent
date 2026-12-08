@@ -275,3 +275,197 @@ async def test_gateway_expired_bridge_parked_goal_sweep_wakes_idle_session(
     assert "Finish cross-agent verification" in enqueued[0][1]
     assert GoalManager(session_id=sid).is_waiting() is False
 
+
+@pytest.mark.asyncio
+async def test_interleaved_turn_parking_on_bridge_withdraws_stale_queued_continuations(
+    isolated_hermes_home: Path,
+) -> None:
+    import asyncio
+    import json
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.run_busy import GatewayBusySessionMixin
+    from gateway.run_goals import GatewayGoalsMixin
+    from hermes_cli.bridge_correlations import (
+        record_open_bridge_correlation,
+        resolve_bridge_correlation_for_sessions,
+    )
+    from hermes_cli.goals import GoalManager
+
+    sid = "local-interleaved-e2e"
+    route = f"agent:main:local:dm:{sid}"
+    mgr = GoalManager(session_id=sid, default_max_turns=10)
+    mgr.set("Two-round bridge auto-iterate")
+
+    now = time.time()
+    record_open_bridge_correlation(
+        sid,
+        "corr-round-2",
+        hermes_home=isolated_hermes_home,
+        target_node="agent4070",
+        target_session="5aa3b70a-07e8-47f0-9740-eee2b3d9a1c8",
+        summary="Round 2 review",
+        ttl_seconds=900,
+        now=now,
+    )
+    assert mgr.evaluate_after_turn("Dispatched Round 2.")["verdict"] == "wait"
+
+    # 1. _goal_still_active_for_session must return False while parked in WAIT, without deactivating the goal
+    class _BusyProbe(GatewayBusySessionMixin):
+        pass
+
+    busy_probe = _BusyProbe()
+    assert GoalManager(session_id=sid).is_active() is True
+    assert busy_probe._goal_still_active_for_session(sid) is False
+
+    # Closing the correlation restores _goal_still_active_for_session -> True
+    assert (
+        resolve_bridge_correlation_for_sessions(
+            [sid],
+            "corr-round-2",
+            hermes_home=isolated_hermes_home,
+            resolution="admitted_reply",
+        )
+        is True
+    )
+    assert busy_probe._goal_still_active_for_session(sid) is True
+
+    # Re-open fresh Round 2 correlation to test _post_turn_goal_continuation queue withdrawal
+    record_open_bridge_correlation(
+        sid,
+        "corr-round-2b",
+        hermes_home=isolated_hermes_home,
+        target_node="agent4070",
+        target_session="5aa3b70a-07e8-47f0-9740-eee2b3d9a1c8",
+        summary="Round 2b review",
+        ttl_seconds=900,
+        now=now + 10.0,
+    )
+
+    local_source = SimpleNamespace(
+        platform=Platform.LOCAL,
+        chat_id=sid,
+        thread_id=None,
+        message_id=None,
+        user_id="local",
+    )
+    stale_cont = MessageEvent(
+        text="[Continuing toward your standing goal]\nGoal: Two-round bridge auto-iterate",
+        message_type=MessageType.TEXT,
+        source=local_source,
+    )
+    real_user_msg = MessageEvent(
+        text="Real queued user instruction",
+        message_type=MessageType.TEXT,
+        source=local_source,
+    )
+    adapter = SimpleNamespace(_pending_messages={route: stale_cont})
+
+    rows = [
+        SimpleNamespace(
+            admission_id="adm-goal-stale",
+            status="queued",
+            principal_id=f"automation:{route}",
+            target_session_id=sid,
+            request_id=json.dumps(["goal-continuation", route, "u-stale"], separators=(",", ":")),
+        ),
+        SimpleNamespace(
+            admission_id="adm-completion-keep",
+            status="queued",
+            principal_id=f"automation:{route}",
+            target_session_id=sid,
+            request_id=json.dumps(["completion", "proc-1", "u-comp"], separators=(",", ":")),
+        ),
+        SimpleNamespace(
+            admission_id="adm-bridge-keep",
+            status="queued",
+            principal_id="api:handoff",
+            target_session_id=sid,
+            request_id="bridge-reply-idem-1",
+        ),
+    ]
+    cancelled_ids: list[str] = []
+
+    class _FakeAdmissions:
+        def list(self, *, session_id: str, pending_only: bool = True):
+            assert session_id == sid
+            return list(rows)
+
+    class _FakeAuthority:
+        profile_id = "default"
+        persistence = SimpleNamespace(admissions=_FakeAdmissions())
+        sessions = {sid: SimpleNamespace(route=route, source=local_source)}
+
+        async def cancel_queued(self, actor: Any, ref: Any, admission_id: str):
+            cancelled_ids.append(admission_id)
+            return SimpleNamespace(outcome="cancelled")
+
+    entry = SimpleNamespace(
+        session_id=sid,
+        session_key=route,
+        origin=local_source,
+    )
+
+    class _GoalHookRunner(GatewayGoalsMixin, GatewayBusySessionMixin):
+        def __init__(self) -> None:
+            self.config = {}
+            self.session_authority = _FakeAuthority()
+            self.session_authority.runner = self  # type: ignore[attr-defined]
+            self.session_store = SimpleNamespace(
+                entries={route: entry},
+                get_entry=lambda k: entry if k == route else None,
+                lookup_by_session_key=lambda k: entry if k == route else None,
+            )
+            self._overflow_events = [stale_cont, real_user_msg]
+
+        def _overflow_queue(self, session_key: str):
+            return list(self._overflow_events) if session_key == route else []
+
+        def _peek_session_state(self, session_key: str):
+            outer = self
+
+            class _Conv:
+                @property
+                def queued_events(self):
+                    return outer._overflow_events
+
+                @queued_events.setter
+                def queued_events(self, val):
+                    outer._overflow_events = list(val)
+
+            return SimpleNamespace(conversation=_Conv())
+
+        async def _warm_goals_session_db(self, label: str) -> None:
+            return None
+
+        async def _post_turn_manager(self, session_entry: Any, label: str, attr: str, loader: Any):
+            factory = loader()
+            return factory(session_entry.session_id)
+
+        def _goal_max_turns_from_config(self) -> int:
+            return 10
+
+        async def _run_in_executor_with_context(self, fn, *args):
+            return await asyncio.to_thread(fn, *args)
+
+        async def _defer_goal_status_notice_after_delivery(self, source: Any, msg: str, run_generation=None):
+            return None
+
+        def _delivery_adapter_for(self, source: Any):
+            return adapter
+
+        def _session_key_for_source(self, source: Any) -> str:
+            return route
+
+    runner = _GoalHookRunner()
+    await runner._post_turn_goal_continuation(
+        session_entry=entry,
+        source=local_source,
+        final_response="Dispatched corr-round-2b and waiting for peer REPLY.",
+    )
+
+    assert GoalManager(session_id=sid).is_waiting() is True
+    assert route not in adapter._pending_messages
+    assert runner._overflow_events == [real_user_msg]
+    assert cancelled_ids == ["adm-goal-stale"]
+

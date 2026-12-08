@@ -321,6 +321,39 @@ def _queued_tick(row, process, route):
                for identity in _identities([row.request_id]))
 
 
+def _queued_goal_continuation(row, route) -> bool:
+    """Whether *row* is the gateway's own queued ``/goal`` continuation wake on *route*."""
+    if row.status != 'queued' or row.principal_id != 'automation:' + route:
+        return False
+    return any(len(identity) == 3 and identity[:2] == ['goal-continuation', route]
+               for identity in _identities([row.request_id]))
+
+
+async def withdraw_queued_goal_continuations(runner, source) -> int:
+    """Withdraw any queued ``goal-continuation`` automation admissions for *source* when the goal
+    parks in WAIT, completes, or pauses during an interleaved turn."""
+    import asyncio
+    from gateway.session_authorities import active_authority
+    from gateway.session_detached import route_entry
+    if source is None:
+        return 0
+    authority = active_authority(runner)
+    key = runner._session_key_for_source(source) if authority is not None else ''
+    entry = route_entry(authority, key) if authority is not None and key else None
+    if authority is None or entry is None:
+        return 0
+    pending = await asyncio.to_thread(
+        authority_persistence(authority).admissions.list,
+        session_id=_route_owner(authority, entry),
+    )
+    withdrawn = 0
+    for row in pending:
+        if _queued_goal_continuation(row, entry.session_key):
+            if await _withdraw(authority, row):
+                withdrawn += 1
+    return withdrawn
+
+
 async def _withdraw(authority, row):
     """Cancel the gateway's own queued automation *row*; False when it was claimed or settled first."""
     from gateway.session_contract import SessionActor
