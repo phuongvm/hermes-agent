@@ -168,12 +168,7 @@ _EXCLUDED_INFIXES = (".bak-t_",)
 
 def _is_excluded_filename(name: str) -> bool:
     """True when *name* matches an excluded runtime/backup filename rule without blanket ``.bak`` drops."""
-    return (
-        name in _EXCLUDED_NAMES
-        or name.startswith(_EXCLUDED_PREFIXES)
-        or any(infix in name for infix in _EXCLUDED_INFIXES)
-        or name.endswith(_EXCLUDED_SUFFIXES)
-    )
+    return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or any(x in name for x in _EXCLUDED_INFIXES) or name.endswith(_EXCLUDED_SUFFIXES)
 
 # Files ``hermes import`` must never overwrite, matched by basename so root and named profiles are
 # both covered. They hold runtime state namespaced to the SOURCE machine: ``gateway_state.json``
@@ -336,13 +331,7 @@ def _should_exclude(rel_path: Path, *, exclude_attachments: bool = False) -> boo
     return _is_excluded_filename(rel_path.name)
 
 
-def _iter_backup_files(
-    hermes_root: Path,
-    out_path: Path,
-    skipped_dirs: Optional[set] = None,
-    *,
-    exclude_attachments: bool = False,
-):
+def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None, *, exclude_attachments: bool = False):
     """Yield ``(abs_path, rel_path)`` for every file a full backup should hold.
 
     The one owner of the walk policy (directory pruning so os.walk never descends a multi-GB
@@ -522,25 +511,13 @@ def _collect_external_entries() -> tuple[list[tuple[Path, str]], list[str]]:
     return external_to_add, skipped_external
 
 
-def create_backup(
-    output: Optional[str] = None,
-    keep: int = 0,
-    exclude_attachments: bool = False,
-) -> bool:
-    """Create a zip backup of the Hermes home directory.
-
-    True when every selected file landed in the archive (or there was nothing to back up); False
-    when the zip was written but is incomplete — it is kept so the rest can still be restored, and
-    the caller turns False into exit status 1 so a cron/systemd timer never publishes a "successful"
-    archive that is missing state.db. Hard failures keep raising ``SystemExit``.
-    """
+def create_backup(output: Optional[str] = None, keep: int = 0, exclude_attachments: bool = False) -> bool:
+    """Create a zip backup of the Hermes home directory."""
     require_file_tooling("`hermes backup`")
     hermes_root = get_default_hermes_root()
-
     if not hermes_root.is_dir():
         print(f"Error: Hermes home directory not found at {hermes_root}")
         sys.exit(1)
-
     args = Namespace(output=output, keep=keep, exclude_attachments=bool(exclude_attachments))
     try:
         with _backup_operation_lock(hermes_root):
@@ -552,11 +529,7 @@ def create_backup(
 
 def run_backup(args, *, exclude_attachments: bool = False) -> bool:
     """CLI entrypoint delegating to :func:`create_backup`."""
-    return create_backup(
-        output=getattr(args, "output", None),
-        keep=getattr(args, "keep", 0),
-        exclude_attachments=bool(exclude_attachments or getattr(args, "exclude_attachments", False)),
-    )
+    return create_backup(output=getattr(args, "output", None), keep=getattr(args, "keep", 0), exclude_attachments=bool(exclude_attachments or getattr(args, "exclude_attachments", False)))
 
 
 def _run_backup_locked(args, hermes_root: Path, *, exclude_attachments: bool = False) -> bool:
@@ -567,14 +540,7 @@ def _run_backup_locked(args, hermes_root: Path, *, exclude_attachments: bool = F
     logger.info("backup phase=scan status=started")
     print(f"Scanning {display_hermes_home()} ...")
     skipped_dirs: set = set()
-    files_to_add: list[tuple[Path, Path]] = list(
-        _iter_backup_files(
-            hermes_root,
-            out_path,
-            skipped_dirs,
-            exclude_attachments=skip_attachments,
-        )
-    )
+    files_to_add: list[tuple[Path, Path]] = list(_iter_backup_files(hermes_root, out_path, skipped_dirs, exclude_attachments=skip_attachments))
     external_to_add, skipped_external = _collect_external_entries()
     if not files_to_add and not external_to_add:
         logger.info("backup phase=scan status=empty duration_ms=%.1f", (time.monotonic() - scan_started) * 1000)
