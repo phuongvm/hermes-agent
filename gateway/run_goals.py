@@ -382,6 +382,15 @@ class GatewayGoalsMixin:
                 source, msg, run_generation=run_generation)
         prompt = decision.get("continuation_prompt") or ""
         if not decision.get("should_continue") or not prompt or source is None:
+            if source is not None and decision.get("verdict") in ("wait", "waiting", "done", "blocked", "paused"):
+                with suppress(Exception):
+                    adapter = self._delivery_adapter_for(source)
+                    _quick_key = self._session_key_for_source(source)
+                    if adapter and _quick_key:
+                        self._clear_goal_pending_continuations(_quick_key, adapter)
+                    if getattr(source, "platform", None) == Platform.LOCAL:
+                        from gateway.session_automation import withdraw_queued_goal_continuations
+                        await withdraw_queued_goal_continuations(self, source)
             return
         if getattr(source, "platform", None) == Platform.LOCAL:
             # A local session's adapter FIFO has no reader: its turns are authority admissions.

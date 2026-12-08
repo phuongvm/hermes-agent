@@ -344,7 +344,8 @@ class GatewayBusySessionMixin:
             return False
         try:
             from hermes_cli.goals import GoalManager
-            return GoalManager(session_id=session_id).is_active()
+            mgr = GoalManager(session_id=session_id)
+            return mgr.is_active() and not mgr.is_waiting()
         except Exception as exc:
             logger.debug("goal continuation: active-state recheck failed: %s", exc)
             return False
