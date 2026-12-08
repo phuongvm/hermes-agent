@@ -9,6 +9,7 @@ import sys
 import time
 import zipfile
 import zlib
+from argparse import Namespace
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -101,6 +102,7 @@ _EXCLUDED_DIRS = {
     ".venv", "venv", "site-packages",
     # Tool / build caches — all regeneratable.
     ".cache", ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "watchdog_packager_cache", "watchdog_control_gate_venvs", "bin",
     # Ephemeral scheduler admission tickets.
     "admissions",
 }
@@ -122,12 +124,13 @@ _KEPT_CACHE_SUBDIRS = {
     "images", "audio", "videos", "documents", "screenshots", "citations", GENERATED_SUBDIR}
 
 
-def _in_excluded_root_dir(rel_path: Path) -> bool:
+def _in_excluded_root_dir(rel_path: Path, *, exclude_attachments: bool = False) -> bool:
     """True when *rel_path* is inside a regenerable tree at a profile-home root, a host-managed tree at
-    the Hermes root, or is the bridge log."""
+    the Hermes root, an opt-out ``attachments/`` root, or is the bridge log."""
     parts = rel_path.parts
     root_entry = profile_root_entry(parts)
     if (root_entry in _EXCLUDED_ROOT_DIRS or root_entry in _EXCLUDED_BACKUP_ROOT_DIRS
+            or (exclude_attachments and root_entry == "attachments")
             or parts[0] in HOST_MANAGED_ROOT_DIRS):
         return True
     if len(parts) >= 3 and parts[0] == "profiles":
@@ -157,8 +160,20 @@ _EXCLUDED_NAMES = {
 # operator-recovery artifact that must move as a unit (manifest + image + WAL), never partially.
 _EXCLUDED_PREFIXES = (
     "state.db.pre-update-emergency-", "state.db.replaced-",  # .replaced-: what the update guard overwrote
+    "state.db.bak",
     f"state.db{RETIRED_GENERATION_DIR_SUFFIX}",
 )
+_EXCLUDED_INFIXES = (".bak-t_",)
+
+
+def _is_excluded_filename(name: str) -> bool:
+    """True when *name* matches an excluded runtime/backup filename rule without blanket ``.bak`` drops."""
+    return (
+        name in _EXCLUDED_NAMES
+        or name.startswith(_EXCLUDED_PREFIXES)
+        or any(infix in name for infix in _EXCLUDED_INFIXES)
+        or name.endswith(_EXCLUDED_SUFFIXES)
+    )
 
 # Files ``hermes import`` must never overwrite, matched by basename so root and named profiles are
 # both covered. They hold runtime state namespaced to the SOURCE machine: ``gateway_state.json``
@@ -281,8 +296,7 @@ def _iter_external_files(base: Path) -> list[Path]:
         dirnames[:] = prune_backup_staging(
             Path(dirpath), [d for d in dirnames if d not in _EXCLUDED_DIRS])
         files.extend(fp for fp in (Path(dirpath) / f for f in filenames)
-                     if not (_is_non_regular_path(fp) or fp.name in _EXCLUDED_NAMES
-                             or fp.name.endswith(_EXCLUDED_SUFFIXES)))
+                     if not (_is_non_regular_path(fp) or _is_excluded_filename(fp.name)))
     return files
 
 
@@ -311,19 +325,24 @@ def _is_link_path(path: Path) -> bool:
     return os.name == "nt" and bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _should_exclude(rel_path: Path) -> bool:
+def _should_exclude(rel_path: Path, *, exclude_attachments: bool = False) -> bool:
     """Return True if *rel_path* (relative to hermes root) should be skipped."""
     parts = rel_path.parts
-    if _in_excluded_root_dir(rel_path):
+    if _in_excluded_root_dir(rel_path, exclude_attachments=exclude_attachments):
         return True
     # ``hermes-agent`` only matches at the root level; nested same-named dirs are preserved.
     if any(p in _EXCLUDED_DIRS and (p != "hermes-agent" or p == parts[0]) for p in parts):
         return True
-    name = rel_path.name
-    return name in _EXCLUDED_NAMES or name.startswith(_EXCLUDED_PREFIXES) or name.endswith(_EXCLUDED_SUFFIXES)
+    return _is_excluded_filename(rel_path.name)
 
 
-def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional[set] = None):
+def _iter_backup_files(
+    hermes_root: Path,
+    out_path: Path,
+    skipped_dirs: Optional[set] = None,
+    *,
+    exclude_attachments: bool = False,
+):
     """Yield ``(abs_path, rel_path)`` for every file a full backup should hold.
 
     The one owner of the walk policy (directory pruning so os.walk never descends a multi-GB
@@ -337,7 +356,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
         kept = [
             d for d in dirnames
             if (d not in _EXCLUDED_DIRS or (d == "hermes-agent" and not is_root))
-            and not _in_excluded_root_dir(rel_dir / d)]
+            and not _in_excluded_root_dir(rel_dir / d, exclude_attachments=exclude_attachments)]
         if skipped_dirs is not None:
             skipped_dirs.update(str(rel_dir / d) for d in set(dirnames) - set(kept))
         # No walk may follow a junction.
@@ -348,7 +367,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             fpath = hermes_root / rel
             # zipfile.write() follows file symlinks, so skip links before any archive write can
             # copy data from outside HERMES_HOME; never archive the output zip into itself.
-            if _should_exclude(rel):
+            if _should_exclude(rel, exclude_attachments=exclude_attachments):
                 continue
             if _is_non_regular_path(fpath):
                 continue
@@ -503,7 +522,11 @@ def _collect_external_entries() -> tuple[list[tuple[Path, str]], list[str]]:
     return external_to_add, skipped_external
 
 
-def run_backup(args) -> bool:
+def create_backup(
+    output: Optional[str] = None,
+    keep: int = 0,
+    exclude_attachments: bool = False,
+) -> bool:
     """Create a zip backup of the Hermes home directory.
 
     True when every selected file landed in the archive (or there was nothing to back up); False
@@ -518,22 +541,40 @@ def run_backup(args) -> bool:
         print(f"Error: Hermes home directory not found at {hermes_root}")
         sys.exit(1)
 
+    args = Namespace(output=output, keep=keep, exclude_attachments=bool(exclude_attachments))
     try:
         with _backup_operation_lock(hermes_root):
-            return _run_backup_locked(args, hermes_root)
+            return _run_backup_locked(args, hermes_root, exclude_attachments=bool(exclude_attachments))
     except BackupInProgressError as exc:
         print(f"Error: {exc}")
         raise SystemExit(2) from exc
 
 
-def _run_backup_locked(args, hermes_root: Path) -> bool:
+def run_backup(args, *, exclude_attachments: bool = False) -> bool:
+    """CLI entrypoint delegating to :func:`create_backup`."""
+    return create_backup(
+        output=getattr(args, "output", None),
+        keep=getattr(args, "keep", 0),
+        exclude_attachments=bool(exclude_attachments or getattr(args, "exclude_attachments", False)),
+    )
+
+
+def _run_backup_locked(args, hermes_root: Path, *, exclude_attachments: bool = False) -> bool:
     """Write a full backup while the cross-process backup slot is held."""
     out_path = _resolve_backup_output_path(args.output)
+    skip_attachments = bool(exclude_attachments or getattr(args, "exclude_attachments", False))
     scan_started = time.monotonic()
     logger.info("backup phase=scan status=started")
     print(f"Scanning {display_hermes_home()} ...")
     skipped_dirs: set = set()
-    files_to_add: list[tuple[Path, Path]] = list(_iter_backup_files(hermes_root, out_path, skipped_dirs))
+    files_to_add: list[tuple[Path, Path]] = list(
+        _iter_backup_files(
+            hermes_root,
+            out_path,
+            skipped_dirs,
+            exclude_attachments=skip_attachments,
+        )
+    )
     external_to_add, skipped_external = _collect_external_entries()
     if not files_to_add and not external_to_add:
         logger.info("backup phase=scan status=empty duration_ms=%.1f", (time.monotonic() - scan_started) * 1000)
