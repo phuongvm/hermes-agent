@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, Literal, Optional
 from agent.message_metadata import append_message
 from agent.reasoning_promotion import answer_in_reasoning_capability
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
+from agent.response_sanitizer import sanitize_assistant_response
 from agent.stream_delivery import publish_held_final_row, settle_handoff_hold
 from agent.turn_failure_copy import stamp_failure
 from agent.turn_empty_response import (
@@ -343,6 +344,9 @@ def finish_text_response(
         truncated_response_parts, length_continue_retries = [], 0
 
     final_response = agent._strip_think_blocks(final_response).strip()
+    # Same Gemini glitch scrub as the stored row (chat_completion_helpers storage boundary),
+    # so the delivered reply never carries a leaked thought block or foreign-script token.
+    final_response = sanitize_assistant_response(final_response)[0].strip()
 
     # A provider may end a degenerate loop normally with finish_reason="stop" instead of
     # exhausting its output cap (#100716). Check every completed visible text response before

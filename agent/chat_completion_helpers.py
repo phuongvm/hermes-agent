@@ -53,6 +53,7 @@ from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_
     separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
 from agent.local_prompt_progress import prompt_progress, with_prompt_progress
 from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
+from agent.response_sanitizer import extract_corrupted_thought_block, sanitize_assistant_response
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int
@@ -1532,6 +1533,9 @@ def _assistant_reasoning_text(agent, assistant_message) -> Optional[str]:
         think_blocks = re.findall(r'<think>(.*?)</think>', content, flags=re.DOTALL)
         if think_blocks:
             reasoning_text = "\n\n".join(b.strip() for b in think_blocks if b.strip()) or None
+        else:
+            # Gemini corrupted thought block ("점thinking\n...점reply") leaked into content.
+            reasoning_text = extract_corrupted_thought_block(content)[0] or None
     if reasoning_text and agent.verbose_logging:
         logging.debug(f"Captured reasoning ({len(reasoning_text)} chars): {reasoning_text}")
     # When streaming is active the reasoning was already displayed during the
@@ -1552,6 +1556,8 @@ def _assistant_content_for_storage(agent, assistant_message):
     content = _sanitize_surrogates(flatten_message_text(getattr(assistant_message, "content", None)))
     if isinstance(content, str) and content:
         content = agent._strip_think_blocks(content).strip()
+        # Gemini glitches: leaked corrupted thought block + isolated foreign-script tokens.
+        content = sanitize_assistant_response(content)[0].strip()
         if content:
             from agent.redact_phone_policy import redact_assistant_reply
             content = redact_assistant_reply(content)
