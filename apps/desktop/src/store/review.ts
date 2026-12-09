@@ -207,52 +207,39 @@ export async function refreshReview(): Promise<boolean> {
     reviewRefreshTimer = null
   }
 
-  const initialCwd = repoCwd()
-  const intentCwd = initialCwd
+  const intentCwd = repoCwd()
+  const seq = (reviewRefreshSeq += 1)
 
-  if (!$reviewOpen.get() || !initialCwd) {
+  if (!$reviewOpen.get() || !intentCwd) {
     $reviewFiles.set([])
     $reviewGitRoot.set(null)
-    $reviewIsRepo.set(Boolean(initialCwd && desktopGit()?.review))
+    $reviewIsRepo.set(Boolean(intentCwd && desktopGit()?.review))
 
-    // Critical: clear loading on the no-cwd / not-a-repo path too. It's set
-    // true (optimistically) before a refresh is scheduled, so skipping it here
-    // strands the pane on a forever-skeleton for a fresh, detached chat.
+    // Repo moves set loading optimistically before scheduling a refresh.
     $reviewLoading.set(false)
 
     return false
   }
 
-  const seq = (reviewRefreshSeq += 1)
   const selectionSeq = reviewSelectionSeq
-  const ownsList = () => seq === reviewRefreshSeq && repoCwd() === intentCwd
+  const ownsList = () => seq === reviewRefreshSeq && $reviewOpen.get() && repoCwd() === intentCwd
+  const resolvedRoot = await desktopGitRoot(intentCwd).catch(() => null)
 
-  try {
-    const resolvedRoot = await desktopGitRoot(initialCwd).catch(() => null)
-
-    if (seq === reviewRefreshSeq && repoCwd() === initialCwd) {
-      $reviewGitRoot.set(resolvedRoot?.trim() || null)
-    }
-  } catch {
-    if (seq === reviewRefreshSeq && repoCwd() === initialCwd) {
-      $reviewGitRoot.set(null)
-    }
+  // Both the root lookup and the list read can outlive their review intent.
+  // A stale lookup must not dispatch against the now-active repository.
+  if (!ownsList()) {
+    return false
   }
 
+  $reviewGitRoot.set(resolvedRoot?.trim() || null)
   const ctx = reviewCtx()
 
-  if (!$reviewOpen.get() || !ctx) {
-    if (ownsList()) {
-      $reviewFiles.set([])
-      $reviewIsRepo.set(Boolean(ctx))
+  if (!ctx) {
+    $reviewFiles.set([])
+    $reviewIsRepo.set(false)
+    $reviewLoading.set(false)
 
-      // Critical: clear loading on the no-cwd / not-a-repo path too. It's set
-      // true (optimistically) before a refresh is scheduled, so skipping it here
-      // strands the pane on a forever-skeleton for a fresh, detached chat.
-      $reviewLoading.set(false)
-    }
-
-    return ownsList()
+    return false
   }
 
   const { cwd, review } = ctx
@@ -295,7 +282,7 @@ export async function refreshReview(): Promise<boolean> {
       $reviewFiles.set([])
     }
 
-    return ownsList()
+    return false
   } finally {
     if (ownsList()) {
       $reviewLoading.set(false)

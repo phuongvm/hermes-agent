@@ -462,6 +462,7 @@ def test_a_transfer_brings_the_routines_paused_and_a_plain_keep_host_import_does
     assert _import_report(log, 4242).get("routines_paused") == (2 if transfer else None)
 
 
+@pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("live_mode", [0o640, None])
 def test_the_paused_routine_list_gets_the_owner_and_mode_a_plain_restore_gives_it(homes, monkeypatch, live_mode):
     """Pausing rewrites the job list in a staging store, but the published file still takes the

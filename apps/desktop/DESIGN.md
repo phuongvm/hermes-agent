@@ -1057,6 +1057,7 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 | `--page-content-inset` | `1.5rem` | ″ | The least a page's column keeps clear of its stage's sides, when the stage is narrower than the column. `(max-width: 639.98px)`: `1rem`. |
 | `--portal-scroll-edge-fade` | `1.5rem` | ″ | How far a sideways scroller's trailing edge fades while more follows (portal-pages.css). |
 | `--page-content-max-width` | `calc(var(--portal-column-page) + 2 * var(--page-content-inset))` | ″ |  |
+| `--portal-directory-column-gap` | `clamp(1.5rem, calc(10cqw - 2.5rem), 4rem)` | ″ | Two-column directory grids (Agents, Connections › Apps, Connections › Messaging) scale their column gap with their wrapper's available content width: 24px at 640px, 40px at 800px, and 64px from 1040px up (HADESK-605). |
 | `--portal-scrollbar-size` | `0.5rem` | ″ | The app's scrollbar (styles.css draws every native scroller's at this width): what a scrolling page stage reserves on both sides and gives back from its gutters. |
 | `--portal-page-end-space` | `2rem` | ″ | The space a page scroller keeps below its last row, under its bottom fade. |
 | `--portal-page-top` | `3rem` | ″ | The page header (PageHeader, app/redesign/page-header.tsx), one geometry for every routed page so its H1 sits at the same y on all of them: 48 from the top of the content area (HADESK-387), a title block that always reserves the agent header's 68 (877:4166: 56 tile, or H1 44 + 6 + one 13px line), 24 to the tabs and from the tabs to the content (877:4166 gap 24), 32h tabs (877:4200) and the page rhythm of 24 between sections and after a heading with no tabs. A detail page's breadcrumb (12/16 + 8 above the H1) sits inside that 48 band: its container starts at --portal-page-top-breadcrumb so the H1 never moves. `(max-width: 639.98px)`: `1.5rem`. |
@@ -1534,8 +1535,10 @@ the composer card, the sidebar's agent slabs) and the skin's own primary (`--dt-
 shared component's default button outside pages and dialogs still paints) stay as they are. Every
 accent keeps the blue's AA duties in both modes (`tokens/portal-accent-contrast.test.ts`).
 
-A newcomer's empty chat is headed like the splash ("Welcome to Hermes", Figma 18695:18388) and the
-composer asks for a task instead of rotating starters (`app/discovery/starter-ideas.tsx`). The
+A newcomer's empty chat is headed in two lines ("Welcome to Hermes Agent" over "What would you like
+your agent to work on?", Figma 18695:18388; the heading names the hosted Portal where sign up is
+required) and the composer asks for a task instead of rotating starters
+(`app/discovery/starter-ideas.tsx`). The
 starter-idea strip the spec drew under it (four ideas with their glyphs, then Hide) was removed
 (HADESK-65). Where the visitor must sign up before anything runs (`store/visitor-access.ts`; no page
 served today asks it), the composer's model

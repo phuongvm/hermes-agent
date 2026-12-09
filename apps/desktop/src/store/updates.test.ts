@@ -5,7 +5,7 @@ import { setApiRequestConnection, setApiRequestProfile } from '@/api/client'
 import type { DesktopUpdateStatus, DesktopVersionInfo } from '@/global'
 import { en } from '@/i18n/en'
 
-const storage = new Map<string, string>()
+const storage = vi.hoisted(() => new Map<string, string>())
 
 vi.mock('@/lib/storage', () => ({
   persistBoolean: (key: string, value: boolean) => {

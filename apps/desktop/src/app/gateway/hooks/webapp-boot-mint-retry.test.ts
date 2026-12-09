@@ -11,13 +11,7 @@ import {
   BrowserTimeoutError
 } from '@/lib/browser-transport'
 
-import {
-  decideBootRetry,
-  isRetryableWebappMintError,
-  WEBAPP_BOOT_RETRY_BASE_DELAY_MS,
-  WEBAPP_BOOT_RETRY_CAP_MS,
-  WEBAPP_BOOT_RETRY_MAX_ELAPSED_MS
-} from './webapp-boot-mint-retry'
+import { decideBootRetry, isRetryableWebappMintError, WEBAPP_BOOT_RETRY_MAX_ELAPSED_MS } from './webapp-boot-mint-retry'
 
 afterEach(() => {
   document.documentElement.removeAttribute('data-hermes-desktop-host')
@@ -61,7 +55,7 @@ describe('isRetryableWebappMintError', () => {
 })
 
 describe('decideBootRetry', () => {
-  it('uses faster Webapp backoff with full jitter and bounds total elapsed budget', async () => {
+  it('uses faster Webapp backoff with equal jitter and bounds total elapsed budget', async () => {
     document.documentElement.dataset.hermesDesktopHost = 'browser'
     vi.spyOn(Math, 'random').mockReturnValue(0.5)
 
@@ -77,7 +71,7 @@ describe('decideBootRetry', () => {
       startedAt: 1_000
     })
 
-    expect(decision0).toEqual({ delayMs: WEBAPP_BOOT_RETRY_BASE_DELAY_MS * 0.5, retry: true })
+    expect(decision0).toEqual({ delayMs: 375, retry: true })
 
     const decision4 = await decideBootRetry({
       attempt: 4,
@@ -91,21 +85,26 @@ describe('decideBootRetry', () => {
       startedAt: 1_000
     })
 
-    expect(decision4).toEqual({ delayMs: WEBAPP_BOOT_RETRY_CAP_MS * 0.5, retry: true })
+    expect(decision4).toEqual({ delayMs: 3_000, retry: true })
 
-    const budgetExhausted = await decideBootRetry({
+    const budgetInput = {
       attempt: 2,
       bootFailureIsRetryable: async () => false,
       connection: { connectionId: 'local' },
       defaultBaseDelayMs: 2_000,
       error: new BrowserTimeoutError('/api/webapp/socket-ticket', 20_000),
       maxAttempts: 5,
-      now: 1_000 + WEBAPP_BOOT_RETRY_MAX_ELAPSED_MS,
-      stage: 'minting',
+      stage: 'minting' as const,
       startedAt: 1_000
+    }
+    const deadline = budgetInput.startedAt + WEBAPP_BOOT_RETRY_MAX_ELAPSED_MS
+    // Attempt 2 waits 1,500 ms at random=0.5; it must fit strictly inside the budget.
+    await expect(decideBootRetry({ ...budgetInput, now: deadline - 1_501 })).resolves.toEqual({
+      delayMs: 1_500,
+      retry: true
     })
-
-    expect(budgetExhausted).toEqual({ retry: false })
+    await expect(decideBootRetry({ ...budgetInput, now: deadline - 1_500 })).resolves.toEqual({ retry: false })
+    await expect(decideBootRetry({ ...budgetInput, now: deadline })).resolves.toEqual({ retry: false })
   })
 
   it('does not apply Webapp mint retry to native hosts or relayed secondary connections', async () => {

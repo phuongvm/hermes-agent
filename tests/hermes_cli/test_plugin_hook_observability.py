@@ -13,7 +13,6 @@ from hermes_cli.plugins import (
     PluginContext,
     PluginManager,
     PluginManifest,
-    _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE,
 )
 import hermes_cli.plugins_dispatch as dispatch
 
@@ -54,9 +53,9 @@ def test_ownership_recorded_for_bound_partial_and_closure_without_mutating_calla
     assert not hasattr(bound_cb, "_hermes_plugin_name")
     assert "_hermes_plugin_name" not in closure_cb.__dict__
 
-    assert manager._hook_callback_meta(bound_cb)[1] == "nerve"
-    assert manager._hook_callback_meta(partial_cb)[1] == "nerve"
-    assert manager._hook_callback_meta(closure_cb)[1] == "nerve"
+    assert manager._hook_callback_meta("post_tool_call", bound_cb)[1] == "nerve"
+    assert manager._hook_callback_meta("post_tool_call", partial_cb)[1] == "nerve"
+    assert manager._hook_callback_meta("post_tool_call", closure_cb)[1] == "nerve"
     assert h_bound.active and h_partial.active and h_closure.active
 
 
@@ -73,19 +72,21 @@ def test_ownership_cleaned_up_on_dispose_and_unload_preserving_shared_callback(m
     h2 = ctx.register_hook("post_tool_call", shared_cb)
     ctx.register_hook("post_tool_call", other_cb)
 
-    # Disposing one hook keeps ownership while still registered on the second hook.
+    # Disposal removes only the ownership for that hook.
     h1.dispose()
-    assert manager._hook_callback_meta(shared_cb)[1] == "nerve"
+    assert manager._hook_callback_meta("pre_tool_call", shared_cb)[1] == shared_cb.__module__
+    assert manager._hook_callback_meta("post_tool_call", shared_cb)[1] == "nerve"
 
-    # Disposing the last hook registration releases ownership for shared_cb.
     h2.dispose()
-    assert manager._hook_callback_meta(shared_cb)[1] == shared_cb.__module__
+    assert manager._hook_callback_meta("post_tool_call", shared_cb)[1] == shared_cb.__module__
 
     # Unloading the plugin releases remaining callback ownership entries.
-    assert manager._hook_callback_meta(other_cb)[1] == "nerve"
+    assert manager._hook_callback_meta("post_tool_call", other_cb)[1] == "nerve"
     manager.unload("nerve")
-    assert id(other_cb) not in manager._hook_callback_owners
-    assert manager._hook_callback_meta(other_cb)[1] == other_cb.__module__
+    assert ("post_tool_call", id(other_cb)) not in manager._hook_owners
+    assert manager._hook_callback_meta("post_tool_call", other_cb)[1] == other_cb.__module__
+    # Disposal and unload must not leave either callback in the legacy ID-only ledger.
+    assert {id(shared_cb), id(other_cb)}.isdisjoint(vars(manager).get("_hook_callback_owners", {}))
 
 
 def test_ownership_fallback_order_for_unregistered_callbacks(manager):
@@ -105,10 +106,10 @@ def test_ownership_fallback_order_for_unregistered_callbacks(manager):
 
     anon_cb = _AnonymousCallable()
 
-    assert manager._hook_callback_meta(tagged_cb)[1] == "legacy-attr-plugin"
-    assert manager._hook_callback_meta(module_cb)[1] == __name__
-    assert manager._hook_callback_meta(anon_cb)[1] == "unknown"
-    assert manager._hook_callback_meta(anon_cb)[2] == "unknown"
+    assert manager._hook_callback_meta("post_tool_call", tagged_cb)[1] == "legacy-attr-plugin"
+    assert manager._hook_callback_meta("post_tool_call", module_cb)[1] == __name__
+    assert manager._hook_callback_meta("post_tool_call", anon_cb)[1] == "unknown"
+    assert manager._hook_callback_meta("post_tool_call", anon_cb)[2] == "unknown"
 
 
 def test_sync_hook_timeout_warning_emits_owner_module_budget_and_elapsed(manager, monkeypatch, caplog):
@@ -258,7 +259,11 @@ def test_async_hook_timeout_logs_owner_module_elapsed_and_fails_closed_for_polic
         pol_res = asyncio.run(manager.ainvoke_hook("pre_tool_call", tool_name="bash", tool_call_id="a2"))
 
     assert obs_res == []
-    assert pol_res == [{"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE}]
+    assert pol_res == [{
+        "action": "block",
+        "message": ("pre_tool_call plugin 'guard' timed out or is still running "
+                    "(disable or fix plugin 'guard' if tools remain blocked)"),
+    }]
 
     msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(msgs) == 2

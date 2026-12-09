@@ -49,6 +49,9 @@ function dispatchPairedTabWake() {
   window.dispatchEvent(new Event('focus'))
 }
 
+// The first reconnect uses 75% of its 1,000 ms ceiling at random=0.5.
+const FIRST_RECONNECT_DELAY_MS = 750
+
 async function flushAsync() {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(0)
@@ -168,7 +171,7 @@ function resetGatewayFixtureState() {
 
 beforeEach(() => {
   vi.useFakeTimers()
-  vi.spyOn(Math, 'random').mockReturnValue(1)
+  vi.spyOn(Math, 'random').mockReturnValue(0.5)
   FakeWebSocket.mode = 'open'
   FakeWebSocket.instances = []
   FakeWebSocket.pingMode = 'pong'
@@ -325,7 +328,11 @@ describe('useGatewayBoot primary request recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS - 1)
+    })
+    expect(fixture.getMintCalls()).toBe(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
     })
     expect(fixture.getMintCalls()).toBe(2)
 
@@ -362,7 +369,7 @@ describe('useGatewayBoot primary request recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS)
     })
     expect(fixture.getMintCalls()).toBe(2)
 
@@ -430,11 +437,15 @@ describe('useGatewayBoot primary request recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS)
     })
 
     expect(fixture.getMintCalls()).toBe(2)
     expect(FakeWebSocket.instances).toHaveLength(2)
+    // FakeWebSocket emits open on the next timer tick after construction.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
     expect(configCalls).toBe(2)
     expect(configPublishPredicates[1]?.()).toBe(true)
     expect(sessionPublishPredicates).toHaveLength(2)

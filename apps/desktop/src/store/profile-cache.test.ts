@@ -1,5 +1,5 @@
 import { atom } from 'nanostores'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { setApiRequestConnection } from '@/api/client'
 import type { DesktopAgentRoster, HermesConnection } from '@/global'
@@ -13,7 +13,7 @@ vi.mock('@/store/starmap', () => ({ reloadOpenStarmapGraph: vi.fn(), resetStarma
 const { $profiles, $profilesByConnection, invalidateProfileListFetches, refreshActiveProfile, refreshProfiles } =
   await import('./profile')
 
-const { $connection } = await import('./session')
+const { $connection, $gatewayState } = await import('./session')
 
 const profile = (name: string): ProfileInfo => ({
   name,
@@ -38,7 +38,12 @@ function activate(connectionId: string) {
   $connection.set(descriptor(connectionId))
 }
 
+beforeEach(() => {
+  $gatewayState.set('open')
+})
+
 afterEach(() => {
+  $gatewayState.set('idle')
   _resetFleetRosterForTests()
   invalidateProfileListFetches()
   $connection.set(null)
