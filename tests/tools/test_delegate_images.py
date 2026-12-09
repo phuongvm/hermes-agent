@@ -93,6 +93,49 @@ def test_child_run_sends_multimodal_goal_turn(tmp_path):
     assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
 
 
+class _RouterChild:
+    """A named custom-provider child as runtime resolution leaves it (``custom`` + its requested name)."""
+    provider = "custom"
+    requested_provider = "custom:ai-router"
+    model = "cb-reviewer"
+
+
+def _write_route_config(*, supports_vision: bool) -> None:
+    from hermes_constants import get_hermes_home
+    get_hermes_home().joinpath("config.yaml").write_text(
+        "agent:\n  image_input_mode: auto\n"
+        "auxiliary:\n  vision:\n    provider: custom:ai-router\n    model: cb-aux-vision\n"
+        "providers:\n  ai-router:\n    models:\n      cb-reviewer:\n"
+        f"        supports_vision: {'true' if supports_vision else 'false'}\n",
+        encoding="utf-8",
+    )
+
+
+def test_aux_vision_preference_does_not_demote_a_vision_capable_child(tmp_path):
+    """An explicit auxiliary.vision backend turned every delegated image into a path hint, so a vision-capable
+    child never received the pixels the task forwarded. The task's images are a pixel contract."""
+    _write_route_config(supports_vision=True)
+    path = _png(tmp_path)
+    msg = _build_child_goal_message("Audit the capture", [path], _RouterChild())
+    assert isinstance(msg, list)
+    assert [p["image_url"]["url"] for p in msg if p.get("type") == "image_url"] == [
+        "data:image/png;base64," + base64.b64encode(_PNG).decode()
+    ]
+    # Main-turn attachment policy is unchanged: the same route still sends user images through auxiliary.vision.
+    from agent.image_routing import decide_image_input_mode
+    from hermes_cli.config import load_config_readonly
+    assert decide_image_input_mode(
+        "custom", "cb-reviewer", load_config_readonly(), requested_provider="custom:ai-router",
+    ) == "text"
+
+
+def test_text_only_child_keeps_vision_analyze_hints_under_aux_vision(tmp_path):
+    _write_route_config(supports_vision=False)
+    path = _png(tmp_path)
+    msg = _build_child_goal_message("Audit the capture", [path], _RouterChild())
+    assert isinstance(msg, str) and f"[Image attached at: {path}]" in msg and "base64" not in msg
+
+
 def test_images_advertised_per_task_only():
     item = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]
     assert item["properties"]["images"]["type"] == "array" and "images" not in item["required"]

@@ -872,7 +872,8 @@ def _is_image_url(ref: str) -> bool:
 def _build_child_goal_message(goal: str, images: list[str], child) -> Any:
     """The child's first user message when a task forwards ``images``.
 
-    Routing reuses the inbound-image policy (``agent.image_routing``, honouring ``agent.image_input_mode``): a
+    Routing reuses the inbound-image policy (``agent.image_routing``, honouring ``agent.image_input_mode`` but not
+    the main turn's ``auxiliary.vision`` preference): a
     vision-capable child gets an OpenAI-style content list (text part + one ``image_url`` part per image; local files
     as data URLs behind the read guard, http(s)/data URLs verbatim); otherwise the goal gains ``[Image attached …]``
     hint lines for ``vision_analyze``. Any failure degrades to the text-only goal so image plumbing never breaks a
@@ -888,6 +889,11 @@ def _build_child_goal_message(goal: str, images: list[str], child) -> Any:
         with _quiet(None):
             from hermes_cli.config import load_config_readonly
             cfg = load_config_readonly()
+        # A task's images are pixels the child must see. ``auxiliary.vision`` is the main turn's preference for
+        # pre-describing user attachments; letting it demote a vision-capable child to path hints meant the child
+        # never received the pixels, so the child's own capability (or an explicit image_input_mode) decides here.
+        if isinstance(cfg, dict) and "auxiliary" in cfg:
+            cfg = {k: v for k, v in cfg.items() if k != "auxiliary"}
         mode = decide_image_input_mode(
             str(getattr(child, "provider", "") or ""), str(getattr(child, "model", "") or ""), cfg,
             requested_provider=str(getattr(child, "requested_provider", "") or ""),
