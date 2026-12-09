@@ -474,6 +474,12 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         from hermes_cli.plugin_session import session_viewers
         return session_viewers()
 
+    def active_clients(self) -> list[dict]:
+        """Every live client connection on this gateway process (``plugin_session.active_clients``).
+        Under ``plugins.isolation: host`` this runs in the gateway, in the calling hook's context."""
+        from hermes_cli.plugin_session import active_clients
+        return active_clients()
+
     def session_source(self) -> str:
         """The label the calling local session was created with, or ``""`` (``plugin_session.session_source``).
         Under ``plugins.isolation: host`` this runs in the gateway, in the calling hook's context."""
@@ -886,8 +892,6 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
             _facade().logger.warning("Plugin '%s' registered unknown %s '%s' (valid: %s)", self.manifest.name, kind,
                                      key, ", ".join(sorted(valid)))
         mapping.setdefault(key, []).append(callback)
-        if kind == "hook":
-            self._manager.__dict__.setdefault("_hook_callback_owners", {})[id(callback)] = self.manifest.name
         handle = self._track(kind, key, lambda: self._manager._remove_callback(mapping, key, callback))
         _facade().logger.debug("Plugin %s registered %s: %s", self.manifest.name, kind, key)
         return handle

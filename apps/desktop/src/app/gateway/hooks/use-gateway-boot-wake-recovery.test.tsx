@@ -136,6 +136,9 @@ function dispatchPairedTabWake() {
   window.dispatchEvent(new Event('focus'))
 }
 
+// The first reconnect uses 75% of its 1,000 ms ceiling at random=0.5.
+const FIRST_RECONNECT_DELAY_MS = 750
+
 async function flushAsync() {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(0)
@@ -160,6 +163,7 @@ beforeEach(() => {
   $profiles.set([])
   $sessionTiles.set([])
   vi.useFakeTimers()
+  vi.spyOn(Math, 'random').mockReturnValue(0.5)
   FakeWebSocket.mode = 'open'
   FakeWebSocket.instances = []
   FakeWebSocket.pingMode = 'pong'
@@ -352,8 +356,6 @@ describe('useGatewayBoot tab-wake recovery', () => {
   })
 
   it('retains one foreground wake nudge during reconnecting and runs it promptly on failure bypassing backoff', async () => {
-    vi.spyOn(Math, 'random').mockReturnValue(1)
-
     const oauthConn = { ...primaryConn, authMode: 'oauth' as const }
     const desktop = fakeDesktop()
     const attempt1Mint = deferred<string>()
@@ -382,7 +384,7 @@ describe('useGatewayBoot tab-wake recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS)
     })
     expect(mintCalls).toBe(2)
 
@@ -402,8 +404,6 @@ describe('useGatewayBoot tab-wake recovery', () => {
   })
 
   it('drops a retained wake nudge when the in-flight reconnect succeeds or its route changes', async () => {
-    vi.spyOn(Math, 'random').mockReturnValue(1)
-
     const desktop = fakeDesktop()
     const attempt1Mint = deferred<string>()
     let mintCalls = 0
@@ -428,7 +428,7 @@ describe('useGatewayBoot tab-wake recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS)
     })
     expect(mintCalls).toBe(2)
 
@@ -488,7 +488,7 @@ describe('useGatewayBoot tab-wake recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS)
     })
     expect(oldMints).toBe(2)
 
@@ -519,8 +519,6 @@ describe('useGatewayBoot tab-wake recovery', () => {
   })
 
   it('drops a retained wake nudge on primary reauth failure', async () => {
-    vi.spyOn(Math, 'random').mockReturnValue(1)
-
     const desktop = fakeDesktop()
     const attempt1Mint = deferred<string>()
     let mintCalls = 0
@@ -538,7 +536,7 @@ describe('useGatewayBoot tab-wake recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS)
     })
     expect(mintCalls).toBe(2)
 
@@ -563,7 +561,6 @@ describe('useGatewayBoot tab-wake recovery', () => {
   // IPC rejection): one prompt, and no automatic redial at all (backoff, focus, tab wake) until the
   // user's own open, which tries exactly once.
   it("parks a Cloud primary's refused Nous login until the user's own open", async () => {
-    vi.spyOn(Math, 'random').mockReturnValue(1)
     const { cloudSignInIpcSentinel, unwrapCloudSignInIpc } = await import('@hermes/shared')
     const { $notifications } = await import('@/store/notifications')
     const { listenForCloudSignIn } = await import('@/lib/cloud-signin')
@@ -595,7 +592,7 @@ describe('useGatewayBoot tab-wake recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS)
     })
     expect(mintCalls).toBe(2)
 
@@ -683,7 +680,8 @@ describe('useGatewayBoot tab-wake recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      // Include the next timer tick for the fake socket's open event.
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS + 1)
     })
 
     expect($gatewayState.get()).toBe('open')
@@ -818,8 +816,6 @@ describe('useGatewayBoot tab-wake recovery', () => {
   })
 
   it('runs at most one prompt retry for multiple wake events during reconnecting and falls back to backoff', async () => {
-    vi.spyOn(Math, 'random').mockReturnValue(1)
-
     const oauthConn = { ...primaryConn, authMode: 'oauth' as const }
     const desktop = fakeDesktop()
     const attempt1Mint = deferred<string>()
@@ -851,7 +847,7 @@ describe('useGatewayBoot tab-wake recovery', () => {
 
     act(() => FakeWebSocket.instances[0].drop())
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS)
     })
     expect(mintCalls).toBe(2)
 
@@ -874,16 +870,23 @@ describe('useGatewayBoot tab-wake recovery', () => {
     })
     expect(mintCalls).toBe(3)
 
+    // The wake reset the ladder; the failed prompt retry waits one first-rung delay.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350)
+      await vi.advanceTimersByTimeAsync(FIRST_RECONNECT_DELAY_MS - 1)
+    })
+    expect(mintCalls).toBe(3)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
     })
     expect(mintCalls).toBe(4)
+    // FakeWebSocket emits open on the next timer tick after construction.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
     expect($gatewayState.get()).toBe('open')
   })
 
   it('does not double-dial when paired visibilitychange + focus fire while disconnected and idle', async () => {
-    vi.spyOn(Math, 'random').mockReturnValue(1)
-
     const oauthConn = { ...primaryConn, authMode: 'oauth' as const }
     const desktop = fakeDesktop()
     const wakeAttemptMint = deferred<string>()

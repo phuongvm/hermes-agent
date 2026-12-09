@@ -130,25 +130,31 @@ describe('requestGatewayForProfile', () => {
       await ensureGatewayForProfile('default')
 
       const jodyDials = () => getConnection.mock.calls.filter(([profile]) => profile === 'jody').length
+      const poll = () => requestGatewayForProfile('jody', 'session.control.read', {}).catch(() => undefined)
 
       // session.control.read against a cross-profile session, polled 20 times in one second.
       for (let index = 0; index < 20; index += 1) {
-        await requestGatewayForProfile('jody', 'session.control.read', {}).catch(() => undefined)
+        await poll()
         await vi.advanceTimersByTimeAsync(50)
       }
 
-      // Every attempt is one dial into main: the shared-primary route lookup fails, and that
-      // failure is the attempt's (no second, secondary dial behind it). Before #121865, all 20
-      // polls attempted. Now attempts wait out a window that doubles from 300ms, so one second
-      // holds three of them: t=0, t=300, t=900.
-      const backgroundDials = jodyDials()
-      expect(backgroundDials).toBe(3)
+      // The background gate uses the unjittered ceiling. Only the t=0 poll dials before
+      // t=1,000; each failed lookup is one dial into main, with no secondary fallback.
+      expect(jodyDials()).toBe(1)
+      await poll() // t=1,000
+      expect(jodyDials()).toBe(2)
+      await vi.advanceTimersByTimeAsync(1_999)
+      await poll()
+      expect(jodyDials()).toBe(2)
+      await vi.advanceTimersByTimeAsync(1)
+      await poll() // t=3,000
+      expect(jodyDials()).toBe(3)
 
       // Inside the same cooldown, a user action is not held back.
       await requestGatewayForProfile('jody', 'session.activate', {}, undefined, undefined, {
         spawnPriority: 'foreground'
       }).catch(() => undefined)
-      expect(jodyDials()).toBeGreaterThan(backgroundDials)
+      expect(jodyDials()).toBe(4)
     } finally {
       vi.useRealTimers()
     }
@@ -180,23 +186,26 @@ describe('requestGatewayForProfile', () => {
       const poll = () => requestGatewayForProfile('jody', 'session.control.read', {}).catch(() => undefined)
       const jodyDials = () => getConnection.mock.calls.filter(([profile]) => profile === 'jody').length
 
-      // Three failed attempts in the first second widen the window to 1200ms.
-      for (let index = 0; index < 20; index += 1) {
-        await poll()
-        await vi.advanceTimersByTimeAsync(50)
-      }
+      // Two failures widen the unjittered cooldown from 1,000 to 2,000 ms.
+      await poll()
+      await vi.advanceTimersByTimeAsync(1_000)
+      await poll()
+      expect(jodyDials()).toBe(2)
 
       // The backend recovers and serves a request once the widened window has passed.
       jodyUp = true
       await vi.advanceTimersByTimeAsync(2_000)
       await expect(requestGatewayForProfile('jody', 'session.control.read', {})).resolves.toBeDefined()
 
-      // A fresh outage: one failure opens a 300ms window again, so a poll 300ms later dials.
-      // Had the old streak survived, the window would be 2400ms and that poll would be held.
+      // A fresh outage opens the shortest (1,000 ms) window again, not the widened window.
       jodyUp = false
       const before = jodyDials()
       await poll()
-      await vi.advanceTimersByTimeAsync(300)
+      expect(jodyDials() - before).toBe(1)
+      await vi.advanceTimersByTimeAsync(999)
+      await poll()
+      expect(jodyDials() - before).toBe(1)
+      await vi.advanceTimersByTimeAsync(1)
       await poll()
       expect(jodyDials() - before).toBe(2)
     } finally {
@@ -920,6 +929,16 @@ describe('session-owner calls for a profile on the shared local host backend (#1
         await vi.advanceTimersByTimeAsync(50)
       }
 
+      // Only the initial poll probes the owner in the first second. Later probes wait out
+      // the full cooldown ceilings despite the reconnect ladder itself being jittered.
+      expect(getConnectionFor).toHaveBeenCalledOnce()
+      await expect(poll()).rejects.toThrow(unavailable) // t=1,000
+      expect(getConnectionFor).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(1_999)
+      await expect(poll()).rejects.toThrow(/reconnecting/)
+      expect(getConnectionFor).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(1)
+      await expect(poll()).rejects.toThrow(unavailable) // t=3,000
       expect(getConnectionFor).toHaveBeenCalledTimes(3)
       expect(primary.request).not.toHaveBeenCalled()
       getConnectionFor.mockImplementation(async ({ connectionId, profile }) => ({
@@ -939,7 +958,7 @@ describe('session-owner calls for a profile on the shared local host backend (#1
       getConnectionFor.mockRejectedValue(unavailable)
       await expect(poll()).rejects.toThrow(unavailable)
       expect(getConnectionFor).toHaveBeenCalledTimes(5)
-      await vi.advanceTimersByTimeAsync(299)
+      await vi.advanceTimersByTimeAsync(999)
       await expect(poll()).rejects.toThrow(/reconnecting/)
       expect(getConnectionFor).toHaveBeenCalledTimes(5)
       await vi.advanceTimersByTimeAsync(1)

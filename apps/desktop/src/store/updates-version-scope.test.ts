@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setApiRequestConnection, setApiRequestProfile } from '@/api/client'
 import type { DesktopVersionInfo } from '@/global'
 
-const storage = new Map<string, string>()
+const storage = vi.hoisted(() => new Map<string, string>())
 
 vi.mock('@/lib/storage', () => ({
   persistBoolean: (key: string, value: boolean) => {

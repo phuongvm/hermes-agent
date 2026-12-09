@@ -4228,12 +4228,10 @@ def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
         if profile_adapters is None:
             continue
         with _profile_runtime_scope(profile_home or get_hermes_home()):
-            owned = (getattr(runner, "_profile_bot_platforms", None) or {}).get(profile_name)
-            if (profile_name is not None and adapters
-                    and not sched_preflight.has_credential_platform(profile_adapters, owned)):
-                shared = sched_preflight.shared_route_adapters_for_current_home(adapters)
-                if shared:
-                    profile_adapters = shared
+            if profile_name is not None:
+                def _owned(name=profile_name):
+                    return (getattr(runner, "_profile_bot_platforms", None) or {}).get(name)
+                profile_adapters = sched_preflight.cron_delivery_adapters(profile_adapters, _owned, adapters)
             cron_scheduler.drain_delivery_queue(profile_adapters, loop)
 
 
@@ -4919,8 +4917,6 @@ def main():
         from hermes_cli.gateway_multiplex_mode import log_multiplex_decision, resolve_multiplex_mode
         log_multiplex_decision(resolve_multiplex_mode(config))
 
-    # start_gateway() completes teardown before returning/raising SystemExit; force-exit after so a
-    # wedged non-daemon worker can't block Py_FinalizeEx's join. SystemExit caught so EVERY path exits.
     try:
         # start_gateway() performs the full graceful teardown (adapters disconnected, sessions saved +
         # flushed, SQLite closed, cron/MCP stopped, PID file + runtime lock released) before it returns OR
@@ -4931,8 +4927,9 @@ def main():
         # SystemExit is caught explicitly: start_gateway raises it on the clean-fatal-config (#51228),
         # planned-restart, and service-restart paths, all of which complete teardown first. Routing those
         # codes through the same os._exit backstop means EVERY exit path is wedge-proof, not just the
-        # boolean-return ones.
-        success = asyncio.run(start_gateway(config))
+        # boolean-return ones. exit_after_teardown bounds asyncio.run's own cleanup too (#165416).
+        from gateway.run_exit_backstop import exit_after_teardown
+        success = asyncio.run(exit_after_teardown(start_gateway, config))
         exit_code = 0 if success else 1
     except SystemExit as e:
         # e.code may be None (→ 0), an int, or a str (→ 1, like CPython).

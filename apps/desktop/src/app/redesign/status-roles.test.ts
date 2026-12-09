@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it } from 'vitest'
@@ -223,7 +223,7 @@ describe('raw status palette utilities', () => {
       const count = readFileSync(path, 'utf8').match(RAW_STATUS_PALETTE)?.length ?? 0
 
       if (count) {
-        found[relative(SRC, path)] = count
+        found[relative(SRC, path).replaceAll(sep, '/')] = count
       }
     }
 

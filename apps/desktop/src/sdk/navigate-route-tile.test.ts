@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * `host.navigate` to a contributed route whose sidebar row declares
  * `asTile: true` (Crew's `/crew`) opens or fronts that route's CENTER tile —

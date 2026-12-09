@@ -1802,43 +1802,39 @@ def _omitted_config_paths(
 
 def _write_config_state(
     config_path: Path, data: dict[str, Any], *, allow_omissions: bool,
-    extra_content_on_create: Optional[str] = None,
+    extra_content_on_create: Optional[str] = None, create_only: bool = False,
 ) -> None:
     """Shared comment-preserving config writer; omission policy is selected by the public wrapper."""
     _refuse_failed_read(config_path, data)
-    from hermes_cli.config_backend import keeping_read_base
+    from hermes_cli.config_backend import create_config_if_absent, keeping_read_base
     refuse_redacted_config_credentials(data, lambda: keeping_read_base(lambda: read_user_config_raw(config_path)))
+    if create_only:
+        if extra_content_on_create is not None:
+            raise ValueError("extra_content_on_create is not supported with create_only=True")
+        if not create_config_if_absent(config_path, data):
+            raise FileExistsError(config_path)
+        return
     if not allow_omissions:
         # A guard read, not the caller's read: *data* came from the caller's own earlier read, so a
         # Remote Config save must still be diffed against THAT read, not a poll that landed since.
         existing = keeping_read_base(lambda: require_readable_config_before_write(config_path))
         omitted = _omitted_config_paths(existing, data)
         if omitted:
-            shown = ", ".join(omitted[:12])
-            if len(omitted) > 12:
-                shown += f", +{len(omitted) - 12} more"
+            shown = ", ".join(omitted[:12]) + (f", +{len(omitted) - 12} more" if len(omitted) > 12 else "")
             exc = ValueError(f"omitted config paths: {shown}")
             raise _refuse_overwrite(
-                config_path,
-                "would lose settings omitted by this write",
-                exc,
-                "Pass the complete current config, or use atomic_config_replace() only when "
-                "deletion by omission is deliberate.",
+                config_path, "would lose settings omitted by this write", exc,
+                "Pass the complete current config, or use atomic_config_replace() only when deletion by omission is deliberate.",
             ) from exc
     write_config_document(config_path, data, extra_content_on_create=extra_content_on_create)
 
 
 def atomic_config_write(
-    config_path: Path, data: dict[str, Any], *, extra_content_on_create: Optional[str] = None,
+    config_path: Path, data: dict[str, Any], *, extra_content_on_create: Optional[str] = None, create_only: bool = False,
 ) -> None:
-    """Persist config without allowing an incomplete mapping to delete existing settings.
-
-    Values explicitly present in *data* may change, but every existing mapping path must remain.
-    Use ``atomic_config_replace`` for a deliberate full-state replacement where omitted keys are
-    meant to be deleted. Both paths retain the unreadable-file guard and ruamel comment preservation.
-    """
+    """Persist config without allowing an incomplete mapping to delete existing settings; ``create_only`` fails with ``FileExistsError`` if already present."""
     _write_config_state(
-        config_path, data, allow_omissions=False, extra_content_on_create=extra_content_on_create)
+        config_path, data, allow_omissions=False, extra_content_on_create=extra_content_on_create, create_only=create_only)
 
 
 def atomic_config_replace(
@@ -2047,7 +2043,7 @@ def _last_known_good_fallback(config_path: Path, path_key: str, cache_sig, exc: 
     # See #31188.
     lkg = _LAST_EXPANDED_CONFIG_BY_PATH.get(path_key)
     fallback = "last-known-good"
-    if lkg is None:
+    if path_key not in _LAST_EXPANDED_CONFIG_BY_PATH:  # an empty load's tombstone falls to defaults, not backups
         # Fresh process (CLI restart, `hermes config get`): nothing loaded yet in this process, so
         # fall back to the newest byte-exact copy the last successful parse left in backups/config/.
         # It holds the raw file (``${VAR}`` templates intact), so it goes through the same
@@ -2055,7 +2051,7 @@ def _last_known_good_fallback(config_path: Path, path_key: str, cache_sig, exc: 
         from hermes_cli.config_backups import load_newest_good_backup
         from hermes_cli.moa_config import apply_user_moa_presets
         raw_good = load_newest_good_backup(config_path)
-        if raw_good is not None:
+        if raw_good:  # a good copy that held no settings (``{}``) held no rules either (#165098)
             merged_good = _deep_merge(copy.deepcopy(DEFAULT_CONFIG), raw_good)
             apply_user_moa_presets(merged_good, raw_good)
             merged_good = _merge_fleet_overlay(merged_good, raw_good)
@@ -2354,10 +2350,9 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
                 lkg_copy = _last_known_good_fallback(config_path, path_key, cache_sig, e)
                 if lkg_copy is not None:
                     return copy.deepcopy(lkg_copy) if want_deepcopy else lkg_copy
-                # Defaults stand in for the unreadable file: never the next last-known-good,
-                # never saveable, and cached like the LKG path.
+                # Defaults stand in for the unreadable file: never the next last-known-good, never saveable, cached like LKG.
                 fallback = FailedConfigRead(
-                    _merge_managed_overlay(_expand_env_vars(_canonicalize_config(config)))[0], error=e)
+                    _merge_managed_overlay(_expand_env_vars(_canonicalize_config(config)))[0], error=e, fallback="defaults")
                 if cache_sig is not None:
                     _LOAD_CONFIG_CACHE[path_key] = (*cache_sig, fallback, {})
                 return copy.deepcopy(fallback) if want_deepcopy else fallback
@@ -2365,7 +2360,8 @@ def _load_config_impl(*, want_deepcopy: bool) -> dict[str, Any]:
         config = _merge_fleet_overlay(config, user_config if user_sig is not None else {})
         normalized = _canonicalize_config(config)
         expanded, managed_config = _merge_managed_overlay(_expand_env_vars(normalized))
-        _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy.deepcopy(expanded)
+        # An absent or empty file held no settings: its tombstone replaces any older last-known-good (#165098).
+        _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy.deepcopy(expanded) if user_sig is not None and user_config else None
         _note_policy("note_config_policy", (expanded.get("security") or {}).get("redact_secrets"))
         if cache_sig is not None:
             # The cache stores its own deepcopy so load_config() callers can mutate freely while

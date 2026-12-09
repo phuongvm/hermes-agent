@@ -39,6 +39,7 @@ minimumReleaseAgeExclude:
   - dompurify@3.5.0  # GHSA-hrxw-jjj6-2g2j (high, SAFE_FOR_TEMPLATES bypass); no 3.4.x fix will ship
   - react-router@8.5.3  # GHSA-2rq8-3rm6-2w8f, GHSA-qhgm-jj2j-75wj (high): SSR DoS & turbo-stream prototype pollution in <8.5.1
   - tar@8.0.4  # GHSA-25mm-r35j-6hgm (high): node-tar UnpackSync PEND/UNPEND imbalance in <8.0.0
+  - '@nous-research/ui@0.19.2'  # 0.19.1 without the licensed font files (Collapse, Rules, Mondwest, Neuebit); same code
 
 overrides:
   '@electron/osx-sign>isbinaryfile': 5.0.7

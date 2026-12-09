@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { atom } from 'nanostores'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { refreshActiveProfile } from '@/store/profile'
 import { $profileRailVisible } from '@/store/profile-rail-prefs'
+import { $gatewayState } from '@/store/session'
 
 import { ProfileSwitcher } from './profile-dropdown-switcher'
 
@@ -67,8 +68,13 @@ vi.mock('./use-profile-prewarm', () => ({
 vi.mock('./use-fleet-roster', () => ({ useFleetRoster: () => undefined }))
 vi.mock('../../profiles/create-profile-dialog', () => ({ CreateProfileDialog: () => null }))
 
+beforeEach(() => {
+  $gatewayState.set('open')
+})
+
 afterEach(() => {
   cleanup()
+  $gatewayState.set('idle')
   $profileRailVisible.set(true)
   vi.clearAllMocks()
   vi.unstubAllGlobals()
@@ -98,6 +104,12 @@ it('adds no right-click launch menu and no focus refresh in native Desktop', asy
 
   expect(launchMenuTriggers()).toHaveLength(0)
   expect(refreshActiveProfile).not.toHaveBeenCalled()
+
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'))
+  })
+
+  expect(refreshActiveProfile).not.toHaveBeenCalled()
 })
 
 // The Webapp always shows this dropdown instead of the rail's squares, so it
@@ -109,6 +121,13 @@ it('carries the rail\'s launch menu and focus refresh in browser-hosted Desktop'
 
   expect(launchMenuTriggers().length).toBeGreaterThan(0)
   expect(refreshActiveProfile).toHaveBeenCalled()
+  vi.mocked(refreshActiveProfile).mockClear()
+
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'))
+  })
+
+  expect(refreshActiveProfile).toHaveBeenCalledTimes(1)
 })
 
 it('switches profiles from the statusbar dropdown while the rail is hidden', async () => {

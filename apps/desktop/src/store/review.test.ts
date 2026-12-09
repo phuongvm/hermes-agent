@@ -195,7 +195,7 @@ describe('refreshReview', () => {
     $reviewOpen.set(true)
     $reviewFiles.set([file('stale.ts')])
 
-    await refreshReview()
+    expect(await refreshReview()).toBe(false)
 
     expect($reviewFiles.get()).toEqual([])
     expect($reviewIsRepo.get()).toBe(true)
@@ -243,6 +243,8 @@ describe('refreshReview', () => {
     $currentCwd.set('/repo-a')
 
     const staleRefresh = refreshReview()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(review.list).toHaveBeenCalledExactlyOnceWith('/repo-a', 'uncommitted', null)
     expect($reviewLoading.get()).toBe(true)
 
     $currentCwd.set('/repo-b')
@@ -265,6 +267,32 @@ describe('refreshReview', () => {
     expect($reviewLoading.get()).toBe(false)
   })
 
+  it('does not dispatch a stale list after its git-root lookup finishes', async () => {
+    vi.useFakeTimers()
+    const rootA = deferred<string>()
+    const gitRoot = vi.fn((cwd: string) => (cwd === '/repo-a/subdir' ? rootA.promise : Promise.resolve('/repo-b')))
+    const review = stubReview({ list: vi.fn(async () => ({ files: [file('b.ts')] })) })
+    Object.assign(window.hermesDesktop!, { gitRoot })
+    $currentCwd.set('/repo-a/subdir')
+    $reviewOpen.set(true)
+
+    const staleRefresh = refreshReview()
+    expect(gitRoot).toHaveBeenCalledExactlyOnceWith('/repo-a/subdir')
+    $currentCwd.set('/repo-b/subdir')
+    rootA.resolve('/repo-a')
+
+    expect(await staleRefresh).toBe(false)
+    expect(review.list).not.toHaveBeenCalled()
+    expect($reviewGitRoot.get()).toBeNull()
+    expect($reviewLoading.get()).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(100)
+    expect(review.list).toHaveBeenCalledExactlyOnceWith('/repo-b', 'uncommitted', null)
+    expect($reviewGitRoot.get()).toBe('/repo-b')
+    expect($reviewFiles.get()).toEqual([file('b.ts')])
+    expect($reviewLoading.get()).toBe(false)
+  })
+
   it('does not let an older list response clear a newer direct selection', async () => {
     const pendingList = deferred<{ files: HermesReviewFile[] }>()
     stubReview({ list: vi.fn(() => pendingList.promise), diff: vi.fn(async () => 'new diff') })
@@ -281,17 +309,21 @@ describe('refreshReview', () => {
   })
 
   it('does not let an older finally clear a newer in-flight refresh spinner', async () => {
+    vi.useFakeTimers()
     const first = deferred<{ files: HermesReviewFile[] }>()
     const second = deferred<{ files: HermesReviewFile[] }>()
-    let call = 0
-    stubReview({ list: vi.fn(() => (++call === 1 ? first.promise : second.promise)) })
+    const review = stubReview({ list: vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise) })
     $reviewOpen.set(true)
 
     const staleRefresh = refreshReview()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(review.list).toHaveBeenCalledTimes(1)
     const currentRefresh = refreshReview()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(review.list).toHaveBeenCalledTimes(2)
 
     first.reject(new Error('older request failed'))
-    await staleRefresh
+    expect(await staleRefresh).toBe(false)
     expect($reviewLoading.get()).toBe(true)
 
     second.resolve({ files: [file('current.ts')] })
@@ -487,8 +519,9 @@ describe('view state', () => {
     // A repository move arms the debounce before the direct file-open intent.
     $currentCwd.set('/repo-next')
     const openTarget = openReviewForPath('/repo-next/target.ts', '/repo-next', 'tile:project-b')
+    await vi.advanceTimersByTimeAsync(0)
 
-    expect(review.list).toHaveBeenCalledTimes(1)
+    expect(review.list).toHaveBeenCalledExactlyOnceWith('/repo-next', 'uncommitted', null)
     expect($reviewScopeTarget.get()).toBe('tile:project-b')
     await vi.advanceTimersByTimeAsync(100)
 
