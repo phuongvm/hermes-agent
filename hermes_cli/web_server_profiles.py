@@ -289,7 +289,7 @@ def _effective_profile_scope_cache_ttl_s() -> float:
 
 
 def _current_scope_generation() -> tuple[int, int, int, int, int]:
-    from agent.secret_scope import env_file_generation
+    from hermes_cli.profile_env import env_file_generation
     from hermes_cli.config_backend import config_write_generation
     from hermes_cli.env_loader import secret_source_generation
     from hermes_cli.managed_scope import managed_cache_generation

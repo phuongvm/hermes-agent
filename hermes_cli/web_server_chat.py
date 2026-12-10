@@ -307,6 +307,9 @@ def _ws_pre_provider_token_auth(
     if hmac.compare_digest(token.encode(), _SESSION_TOKEN.encode()):
         track(ws, generation_of(token))
         return None, "token", None
+    from hermes_cli.web_server_boundary import matches_loopback_session_token
+    if matches_loopback_session_token(token, "", app.state):
+        return None, "token", None
     return "token_mismatch", "token", None
 
 

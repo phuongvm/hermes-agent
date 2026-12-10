@@ -15,6 +15,7 @@ from agent import secret_scope
 from terminal_backends.environment_session_env import _SHELL_ENV_NAME_RE
 from terminal_backends.local_env_policy import (
     _is_hermes_internal_secret, _is_provider_env_blocklisted, _plugin_terminal_env_strip_folded)
+from hermes_cli import profile_env
 
 logger = logging.getLogger(__name__)
 
@@ -43,11 +44,9 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
     passthrough_keys: set[str] = set()
     resolve_passthrough_value = None
     multiplex_active = False
-    is_global_env = lambda _name: False
     try:
         from terminal_backends.env_passthrough import get_all_passthrough, resolve_passthrough_value
         multiplex_active = secret_scope.is_multiplex_active()
-        is_global_env = secret_scope.is_global_env
         passthrough_keys = set(get_all_passthrough())
     except Exception:
         pass
@@ -71,7 +70,7 @@ def resolve_passthrough_env(explicit_forward: Iterable[str] = (),
                 value = resolve_passthrough_value(key, value)
         if value is not None:
             exec_env[key] = value
-        elif multiplex_active and not is_global_env(key) and _SHELL_ENV_NAME_RE.fullmatch(key):
+        elif multiplex_active and not profile_env.is_global_env(key) and _SHELL_ENV_NAME_RE.fullmatch(key):
             unset_names.add(key)
     return exec_env, unset_names
 

@@ -3,10 +3,10 @@
 The desktop shell mints the token via HERMES_DASHBOARD_SESSION_TOKEN; a
 "file:<path>" value instead names a file to read it from (the Nix modules
 render backend.sessionTokenFile this way, so a path -- not a secret -- sits
-in the service environment). With no variable, a durable on-disk fallback in
-$HERMES_HOME/.dashboard_session_token (0o600 / Windows DACL) is used to prevent
-spurious 401 re-auth pop-ups across daemon restarts. It dies with the process
-and is injected into the SPA HTML so only the web UI can use it.
+in the service environment). Without a provisioned token, a durable fallback
+under $HERMES_HOME (0o600 / Windows DACL) avoids spurious reauthentication on
+restart. The token is not embedded in served pages; browser launch uses a
+one-use link.
 """
 from __future__ import annotations
 

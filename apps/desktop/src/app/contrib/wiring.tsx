@@ -190,6 +190,7 @@ import {
 } from './hooks/use-background-sync'
 import { useDesktopIntegrations } from './hooks/use-desktop-integrations'
 import { useDesktopMetrics } from './hooks/use-desktop-metrics'
+import { warnIfConfigIssues } from '@/store/config-issues-warning'
 import { useGatewayScopeRefresh } from './hooks/use-gateway-scope-refresh'
 import { useFirstRunOnboarding } from './hooks/use-first-run-onboarding'
 import { useNewProjectSessionRequest } from './hooks/use-new-project-session-request'
@@ -207,7 +208,7 @@ import { TerminalHostSurface } from './terminal-host'
 import type { WiringActions, WiringApi } from './types'
 import {
   useCreditsNoticeDemo,
-  useFreshSessionRequest,
+  useFreshSessionSync,
   useOpenKeybindsListener,
   usePublishRestartPreviewServer
 } from './wiring-effects'
@@ -705,18 +706,19 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     updateSessionState
   })
 
-  useFreshSessionRequest(startFreshSessionDraft)
+  useFreshSessionSync(startFreshSessionDraft, navigate, location.pathname, selectedStoredSessionId, activeSessionId)
 
-  // Swapping the live gateway to another source or profile must re-pull that
-  // source's model/config/profile state. Two sources commonly both expose a
-  // `default` profile, so profile alone is not a sufficient identity.
+  const refreshGatewayScopeProfile = useCallback(() => {
+    void warnIfConfigIssues()
+    return refreshActiveProfile()
+  }, [])
   useGatewayScopeRefresh({
     activeConnectionId,
     activeGatewayProfile,
     gatewayState,
     refreshCurrentModel,
     refreshHermesConfig,
-    refreshActiveProfile,
+    refreshActiveProfile: refreshGatewayScopeProfile,
     onScopeChanged: resetProjectTreeState
   })
 

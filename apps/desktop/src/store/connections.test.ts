@@ -1120,4 +1120,33 @@ describe('selectConnection', () => {
     expect($newChatWorkspaceTarget.get()).toBe('O:\\workspaces\\app')
     expect($currentCwdExplicit.get()).toBe(true)
   })
+
+  it('skips startup default and last-used restore on main Webapp when the hash carries an explicit new-chat draft owner', async () => {
+    list.mockResolvedValueOnce({ ...registry, lastUsed: 'homelab', launchMode: 'last-used' })
+    $connection.set({ connectionId: 'local', mode: 'local' })
+    globalThis.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    window.location.hash = '#/?connection=homelab&profile=research'
+
+    try {
+      await initializeConnectionsRegistry()
+      expect(ensureGatewayAgent).not.toHaveBeenCalled()
+    } finally {
+      delete globalThis.document.documentElement.dataset.hermesDesktopHost
+      window.location.hash = '#/'
+    }
+  })
+
+  it('still runs startup restore on native Electron even when the hash carries a draft query', async () => {
+    list.mockResolvedValueOnce({ ...registry, lastUsed: 'homelab', launchMode: 'last-used' })
+    $connection.set({ connectionId: 'local', mode: 'local' })
+    delete globalThis.document.documentElement.dataset.hermesDesktopHost
+    window.location.hash = '#/?connection=homelab&profile=research'
+
+    try {
+      await initializeConnectionsRegistry()
+      expect(ensureGatewayAgent).toHaveBeenCalledWith('homelab', 'default', expect.anything())
+    } finally {
+      window.location.hash = '#/'
+    }
+  })
 })
