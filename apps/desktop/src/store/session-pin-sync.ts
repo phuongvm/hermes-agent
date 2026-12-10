@@ -7,9 +7,9 @@
  * server-side and would otherwise hide a pinned chat, and a second Desktop app
  * pointed at the same gateway has its own, separate localStorage.
  *
- * Push: PATCH `pinned` whenever the local set changes, and re-assert the whole
- * set at boot — which transparently migrates pre-existing pins with no user
- * action.
+ * Push: PATCH `pinned` for local membership changes. A cached pin from disk
+ * is not a new click and must not overwrite a different client's unpin.
+ * Older backends without the `pinned` field retain legacy pin migration.
  *
  * Pull: session rows now carry `pinned`, and the list endpoints back-fill
  * pinned conversations past their LIMIT, so a row's absence from a page no
@@ -25,9 +25,11 @@ import { atom, batch } from 'nanostores'
 
 import { ambientOwnerConnectionId } from '@/api/client'
 import { setSessionPinnedRemote } from '@/hermes'
+import { translateNow } from '@/i18n'
 import { onConnectionScopeChange } from '@/lib/connection-scoped'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
+import { notifyError } from '@/store/notifications'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import {
   $connection,
@@ -75,6 +77,19 @@ export function localPinToggles(row: SessionInfo): string {
 }
 // pin ids awaiting their row so we can resolve the owning profile before PATCH.
 const pending = new Set<string>()
+// Pin ids read from localStorage (at boot, or reloaded by a connection
+// rescope) that no server row has answered for yet. They are a cache, not a
+// click: pushing them would overwrite an unpin another client made while this
+// one was closed (#152798). The first row carrying a boolean `pinned` settles
+// each one; a row without the flag (older backend) migrates it as before.
+const unverified = new Set<string>()
+// The next reconcile marks the pin set it reads as unverified. True at boot;
+// resetSessionPinMirror sets it again for the rescope reload that follows it.
+let reseed = true
+let watching = false
+// pin ids whose pinned=true write failed and already showed its error toast.
+// The retry runs on every slice change, so only the first failure is shown.
+const failedPins = new Set<string>()
 // Writes we've issued, id -> the value we wrote and when. A list page already
 // in flight when we PATCH still carries the OLD value, and it can land after
 // our ack — so the ack is not proof the page we're reading is newer than the
@@ -132,10 +147,6 @@ function publishUnconfirmed(): void {
   }
 
   $unconfirmedPinWrites.set(new Set(unconfirmed.keys()))
-}
-
-function profileFor(pinId: string): null | string | undefined {
-  return loadedRowFor(pinId)?.profile
 }
 
 /**
@@ -261,7 +272,8 @@ function applyRowPinned(pinId: string, pinned: boolean, profile?: null | string,
 
 /** PATCH the flag, guarding reads against pages that predate the write. */
 function writePin(id: string, pinned: boolean, profile?: null | string, connectionId?: null | string): Promise<void> {
-  const ownerConnectionId = connectionId?.trim() || $connection.get()?.connectionId?.trim() || ambientOwnerConnectionId() || null
+  const ownerConnectionId =
+    connectionId?.trim() || $connection.get()?.connectionId?.trim() || ambientOwnerConnectionId() || null
   const resolvedProfile = normalizeProfileKey(profile || $activeGatewayProfile.get())
   $sessionPinWriteIntent.set({
     id,
@@ -273,9 +285,7 @@ function writePin(id: string, pinned: boolean, profile?: null | string, connecti
   applyRowPinned(id, pinned, profile)
 
   const scopeConnectionId = connectionId?.trim() || $connection.get()?.connectionId?.trim() || ''
-  const scope = scopeConnectionId
-    ? { connectionId: scopeConnectionId, profile: resolvedProfile }
-    : profile
+  const scope = scopeConnectionId ? { connectionId: scopeConnectionId, profile: resolvedProfile } : profile
 
   return setSessionPinnedRemote(id, pinned, scope).then(
     () => {
@@ -296,6 +306,73 @@ function writePin(id: string, pinned: boolean, profile?: null | string, connecti
       throw err
     }
   )
+}
+
+/**
+ * Advance or enforce any write guard covering `row`. Returns true when an
+ * in-window contradicted write still fences this row out of remote adoption.
+ */
+function fencedByUnconfirmedWrite(row: SessionInfo, pinId: string, pinned: boolean): boolean {
+  const guardKey = unconfirmed.has(pinId) ? pinId : unconfirmed.has(row.id) ? row.id : null
+  const guard = guardKey ? unconfirmed.get(guardKey) : undefined
+
+  if (!guard || !guardKey) {
+    return false
+  }
+
+  if (isOptimisticRow(row)) {
+    // Our own painted row agrees by construction (as does any value copy of it
+    // — the marker is enumerable and spreads with the row), so it is not a
+    // confirmation. Let the cooldown retire the guard as usual; the row then
+    // matches the local set and the checks below are a no-op.
+    if (Date.now() - guard.at >= WRITE_GUARD_MS) {
+      unconfirmed.delete(guardKey)
+    }
+
+    return false
+  }
+
+  if (guard.value === pinned) {
+    unconfirmed.delete(guardKey)
+
+    return false
+  }
+
+  if (Date.now() - guard.at < WRITE_GUARD_MS) {
+    return true
+  }
+
+  unconfirmed.delete(guardKey)
+
+  return false
+}
+
+/**
+ * Settle any cached localStorage pin answered by this server row before an
+ * unpin runs below, so the nested reconcile does not PATCH pinned=false.
+ */
+function settleUnverifiedPin(pinId: string, rowId: string, pinned: boolean): void {
+  const cachedPinId = unverified.has(pinId)
+  const cachedRowId = unverified.has(rowId)
+
+  if (!cachedPinId && !cachedRowId) {
+    return
+  }
+
+  unverified.delete(pinId)
+  unverified.delete(rowId)
+
+  if (!pinned) {
+    return
+  }
+
+  if (cachedPinId) {
+    mirrored.add(pinId)
+  }
+
+  if (cachedRowId) {
+    mirrored.add(rowId)
+  }
 }
 
 /**
@@ -321,30 +398,8 @@ function pullRemotePins(): void {
     const pinId = sessionPinId(row)
     const heldLocally = local.has(pinId) || local.has(row.id)
 
-    // A write of ours this page may predate. Confirmed (page agrees) → release
-    // the guard, the server has caught up. Contradicted but still inside the
-    // cooldown → the page was almost certainly issued before our PATCH, so our
-    // write is newer: skip the row. Contradicted past the cooldown → no page
-    // ever confirmed us, so stop fencing and let the server win.
-    const guardKey = unconfirmed.has(pinId) ? pinId : unconfirmed.has(row.id) ? row.id : null
-    const guard = guardKey ? unconfirmed.get(guardKey) : undefined
-
-    if (guard && guardKey) {
-      if (isOptimisticRow(row)) {
-        // Our own painted row agrees by construction (as does any value copy
-        // of it — the marker is enumerable and spreads with the row), so it is
-        // not a confirmation. Let the cooldown retire the guard as usual; the
-        // row then matches the local set and the checks below are a no-op.
-        if (Date.now() - guard.at >= WRITE_GUARD_MS) {
-          unconfirmed.delete(guardKey)
-        }
-      } else if (guard.value === row.pinned) {
-        unconfirmed.delete(guardKey)
-      } else if (Date.now() - guard.at < WRITE_GUARD_MS) {
-        continue
-      } else {
-        unconfirmed.delete(guardKey)
-      }
+    if (fencedByUnconfirmedWrite(row, pinId, row.pinned)) {
+      continue
     }
 
     // Local intent still waiting on its PATCH (row unresolved when the push
@@ -352,6 +407,8 @@ function pullRemotePins(): void {
     if (pending.has(pinId) || pending.has(row.id)) {
       continue
     }
+
+    settleUnverifiedPin(pinId, row.id, row.pinned)
 
     if (row.pinned && !heldLocally) {
       // Mark mirrored first: pinSession fires the pin listener synchronously,
@@ -396,8 +453,16 @@ function reconcile(): void {
 }
 
 function reconcileInner(): void {
+  if (reseed) {
+    reseed = false
+
+    for (const id of $pinnedSessionIds.get()) {
+      unverified.add(id)
+    }
+  }
+
   // Config/session REST is only reachable through the Electron bridge.
-  if (!window.hermesDesktop) {
+  if (typeof window === 'undefined' || !window.hermesDesktop) {
     return
   }
 
@@ -409,26 +474,47 @@ function reconcileInner(): void {
   const current = new Set($pinnedSessionIds.get())
 
   // Unpinned: anything we were tracking that's no longer in the set.
-  for (const id of [...mirrored, ...pending]) {
+  for (const id of new Set([...mirrored, ...pending, ...unverified])) {
     if (!current.has(id)) {
       mirrored.delete(id)
       pending.delete(id)
+      unverified.delete(id)
+      failedPins.delete(id)
       countLocalToggle(id)
 
       // Removal owns the durable write; a separate unpin would race its
       // revision snapshot. Archive clears the pin in the same PATCH.
       if (!isSessionRemovalPending(id)) {
         const row = loadedRowFor(id)
-        void writePin(id, false, row?.profile ?? profileFor(id), row?.connection_id).catch(() => {})
+        // A refused unpin leaves the server pinned, so the next page re-adopts
+        // the pin. Tell the user why it came back (#142982).
+        void writePin(id, false, row?.profile, row?.connection_id).catch((err: unknown) => {
+          notifyError(err, translateNow('sessionPins.unpinFailed'), { id: 'session-unpin-failed' })
+        })
       }
     }
   }
 
-  // Newly pinned: hold until we can resolve the row (for its profile).
+  // Newly pinned: hold until we can resolve the row (for its profile). A
+  // cached pin waits for its row instead; only a backend predating the flag
+  // gets it pushed (legacy migration), otherwise pullRemotePins settles it.
   for (const id of current) {
-    if (!mirrored.has(id) && !pending.has(id)) {
+    if (mirrored.has(id) || pending.has(id)) {
+      continue
+    }
+
+    if (!unverified.has(id)) {
       pending.add(id)
       countLocalToggle(id)
+
+      continue
+    }
+
+    const row = loadedRowFor(id)
+
+    if (row && typeof row.pinned !== 'boolean') {
+      unverified.delete(id)
+      pending.add(id)
     }
   }
 
@@ -443,11 +529,25 @@ function reconcileInner(): void {
 
     pending.delete(id)
     mirrored.add(id)
-    void writePin(id, true, row.profile, row.connection_id).catch(() => {
-      // Let a later reconcile retry the mirror.
-      mirrored.delete(id)
-      pending.add(id)
-    })
+    void writePin(id, true, row.profile, row.connection_id).then(
+      () => {
+        failedPins.delete(id)
+      },
+      (err: unknown) => {
+        if (!mirrored.has(id)) {
+          return
+        }
+
+        // Let a later reconcile retry the mirror.
+        mirrored.delete(id)
+        pending.add(id)
+
+        if (!failedPins.has(id)) {
+          failedPins.add(id)
+          notifyError(err, translateNow('sessionPins.pinFailed'), { id: 'session-pin-failed' })
+        }
+      }
+    )
   }
 
   pullRemotePins()
@@ -455,6 +555,7 @@ function reconcileInner(): void {
 
 // Sync once, then re-sync on pin-set and session-list changes. Call once per app.
 export function watchSessionPins(): void {
+  watching = true
   // A connection rescope repaints $pinnedSessionIds from the new backend's
   // storage scope; the mirrored/pending/unconfirmed bookkeeping describes
   // the PREVIOUS backend and must reset before that reload reconciles.
@@ -470,18 +571,32 @@ export function watchSessionPins(): void {
  * Forget what we've mirrored, because the backend we mirrored it TO is gone.
  *
  * `mirrored` / `pending` / `unconfirmed` all mean "relative to the gateway we
- * are talking to". After a soft switch the next backend has its own state.db
- * and has never seen these pins, but `mirrored` would report them as already
- * pushed and suppress the PATCHes — so the user's pins silently fail to reach
- * the new gateway (and its auto-archive sweep is free to hide them). Dropping
- * the bookkeeping makes the next reconcile re-assert the whole set, which is
- * the same path that migrates pre-existing pins at boot.
+ * are talking to", so they are dropped on a soft switch. The pin set the next
+ * reconcile reads is treated like the boot set: a cache, settled by the new
+ * backend's rows (#152798), and pushed only to a backend predating the flag.
  */
 export function resetSessionPinMirror(): void {
   mirrored.clear()
   pending.clear()
+  unverified.clear()
+  failedPins.clear()
   unconfirmed.clear()
   publishUnconfirmed()
+  reseed = true
+
+  if (!watching) {
+    return
+  }
+
+  // A rescope reloads the pin set synchronously right after this, and that
+  // reload's reconcile takes the reseed. If nothing reconciles (the reload was
+  // a no-op), take it before user input can land, or a click would be
+  // mistaken for a cached pin.
+  queueMicrotask(() => {
+    if (reseed) {
+      reconcile()
+    }
+  })
 }
 
 /**
@@ -493,6 +608,8 @@ export function resetSessionPinMirror(): void {
 export function forgetPinSyncState(id: string): void {
   mirrored.delete(id)
   pending.delete(id)
+  unverified.delete(id)
+  failedPins.delete(id)
   unconfirmed.delete(id)
 }
 
@@ -542,6 +659,8 @@ export function settleRemotePinWrite(row: SessionInfo, pinned: boolean): void {
     // is guarded too when only an older tip is held.
     for (const id of new Set([...ids, pinId])) {
       pending.delete(id)
+      unverified.delete(id)
+      failedPins.delete(id)
       unconfirmed.set(id, { at: Date.now(), value: pinned })
     }
 

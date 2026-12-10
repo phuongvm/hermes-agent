@@ -57,8 +57,18 @@ export const esNotices = {
     openBilling: 'Abrir facturación',
     addCredits: 'Añadir créditos',
     dismiss: 'Descartar'
+  },
+  sessionPins: {
+    pinFailed: 'No se pudo fijar la sesión',
+    unpinFailed: 'No se pudo desfijar la sesión'
   }
 } satisfies Pick<
   TranslationOverrides,
-  'remoteDisplayBanner' | 'butterbar' | 'promptNotices' | 'keepAwakeOffer' | 'billingBlock' | 'freePlanLimit'
+  | 'remoteDisplayBanner'
+  | 'butterbar'
+  | 'promptNotices'
+  | 'keepAwakeOffer'
+  | 'billingBlock'
+  | 'freePlanLimit'
+  | 'sessionPins'
 >

@@ -188,6 +188,7 @@ export const zhHantOverrides = {
   butterbar: zhHantBoot.butterbar,
   promptNotices: zhHantBoot.promptNotices,
   keepAwakeOffer: zhHantBoot.keepAwakeOffer,
+  sessionPins: zhHantBoot.sessionPins,
   billingBlock: zhHantCommon.billingBlock,
   freePlanLimit: zhHantCommon.freePlanLimit,
   sendDiagnostics: zhHantDiagnostics.sendDiagnostics,
