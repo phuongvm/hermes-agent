@@ -20729,6 +20729,7 @@
               {
                 "discriminator": {
                   "mapping": {
+                    "bridge": "#/components/schemas/WaitBarrierBridge",
                     "pid": "#/components/schemas/WaitBarrierTarget",
                     "session": "#/components/schemas/WaitBarrierTarget",
                     "until": "#/components/schemas/WaitBarrierUntil"
@@ -20741,6 +20742,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/WaitBarrierTarget"
+                  },
+                  {
+                    "$ref": "#/components/schemas/WaitBarrierBridge"
                   }
                 ]
               },
@@ -52314,6 +52318,36 @@
           "status"
         ],
         "title": "VoiceTtsResult",
+        "type": "object"
+      },
+      "WaitBarrierBridge": {
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "const": "bridge",
+            "title": "Type",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          },
+          "until_at": {
+            "title": "Until At",
+            "type": "number"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "target",
+          "until_at"
+        ],
+        "title": "WaitBarrierBridge",
         "type": "object"
       },
       "WaitBarrierTarget": {

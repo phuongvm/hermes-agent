@@ -168,10 +168,11 @@ class GatewayGoalManager(_Remote):
         return GoalCommandResult(**{k: v for k, v in result.items() if k in GoalCommandResult.__dataclass_fields__})
 
     def evaluate_after_turn(self, last_response, *, user_initiated=True, background_processes=None,
-                            active_delegations=0):
+                            active_delegations=0, turn_had_tool_calls=None):
         """The judge runs in the gateway (``auxiliary.goal_judge``), with the gateway's background
         processes and delegations; the decision dict is main's."""
-        decision = self._rpc("evaluate_after_turn", last_response or "")
+        rpc_kwargs = {"turn_had_tool_calls": turn_had_tool_calls} if isinstance(turn_had_tool_calls, bool) else {}
+        decision = self._rpc("evaluate_after_turn", last_response or "", **rpc_kwargs)
         if not isinstance(decision, dict):
             return {"status": None, "should_continue": False, "continuation_prompt": None,
                     "verdict": "inactive", "reason": "gateway unavailable", "message": ""}

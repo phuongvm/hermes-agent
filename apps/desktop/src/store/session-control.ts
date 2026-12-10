@@ -33,6 +33,7 @@ export type SessionControlWaitBarrier =
   | { reason: string; type: 'until'; until_at: number }
   | { reason: string; target: string; type: 'session' }
   | { reason: string; target: number; type: 'pid' }
+  | { reason: string; target: string; type: 'bridge'; until_at: number }
 
 export interface SessionControlGoal {
   contract: SessionControlGoalContract
@@ -226,48 +227,70 @@ function parseGate(value: unknown): SessionControlGate | null {
   }
 }
 
+function parseUntilWaitBarrier(value: Record<string, unknown>): SessionControlWaitBarrier | null {
+  if (
+    !hasExactFields(value, ['type', 'until_at', 'reason']) ||
+    !isFiniteNumber(value.until_at) ||
+    typeof value.reason !== 'string'
+  ) {
+    return null
+  }
+
+  return { reason: value.reason, type: 'until', until_at: value.until_at }
+}
+
+function parseSessionWaitBarrier(value: Record<string, unknown>): SessionControlWaitBarrier | null {
+  if (
+    !hasExactFields(value, ['type', 'target', 'reason']) ||
+    typeof value.target !== 'string' ||
+    typeof value.reason !== 'string'
+  ) {
+    return null
+  }
+
+  return { reason: value.reason, target: value.target, type: 'session' }
+}
+
+function parsePidWaitBarrier(value: Record<string, unknown>): SessionControlWaitBarrier | null {
+  if (
+    !hasExactFields(value, ['type', 'target', 'reason']) ||
+    !isInteger(value.target) ||
+    typeof value.reason !== 'string'
+  ) {
+    return null
+  }
+
+  return { reason: value.reason, target: value.target, type: 'pid' }
+}
+
+function parseBridgeWaitBarrier(value: Record<string, unknown>): SessionControlWaitBarrier | null {
+  if (
+    !hasExactFields(value, ['type', 'target', 'until_at', 'reason']) ||
+    typeof value.target !== 'string' ||
+    value.target.trim().length === 0 ||
+    !isFiniteNumber(value.until_at) ||
+    typeof value.reason !== 'string'
+  ) {
+    return null
+  }
+
+  return { reason: value.reason, target: value.target, type: 'bridge', until_at: value.until_at }
+}
+
+const WAIT_BARRIER_PARSERS: Record<string, (value: Record<string, unknown>) => SessionControlWaitBarrier | null> = {
+  bridge: parseBridgeWaitBarrier,
+  pid: parsePidWaitBarrier,
+  session: parseSessionWaitBarrier,
+  until: parseUntilWaitBarrier
+}
+
 function parseWaitBarrier(value: unknown): SessionControlWaitBarrier | null {
   if (!isRecord(value) || typeof value.type !== 'string') {
     return null
   }
+  const parser = Object.hasOwn(WAIT_BARRIER_PARSERS, value.type) ? WAIT_BARRIER_PARSERS[value.type] : undefined
 
-  if (value.type === 'until') {
-    if (
-      !hasExactFields(value, ['type', 'until_at', 'reason']) ||
-      !isFiniteNumber(value.until_at) ||
-      typeof value.reason !== 'string'
-    ) {
-      return null
-    }
-
-    return { reason: value.reason, type: 'until', until_at: value.until_at }
-  }
-
-  if (value.type === 'session') {
-    if (
-      !hasExactFields(value, ['type', 'target', 'reason']) ||
-      typeof value.target !== 'string' ||
-      typeof value.reason !== 'string'
-    ) {
-      return null
-    }
-
-    return { reason: value.reason, target: value.target, type: 'session' }
-  }
-
-  if (value.type === 'pid') {
-    if (
-      !hasExactFields(value, ['type', 'target', 'reason']) ||
-      !isInteger(value.target) ||
-      typeof value.reason !== 'string'
-    ) {
-      return null
-    }
-
-    return { reason: value.reason, target: value.target, type: 'pid' }
-  }
-
-  return null
+  return parser ? parser(value) : null
 }
 
 function parseGoal(value: unknown): SessionControlGoal | null {

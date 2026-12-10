@@ -38,10 +38,33 @@ import {
   runSessionControlAction,
   type SessionControlAction,
   type SessionControlActionArgs,
-  type SessionControlGoal
+  type SessionControlGoal,
+  type SessionControlWaitBarrier
 } from '@/store/session-control'
 
 import type { ConfirmState } from './session-control-utils'
+
+interface WaitBarrierCopy {
+  waitBridge: (target: string) => string
+  waitPid: (pid: number) => string
+  waitSession: (target: string) => string
+  waitUntil: (target: string) => string
+}
+
+function formatWaitBarrierDetail(barrier: SessionControlWaitBarrier, ctrl: WaitBarrierCopy): string {
+  switch (barrier.type) {
+    case 'until':
+      return ctrl.waitUntil(new Date(barrier.until_at * 1000).toLocaleTimeString())
+    case 'session':
+      return ctrl.waitSession(barrier.target)
+    case 'pid':
+      return ctrl.waitPid(barrier.target)
+    case 'bridge':
+      return barrier.until_at > 0
+        ? `${ctrl.waitBridge(barrier.target)} · ${ctrl.waitUntil(new Date(barrier.until_at * 1000).toLocaleTimeString())}`
+        : ctrl.waitBridge(barrier.target)
+  }
+}
 
 interface GoalSectionProps {
   goal: SessionControlGoal
@@ -581,10 +604,7 @@ export const SessionControlGoalSection = memo(function SessionControlGoalSection
                   {ctrl.waitBarrierTitle}
                 </div>
                 <div className="mt-0.5 text-foreground/90 leading-relaxed">
-                  {goal.wait_barrier.type === 'until' &&
-                    ctrl.waitUntil(new Date(goal.wait_barrier.until_at * 1000).toLocaleTimeString())}
-                  {goal.wait_barrier.type === 'session' && ctrl.waitSession(goal.wait_barrier.target)}
-                  {goal.wait_barrier.type === 'pid' && ctrl.waitPid(goal.wait_barrier.target)}
+                  {formatWaitBarrierDetail(goal.wait_barrier, ctrl)}
                   {goal.wait_barrier.reason && (
                     <div className="italic text-muted-foreground/80 mt-0.5">{goal.wait_barrier.reason}</div>
                   )}

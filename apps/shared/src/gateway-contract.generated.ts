@@ -1004,7 +1004,7 @@ export interface GoalSnapshot {
   paused_reason?: string | null
   last_verdict?: string | null
   last_reason?: string | null
-  wait_barrier?: WaitBarrierUntil | WaitBarrierTarget | null
+  wait_barrier?: WaitBarrierUntil | WaitBarrierTarget | WaitBarrierBridge | null
 }
 /** ``hermes_cli/goals.py::GoalContract.to_dict``. */
 export interface GoalContractSnapshot {
@@ -1029,6 +1029,12 @@ export interface WaitBarrierUntil {
 export interface WaitBarrierTarget {
   type: 'session' | 'pid'
   target: string | number
+  reason?: string
+}
+export interface WaitBarrierBridge {
+  type: 'bridge'
+  target: string
+  until_at: number
   reason?: string
 }
 /** ``_safe_loop_snapshot`` — persisted LoopState fields, never its route. */

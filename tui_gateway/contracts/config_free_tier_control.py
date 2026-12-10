@@ -741,6 +741,13 @@ class WaitBarrierTarget(Result):
     reason: str = ""
 
 
+class WaitBarrierBridge(Result):
+    type: Literal["bridge"]
+    target: str
+    until_at: float
+    reason: str = ""
+
+
 class GoalSnapshot(Result):
     """``methods_session_control.py::_safe_goal_snapshot`` — the frontend-safe GoalState subset."""
 
@@ -756,7 +763,9 @@ class GoalSnapshot(Result):
     paused_reason: str | None = None
     last_verdict: str | None = None
     last_reason: str | None = None
-    wait_barrier: WaitBarrierUntil | WaitBarrierTarget | None = Field(default=None, discriminator="type")
+    wait_barrier: WaitBarrierUntil | WaitBarrierTarget | WaitBarrierBridge | None = Field(
+        default=None, discriminator="type"
+    )
 
 
 class LoopSnapshot(Result):

@@ -883,8 +883,9 @@ class CLILoopsMixin:
         # would grade the previous reply and burn the whole budget; same rule as the TUI's hook.
         if getattr(self, "_last_turn_failed", False):
             return
+        from agent.turn_failure_copy import is_failed_turn_fallback_text
         last_response = self._last_assistant_response_text()
-        if not last_response.strip():
+        if not last_response.strip() or is_failed_turn_fallback_text(last_response):
             return
         _active_deleg = 0
         try:
@@ -894,8 +895,11 @@ class CLILoopsMixin:
             _active_deleg = count_active_delegations(getattr(self.agent, "session_id", None))
         except Exception:
             _bg_procs = None
+        from hermes_cli.goals import turn_messages_have_tool_activity
+        _turn_had_tools = turn_messages_have_tool_activity(getattr(self, "conversation_history", None))
         decision = mgr.evaluate_after_turn(
-            last_response, user_initiated=True, background_processes=_bg_procs, active_delegations=_active_deleg)
+            last_response, user_initiated=True, background_processes=_bg_procs,
+            active_delegations=_active_deleg, turn_had_tool_calls=_turn_had_tools)
         _print_decision_message(decision)
         if decision.get("should_continue"):
             prompt = decision.get("continuation_prompt")

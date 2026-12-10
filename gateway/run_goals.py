@@ -345,7 +345,7 @@ class GatewayGoalsMixin:
 
     async def _post_turn_goal_continuation(
         self, *, session_entry: Any, source: Any, final_response: str,
-        run_generation: int | None = None,
+        run_generation: int | None = None, turn_had_tool_calls: bool | None = None,
     ) -> None:
         """Run the goal judge after a gateway turn (AFTER delivery) and, if still active, enqueue a
         continuation through the adapter FIFO so a simultaneous real user message takes priority."""
@@ -372,7 +372,7 @@ class GatewayGoalsMixin:
         decision = await self._run_in_executor_with_context(
             lambda: mgr.evaluate_after_turn(
                 final_response or "", user_initiated=True, background_processes=_bg_procs,
-                active_delegations=_active_deleg,
+                active_delegations=_active_deleg, turn_had_tool_calls=turn_had_tool_calls,
             ),
         )
         msg = decision.get("message") or ""
@@ -431,13 +431,21 @@ class GatewayGoalsMixin:
         # still needs to be released and rescheduled. A failed turn with text (a refusal: its
         # folder is gone) is no evidence either (the TUI's hook skips it the same way): the tick is
         # released with no text, so a --until judge never grades it.
-        failed = self._turn_failed()
+        from agent.turn_failure_copy import is_failed_turn_fallback_text
+        failed = self._turn_failed() or is_failed_turn_fallback_text(final_text)
         # The turn's tick claim; an unnamed internal wake (no message id) is None and may complete the
         # tick, any other turn ("") never does while a claim is held.
         tick = loop_tick_id(event) or (None if is_internal and not getattr(event, "message_id", None) else "")
         hooks = [("loop completion", functools.partial(self._post_turn_loop_completion, turn_id=tick))]
         if final_text.strip() and not failed:
-            hooks.insert(0, ("goal continuation", self._post_turn_goal_continuation))
+            turn_had_tool_calls = self._turn_had_tool_calls(agent_result=agent_result, event=event)
+            hooks.insert(
+                0,
+                (
+                    "goal continuation",
+                    functools.partial(self._post_turn_goal_continuation, turn_had_tool_calls=turn_had_tool_calls),
+                ),
+            )
         for label, hook in hooks:
             try:
                 # Both hooks may defer a notice into this turn's post-delivery slot: each needs
@@ -460,12 +468,38 @@ class GatewayGoalsMixin:
 
     @staticmethod
     def _turn_failed() -> bool:
-        """Whether the owner recorded this turn's result as failed (``session_ingress`` captures it
-        around ``_handle_message``; turns outside an owner capture nothing)."""
+        """Whether the owner recorded this turn's result as failed, interrupted, or non-handoff incomplete."""
+        from agent.turn_failure_copy import is_max_iteration_handoff
         from gateway.session_results import execution_result
         captured = execution_result.get() or {}
-        result = captured.get('terminal_result', captured.get('result'))
-        return isinstance(result, dict) and bool(result.get('failed'))
+        result = captured.get("terminal_result", captured.get("result"))
+        if not isinstance(result, dict):
+            return False
+        if result.get("failed") or result.get("interrupted"):
+            return True
+        return result.get("completed") is False and not is_max_iteration_handoff(result)
+
+    @staticmethod
+    def _turn_had_tool_calls(agent_result: Any = None, event: Any = None) -> bool | None:
+        """Resolve per-turn tool activity from direct agent_result, stashed streamed event, or owner capture."""
+        from hermes_cli.goals import turn_messages_have_tool_activity
+        if isinstance(agent_result, dict) and "messages" in agent_result:
+            return turn_messages_have_tool_activity(
+                agent_result.get("messages"),
+                int(agent_result.get("history_offset") or 0),
+            )
+        stashed = getattr(event, "_goal_turn_had_tool_calls", None)
+        if isinstance(stashed, bool):
+            return stashed
+        from gateway.session_results import execution_result
+        captured = execution_result.get() or {}
+        result = captured.get("terminal_result", captured.get("result"))
+        if isinstance(result, dict) and "messages" in result:
+            return turn_messages_have_tool_activity(
+                result.get("messages"),
+                int(result.get("history_offset") or 0),
+            )
+        return None
 
     @staticmethod
     def _final_text_for_post_turn_hooks(agent_result, event=None) -> str:

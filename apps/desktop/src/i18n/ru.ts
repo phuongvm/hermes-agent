@@ -3013,6 +3013,7 @@ export const ruOverrides = {
       waitUntil: target => `Ожидание до ${target}`,
       waitSession: target => `Ожидание сессии ${target}`,
       waitPid: pid => `Ожидание процесса ${pid}`,
+      waitBridge: target => `Ожидание моста ${target}`,
       qualityGatesTitle: 'Контроли качества',
       gateCommand: 'Команда',
       gateAttempts: (attempts, max) => `${attempts}/${max} попыток`,

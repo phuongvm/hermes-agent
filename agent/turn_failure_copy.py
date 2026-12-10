@@ -76,6 +76,11 @@ OPEN_TURN_TAIL_ROLES = frozenset({"user", "tool"})
 # ``messages.display_kind`` of that row: display-only (stripped before every provider request),
 # so renderers show a Hermes notice and room pollers never read it as the model's reply.
 FAILED_TURN_DISPLAY_KIND = "failed_turn"
+_FALLBACK_BOUNDARY_NOTICES = (
+    FAILED_TURN_NOTICE,
+    PARTIAL_FAILED_TURN_NOTICE,
+    AUTOMATION_INTERRUPTED_NOTICE,
+)
 
 
 # ---- safety-refused turn, retained for display only -------------------------------------------
@@ -92,11 +97,22 @@ FAILED_TURN_DISPLAY_KIND = "failed_turn"
 def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     """``FAILED_TURN_DISPLAY_KIND`` for a boundary row persisted before the closers typed it
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
-    if role == "assistant" and isinstance(content, str) and content.strip() in (
-        FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE,
-    ):
+    if role == "assistant" and isinstance(content, str) and content.strip() in _FALLBACK_BOUNDARY_NOTICES:
         return FAILED_TURN_DISPLAY_KIND
     return None
+
+
+def is_failed_turn_fallback_text(text: Any) -> bool:
+    """True when *text* is a standalone or paragraph-appended Hermes failure/interruption notice."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return any(
+        stripped == notice or stripped.endswith(f"\n\n{notice}")
+        for notice in _FALLBACK_BOUNDARY_NOTICES
+    )
 
 
 def failed_turn_notice(turn_messages: Any) -> str:

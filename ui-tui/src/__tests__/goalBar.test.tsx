@@ -42,6 +42,22 @@ it('shows a standing goal (active, parked, paused) and hides it once done or cle
   expect(
     goalLine(goal({ wait_barrier: { reason: 'build running', target: 'proc_1', type: 'session' } }))
   ).toMatchObject({ detail: 'on session proc_1 · build running · 3/20 turns', glyph: '⏳', label: 'goal parked' })
+  expect(
+    goalLine(
+      goal({
+        wait_barrier: {
+          reason: 'awaiting peer bridge REPLY',
+          target: 'corr-agy-review-42',
+          type: 'bridge',
+          until_at: 1_700_000_900
+        }
+      })
+    )
+  ).toMatchObject({
+    detail: 'on bridge corr-agy-review-42 · awaiting peer bridge REPLY · 3/20 turns',
+    glyph: '⏳',
+    label: 'goal parked'
+  })
   expect(goalLine(goal({ paused_reason: 'budget', status: 'paused' }))).toMatchObject({
     detail: 'budget · 3/20 turns',
     label: 'goal paused'

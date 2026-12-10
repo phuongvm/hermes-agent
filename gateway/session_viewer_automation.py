@@ -97,8 +97,11 @@ def _special(mgr, kind, target, call, args, kwargs):
             delegations = count_active_delegations(target)
         except Exception:  # health: allow BLE001 -- the judge degrades to no background block, as main's hook did
             processes, delegations = None, 0
+        raw_tools = kwargs.get("turn_had_tool_calls")
+        turn_had_tool_calls = raw_tools if isinstance(raw_tools, bool) else None
         return mgr.evaluate_after_turn(str((args or [""])[0] or ""), user_initiated=True,
-                                       background_processes=processes, active_delegations=delegations)
+                                       background_processes=processes, active_delegations=delegations,
+                                       turn_had_tool_calls=turn_had_tool_calls)
     if kind == "goal" and call == "set" and isinstance(kwargs.get("contract"), dict):
         from hermes_cli.goals import GoalContract
         kwargs = {**kwargs, "contract": GoalContract.from_dict(kwargs["contract"])}

@@ -410,4 +410,39 @@ describe('ComposerStatusStack session-control UI', () => {
     expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.getByText(/continuation queued/i)).toBeTruthy()
   })
+
+  it('renders a bridge wait barrier with waiting state, target + deadline details, and wait actions', async () => {
+    const deadlineEpoch = 1_700_000_900
+    $sessionControlBySession.set({
+      [SID]: mockEntry({
+        snapshot: sampleSnapshot({
+          goal: sampleGoal({
+            status: 'active',
+            wait_barrier: {
+              reason: 'awaiting peer bridge REPLY on agent4070',
+              target: 'corr-agy-review-42',
+              type: 'bridge',
+              until_at: deadlineEpoch
+            }
+          })
+        })
+      })
+    })
+
+    renderStack()
+
+    // Header enters waiting visual state
+    fireEvent.click(screen.getByRole('button', { name: /Goal waiting/i }))
+    expect(screen.getByText(/Wait condition: awaiting peer bridge REPLY on agent4070/)).toBeTruthy()
+
+    // Verify wait-barrier menu actions (Resume now, Pause goal) and open details from menu
+    fireEvent.click(screen.getByRole('button', { name: /goal actions/i }))
+    expect(await screen.findByRole('menuitem', { name: /resume now/i })).toBeTruthy()
+    expect(await screen.findByRole('menuitem', { name: /pause goal/i })).toBeTruthy()
+    fireEvent.click(await screen.findByRole('menuitem', { name: /view details/i }))
+
+    const expectedTime = new Date(deadlineEpoch * 1000).toLocaleTimeString()
+    expect(await screen.findByText(`Waiting on bridge corr-agy-review-42 · Waiting until ${expectedTime}`)).toBeTruthy()
+    expect(screen.getByText('awaiting peer bridge REPLY on agent4070')).toBeTruthy()
+  })
 })

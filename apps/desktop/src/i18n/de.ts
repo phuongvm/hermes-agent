@@ -4230,6 +4230,7 @@ export const deOverrides = {
       waitUntil: target => `Warten bis ${target}`,
       waitSession: target => `Warten auf Session ${target}`,
       waitPid: pid => `Warten auf Prozess ${pid}`,
+      waitBridge: target => `Warten auf Bridge ${target}`,
       qualityGatesTitle: 'Quality Gates',
       gateCommand: 'Befehl',
       gateAttempts: (attempts, max) => `${attempts}/${max} Versuche`,

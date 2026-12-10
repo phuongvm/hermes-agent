@@ -108,6 +108,27 @@ describe('session-control store', () => {
     expect(parsed!.goal!.contract).not.toBe(FULL_SNAPSHOT.goal!.contract)
     expect(parsed!.loop!.mode).toBe('interval')
     expect(parsed!.goal!.wait_barrier).toEqual({ reason: 'waiting for deploy', type: 'until', until_at: 1_700_000_200 })
+
+    const bridgeSnapshot: SessionControlSnapshot = {
+      ...FULL_SNAPSHOT,
+      goal: {
+        ...FULL_SNAPSHOT.goal!,
+        wait_barrier: {
+          reason: 'awaiting peer bridge REPLY on agent4070',
+          target: 'corr-agy-review-42',
+          type: 'bridge',
+          until_at: 1_700_000_900
+        }
+      }
+    }
+    const parsedBridge = parseSessionControlSnapshot(bridgeSnapshot)
+    expect(parsedBridge).toEqual(bridgeSnapshot)
+    expect(parsedBridge!.goal!.wait_barrier).toEqual({
+      reason: 'awaiting peer bridge REPLY on agent4070',
+      target: 'corr-agy-review-42',
+      type: 'bridge',
+      until_at: 1_700_000_900
+    })
   })
 
   it.each([
@@ -124,6 +145,53 @@ describe('session-control store', () => {
     [
       'wait target that does not match its discriminator',
       { ...FULL_SNAPSHOT, goal: { ...FULL_SNAPSHOT.goal!, wait_barrier: { reason: 'pid', target: '7', type: 'pid' } } }
+    ],
+    [
+      'bridge wait barrier with empty target',
+      {
+        ...FULL_SNAPSHOT,
+        goal: {
+          ...FULL_SNAPSHOT.goal!,
+          wait_barrier: { reason: 'bridge', target: '', type: 'bridge', until_at: 1_700_000_900 }
+        }
+      }
+    ],
+    [
+      'bridge wait barrier with whitespace-only target',
+      {
+        ...FULL_SNAPSHOT,
+        goal: {
+          ...FULL_SNAPSHOT.goal!,
+          wait_barrier: { reason: 'bridge', target: '   \t ', type: 'bridge', until_at: 1_700_000_900 }
+        }
+      }
+    ],
+    [
+      'bridge wait barrier with non-finite until_at',
+      {
+        ...FULL_SNAPSHOT,
+        goal: {
+          ...FULL_SNAPSHOT.goal!,
+          wait_barrier: { reason: 'bridge', target: 'corr-1', type: 'bridge', until_at: Number.NaN }
+        }
+      }
+    ],
+    [
+      'bridge wait barrier missing until_at',
+      {
+        ...FULL_SNAPSHOT,
+        goal: { ...FULL_SNAPSHOT.goal!, wait_barrier: { reason: 'bridge', target: 'corr-1', type: 'bridge' } }
+      }
+    ],
+    [
+      'bridge wait barrier with unknown extra key',
+      {
+        ...FULL_SNAPSHOT,
+        goal: {
+          ...FULL_SNAPSHOT.goal!,
+          wait_barrier: { extra: true, reason: 'bridge', target: 'corr-1', type: 'bridge', until_at: 1_700_000_900 }
+        }
+      }
     ],
     ['unknown loop mode', { ...FULL_SNAPSHOT, loop: { ...FULL_SNAPSHOT.loop!, mode: 'fixed' } }],
     ['malformed heartbeat', { ...FULL_SNAPSHOT, heartbeat: { ...FULL_SNAPSHOT.heartbeat!, fire_count: 'five' } }],

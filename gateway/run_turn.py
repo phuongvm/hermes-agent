@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fix-goal-loop-stagnation-and-wait-barrier: stash event._goal_turn_had_tool_calls at the _handle_message_with_agent chokepoint so non-owner messaging adapters report per-turn tool activity without splitting out of OpenSpec proposal scope
 """Agent-turn execution for GatewayRunner: _handle_message_with_agent, _run_agent*, proxy path,
 MCP reload. Bound onto ``GatewayRunner`` via the MRO; ``gateway.run`` internals
 are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.X")`` still works.
@@ -224,6 +225,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     event.metadata["notification_category"] = agent_result["queued_terminal_notification_category"]
                 if isinstance(agent_result.get("_notification_reply_muted"), bool):
                     event._notification_reply_muted = agent_result["_notification_reply_muted"]
+                if event is not None and "messages" in agent_result:
+                    from hermes_cli.goals import turn_messages_have_tool_activity
+                    with suppress(Exception):
+                        event._goal_turn_had_tool_calls = turn_messages_have_tool_activity(
+                            agent_result.get("messages"),
+                            int(agent_result.get("history_offset") or 0),
+                        )
 
             await self._hmwa_stop_typing_for_turn(event, source)
 

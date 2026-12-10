@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fix-goal-loop-stagnation-and-wait-barrier: deepen single-owner GoalManager chokepoint with bounded judge feedback, N=3 stagnation circuit-breaker, and fallback-notice skip guard within OpenSpec proposal scope
 """Persistent session goals — the Ralph loop for Hermes.
 
 A goal is a free-form objective that stays active across turns; after each turn an auxiliary-model
@@ -23,8 +24,9 @@ import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from agent.turn_failure_copy import is_failed_turn_fallback_text
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_cli.goal_release import (
     AFFIRMATIVE_RELEASE_COMMAND_RE,
@@ -55,6 +57,9 @@ DEFAULT_JUDGE_TIMEOUT = 30.0
 DEFAULT_JUDGE_MAX_TOKENS = 4096
 # Cap how much of the last response we send to the judge.
 _JUDGE_RESPONSE_SNIPPET_CHARS = 4000
+# Cap normalized judge feedback injected into standing-goal continuation prompts.
+_JUDGE_FEEDBACK_MAX_CHARS = 500
+_CONTINUATION_HEADER_PREFIX = "[Continuing toward your standing goal]\n"
 # Consecutive judge *parse* failures (empty / non-JSON) before the loop auto-pauses and points at
 # the goal_judge config. API/transport errors do NOT count — those are tracked separately below.
 # Guards against small models that cannot follow the strict JSON contract burning the whole budget.
@@ -62,6 +67,12 @@ DEFAULT_MAX_CONSECUTIVE_PARSE_FAILURES = 3
 # Consecutive transport failures (401, timeout, DNS) before auto-pause: a broken API key returns
 # 401 every call and must not spend every turn on an unreachable judge.
 DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES = 5
+# Consecutive valid ``continue`` turns with zero observable progress (no tool calls, exact/near-dup
+# assistant reply, or repeated identical judge reason) before auto-pausing the standing goal.
+DEFAULT_MAX_CONSECUTIVE_STAGNANT_TURNS = 3
+_STAGNATION_FINGERPRINT_MAX_SHINGLES = 64
+_STAGNATION_NEAR_DUP_MIN_SHINGLES = 3
+_STAGNATION_NEAR_DUP_THRESHOLD = 0.80
 
 # Quality gates: deterministic shell commands that must pass before the judge may declare DONE. A
 # failed gate short-circuits the judge — its output IS the continuation prompt, so the agent works
@@ -556,6 +567,11 @@ class GoalState:
     # Tracked separately from parse failures: a broken API key returns 401 every call and must
     # auto-pause instead of burning the budget on an unreachable judge.
     consecutive_transport_failures: int = 0   # judge API/transport errors in a row
+    # Stagnation circuit-breaker digests (non-reversible SHA-256 prefixes only; zero raw text stored).
+    consecutive_stagnant_turns: int = 0
+    last_response_hash: Optional[str] = None
+    last_response_fingerprint: list[str] = field(default_factory=list)
+    last_reason_hash: Optional[str] = None
     # User-added criteria (/goal add). Both the judge and continuation prompts include them.
     subgoals: list[str] = field(default_factory=list)
     # Wait barrier (judge ``wait`` verdict or ``/goal wait``): parks the loop instead of re-poking the
@@ -589,7 +605,17 @@ class GoalState:
     def from_json(cls, raw: str) -> GoalState:
         data = json.loads(raw)
         raw_subgoals = data.get("subgoals") or []
-        ints = {k: int(data.get(k) or 0) for k in ("turns_used", "consecutive_parse_failures", "consecutive_transport_failures", "waiting_on_delegations")}
+        raw_fp = data.get("last_response_fingerprint")
+        ints = {
+            k: int(data.get(k) or 0)
+            for k in (
+                "turns_used",
+                "consecutive_parse_failures",
+                "consecutive_transport_failures",
+                "consecutive_stagnant_turns",
+                "waiting_on_delegations",
+            )
+        }
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
         return cls(
             goal=data.get("goal", ""),
@@ -598,6 +624,13 @@ class GoalState:
             last_verdict=data.get("last_verdict"),
             last_reason=data.get("last_reason"),
             paused_reason=data.get("paused_reason"),
+            last_response_hash=(str(data["last_response_hash"]) if data.get("last_response_hash") else None),
+            last_response_fingerprint=(
+                [str(x) for x in raw_fp if isinstance(x, str) and x][:_STAGNATION_FINGERPRINT_MAX_SHINGLES]
+                if isinstance(raw_fp, list)
+                else []
+            ),
+            last_reason_hash=(str(data["last_reason_hash"]) if data.get("last_reason_hash") else None),
             subgoals=[str(s).strip() for s in raw_subgoals if str(s).strip()] if isinstance(raw_subgoals, list) else [],
             waiting_on_pid=(int(data["waiting_on_pid"]) if data.get("waiting_on_pid") else None),
             waiting_on_session=(str(data["waiting_on_session"]) if data.get("waiting_on_session") else None),
@@ -634,6 +667,13 @@ class GoalState:
         self.waiting_on_delegations = 0
         self.waiting_reason = None
         self.waiting_since = 0.0
+
+    def reset_stagnation(self) -> None:
+        """Reset stagnation counter and non-reversible response/reason digests."""
+        self.consecutive_stagnant_turns = 0
+        self.last_response_hash = None
+        self.last_response_fingerprint = []
+        self.last_reason_hash = None
 
     def record_verification_receipt(self, receipt: VerificationReceipt) -> None:
         """Bind a freshly serialized VerificationReceipt onto this GoalState."""
@@ -935,6 +975,90 @@ def _truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "… [truncated]"
 
 
+def _render_judge_feedback_block(judge_feedback: Optional[str]) -> str:
+    """Normalized, length-bounded judge feedback block for standing-goal continuation prompts."""
+    cleaned = " ".join(str(judge_feedback or "").split())
+    if not cleaned:
+        return ""
+    bounded = _truncate(cleaned, _JUDGE_FEEDBACK_MAX_CHARS)
+    return f"Judge feedback on your last turn (why the goal is not yet complete):\n{bounded}\n\n"
+
+
+def _inject_judge_feedback(prompt: str, goal: str, judge_feedback: Optional[str]) -> str:
+    """Insert bounded judge feedback immediately after ``[Continuing toward your standing goal]\\nGoal: {goal}\\n\\n``."""
+    block = _render_judge_feedback_block(judge_feedback)
+    if not block:
+        return prompt
+    header = f"{_CONTINUATION_HEADER_PREFIX}Goal: {goal}\n\n"
+    if prompt.startswith(header):
+        return header + block + prompt[len(header):]
+    return prompt
+
+
+def _response_stagnation_hash(text: str) -> str:
+    """16-hex SHA-256 digest of whitespace/case-normalized text (empty -> '')."""
+    normalized = " ".join(str(text or "").lower().split())
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def _response_stagnation_fingerprint(text: str) -> list[str]:
+    """Sorted, deduplicated <=64 8-hex SHA-256 digests of Unicode word-bigram shingles."""
+    tokens = re.findall(r"[^\W\d_]+", str(text or "").lower(), re.UNICODE)
+    if not tokens:
+        return []
+    if len(tokens) >= 2:
+        shingles = {f"{tokens[i]} {tokens[i + 1]}" for i in range(len(tokens) - 1)}
+    else:
+        shingles = set(tokens)
+    hashed = sorted({hashlib.sha256(s.encode("utf-8")).hexdigest()[:8] for s in shingles})
+    return hashed[:_STAGNATION_FINGERPRINT_MAX_SHINGLES]
+
+
+def _responses_are_near_duplicate(
+    prev_hash: Optional[str],
+    cur_hash: str,
+    prev_fp: Sequence[str],
+    cur_fp: Sequence[str],
+) -> bool:
+    """True when normalized hashes match OR word-bigram Jaccard >= 0.80 (with >=3 shingles)."""
+    if prev_hash and cur_hash and prev_hash == cur_hash:
+        return True
+    if min(len(prev_fp), len(cur_fp)) >= _STAGNATION_NEAR_DUP_MIN_SHINGLES:
+        prev_set = set(prev_fp)
+        cur_set = set(cur_fp)
+        union_len = len(prev_set | cur_set)
+        if union_len > 0 and (len(prev_set & cur_set) / union_len) >= _STAGNATION_NEAR_DUP_THRESHOLD:
+            return True
+    return False
+
+
+def turn_messages_have_tool_activity(messages: Any, history_offset: int = 0) -> Optional[bool]:
+    """Derive current-turn tool activity across OpenAI-shaped message lists (compression-safe)."""
+    if not isinstance(messages, (list, tuple)) or not messages:
+        return None
+    if history_offset > 0 and len(messages) >= history_offset:
+        turn_msgs = messages[history_offset:]
+    else:
+        last_user_idx = None
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user_idx = idx
+                break
+        turn_msgs = messages[last_user_idx:] if last_user_idx is not None else messages
+    for msg in turn_msgs:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role in ("tool", "function"):
+            return True
+        if role == "assistant" and bool(msg.get("tool_calls")):
+            return True
+    return False
+
+
 def _pid_alive(pid: int) -> bool:
     """Liveness via ``gateway.status._pid_exists`` (psutil + ctypes/POSIX fallback). Never uses
     ``os.kill(pid, 0)``: on Windows that routes to CTRL_C_EVENT and hard-kills the target's console
@@ -1132,6 +1256,8 @@ def judge_goal(
         return "skipped", "empty goal", False, None, False
     if not last_response.strip():
         return "continue", "empty response (nothing to evaluate)", False, None, False
+    if is_failed_turn_fallback_text(last_response):
+        return "skipped", "fallback error/interruption notice (not evaluated)", False, None, False
     if timeout is None:
         timeout = _goal_judge_timeout()   # the declared default is the config key, not the constant
 
@@ -1416,6 +1542,7 @@ class GoalManager:
         if self._state is None:
             return None
         self._state.contract = contract or GoalContract()
+        self._state.reset_stagnation()
         return self._save()
 
     def pause(self, reason: str = "user-paused") -> Optional[GoalState]:
@@ -1433,6 +1560,7 @@ class GoalManager:
         self._state.status = "active"
         self._state.paused_reason = None
         self._state.clear_wait()   # resuming starts fresh
+        self._state.reset_stagnation()
         self._dismiss_session_bridge_correlations("resumed")
         if reset_budget:
             self._state.turns_used = 0
@@ -1452,6 +1580,7 @@ class GoalManager:
         self._state.status = "done"
         self._state.last_verdict = "done"
         self._state.last_reason = reason
+        self._state.reset_stagnation()
         self._save()
 
     # --- /goal add|remove|subgoals user controls ---------------------------------------
@@ -1463,6 +1592,7 @@ class GoalManager:
         if not text:
             raise ValueError("subgoal text is empty")
         state.subgoals.append(text)
+        state.reset_stagnation()
         self._save()
         return text
 
@@ -1523,6 +1653,7 @@ class GoalManager:
             frozen=frozen,
         )
         state.gates.append(gate)
+        state.reset_stagnation()
         self._save()
         return gate
 
@@ -1858,6 +1989,7 @@ class GoalManager:
         self, last_response: str, *, user_initiated: bool = True,
         background_processes: Optional[list[dict[str, Any]]] = None,
         active_delegations: int = 0,
+        turn_had_tool_calls: Optional[bool] = None,
     ) -> dict[str, Any]:
         """Run gates + judge and update state. Return a decision dict (``status``, ``should_continue``,
         ``continuation_prompt``, ``verdict``, ``reason``, ``message``). Both real user prompts and our
@@ -1869,6 +2001,9 @@ class GoalManager:
         # Parked on a live process or an unexpired deadline: quiesce without burning a turn.
         if self.is_waiting():
             return self._waiting_decision(state)
+
+        if is_failed_turn_fallback_text(last_response):
+            return _decision(state.status, False, None, "skipped", "fallback error/interruption notice", "")
 
         state.turns_used += 1
         state.last_turn_at = time.time()
@@ -1903,6 +2038,7 @@ class GoalManager:
             exp_at = float(active_corr.get("expires_at") or (time.time() + 900.0))
             wait_reason = self._format_bridge_wait_reason(active_corr)
             self.wait_on_bridge_correlation(corr_id, expires_at=exp_at, reason=wait_reason)
+            state.reset_stagnation()
             state.last_verdict = "wait"
             state.last_reason = wait_reason
             self._save()
@@ -1931,6 +2067,8 @@ class GoalManager:
         if verdict == "wait" and wait_directive:
             parked = self._apply_wait_directive(wait_directive, reason, active_delegations=active_delegations)
             if parked is not None:
+                state.reset_stagnation()
+                self._save()
                 return parked
 
         # BLOCKED is NOT done: pause so the user sees the judge's reason and can re-scope or override,
@@ -1945,6 +2083,7 @@ class GoalManager:
 
         if verdict == "done":
             state.status = "done"
+            state.reset_stagnation()
             self._save()
             return _decision("done", False, None, "done", reason, f"✓ Goal achieved: {reason}")
 
@@ -1966,12 +2105,46 @@ class GoalManager:
                 + _JUDGE_CONFIG_HINT.format(provider="openrouter", model="google/gemini-3-flash-preview"),
             )
 
+        if not parse_failed and not transport_failed:
+            resp_hash = _response_stagnation_hash(last_response)
+            resp_fp = _response_stagnation_fingerprint(last_response)
+            reason_hash = _response_stagnation_hash(reason) if (reason and reason.strip()) else None
+            no_tools = turn_had_tool_calls is False
+            near_dup_reply = _responses_are_near_duplicate(
+                state.last_response_hash, resp_hash, state.last_response_fingerprint, resp_fp
+            )
+            repeated_reason = bool(state.last_reason_hash and reason_hash and reason_hash == state.last_reason_hash)
+            is_stagnant = no_tools or near_dup_reply or repeated_reason
+            state.consecutive_stagnant_turns = (state.consecutive_stagnant_turns + 1) if is_stagnant else 0
+            state.last_response_hash = resp_hash or None
+            state.last_response_fingerprint = resp_fp
+            state.last_reason_hash = reason_hash
+            n_stag = state.consecutive_stagnant_turns
+            if n_stag >= DEFAULT_MAX_CONSECUTIVE_STAGNANT_TURNS:
+                signals = ", ".join(
+                    label
+                    for flag, label in (
+                        (no_tools, "no tool activity"),
+                        (near_dup_reply, "repeated/near-duplicate reply"),
+                        (repeated_reason, "repeated judge reason"),
+                    )
+                    if flag
+                ) or "no observable progress"
+                return self._pause_decision(
+                    f"no observable progress for {n_stag} consecutive turns ({signals})",
+                    "continue",
+                    reason,
+                    f"⏸ Goal paused — no observable progress for {n_stag} consecutive turns ({signals}): {reason}. "
+                    "Provide guidance and use /goal resume to continue, or /goal clear to stop.",
+                )
+
         if state.turns_used >= state.max_turns:
             return self._budget_pause(state, "continue", reason)
 
         self._save()
+        feedback = reason if (not parse_failed and not transport_failed and reason and reason.strip()) else None
         return _decision(
-            "active", True, self.next_continuation_prompt(), "continue", reason,
+            "active", True, self.next_continuation_prompt(judge_feedback=feedback), "continue", reason,
             f"↻ Continuing toward goal ({state.turns_used}/{state.max_turns}): {reason}",
         )
 
@@ -1979,11 +2152,12 @@ class GoalManager:
         """Step 1 unconditional reset + Step 2 5-gate release authorization for a new user prompt."""
         if self._state is None:
             return "ACTIVE"
+        self._state.reset_stagnation()
         phase = on_new_user_prompt_authorize_release(self._state, user_message, now=now)
         self._save()
         return phase
 
-    def next_continuation_prompt(self) -> Optional[str]:
+    def next_continuation_prompt(self, *, judge_feedback: Optional[str] = None) -> Optional[str]:
         s = self._state
         if not s or s.status != "active":
             return None
@@ -1997,10 +2171,13 @@ class GoalManager:
             contract_block = s.contract.render_block()
             if s.subgoals:
                 contract_block = f"{contract_block}\n{_render_extra_criteria(s.subgoals)}"
-            return CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(goal=s.goal, contract_block=contract_block)
+            prompt = CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(goal=s.goal, contract_block=contract_block)
+            return _inject_judge_feedback(prompt, s.goal, judge_feedback)
         if s.subgoals:
-            return CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE.format(goal=s.goal, subgoals_block=s.render_subgoals_block())
-        return CONTINUATION_PROMPT_TEMPLATE.format(goal=s.goal)
+            prompt = CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE.format(goal=s.goal, subgoals_block=s.render_subgoals_block())
+            return _inject_judge_feedback(prompt, s.goal, judge_feedback)
+        prompt = CONTINUATION_PROMPT_TEMPLATE.format(goal=s.goal)
+        return _inject_judge_feedback(prompt, s.goal, judge_feedback)
 
     def render_contract(self) -> str:
         """Public helper for the /goal show + /goal draft slash commands."""

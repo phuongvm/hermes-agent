@@ -3242,6 +3242,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       waitUntil: (target: string) => string
       waitSession: (target: string) => string
       waitPid: (pid: number) => string
+      waitBridge: (target: string) => string
       qualityGatesTitle: string
       gateCommand: string
       gateAttempts: (attempts: number, max: number) => string

@@ -76,8 +76,10 @@ def _is_successful_goal_turn(result: Any, status: str, raw: Any) -> bool:
     A non-failed ``max_iterations_reached(...)`` handoff is a resumable turn boundary, not a
     failure: its summary must reach the judge so an active goal continues (#102213). Failed,
     interrupted and other ``completed is False`` turns still stay out (cf. #63180)."""
-    from agent.turn_failure_copy import is_max_iteration_handoff
+    from agent.turn_failure_copy import is_failed_turn_fallback_text, is_max_iteration_handoff
     if status != "complete" or not isinstance(raw, str) or not raw.strip():
+        return False
+    if is_failed_turn_fallback_text(raw):
         return False
     if not isinstance(result, dict):
         return True
@@ -407,8 +409,17 @@ def _goal_followup_after_turn(
                 _active_deleg = count_active_delegations(getattr(session.get("agent"), "session_id", None))
             except Exception:
                 _bg_procs = None
+            from hermes_cli.goals import turn_messages_have_tool_activity
+            turn_had_tool_calls = (
+                turn_messages_have_tool_activity(
+                    result.get("messages"), int(result.get("history_offset") or 0)
+                )
+                if isinstance(result, dict) and "messages" in result
+                else None
+            )
             decision = goal_mgr.evaluate_after_turn(
-                raw, user_initiated=True, background_processes=_bg_procs, active_delegations=_active_deleg)
+                raw, user_initiated=True, background_processes=_bg_procs,
+                active_delegations=_active_deleg, turn_had_tool_calls=turn_had_tool_calls)
             if verdict_msg := decision.get("message") or "":
                 _emit("status.update", sid, {"kind": "goal", "text": verdict_msg})
             if decision.get("should_continue") and (

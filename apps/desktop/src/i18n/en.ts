@@ -3802,6 +3802,7 @@ export const en: Translations = {
       waitUntil: target => `Waiting until ${target}`,
       waitSession: target => `Waiting on session ${target}`,
       waitPid: pid => `Waiting on process ${pid}`,
+      waitBridge: target => `Waiting on bridge ${target}`,
       qualityGatesTitle: 'Quality gates',
       gateCommand: 'Command',
       gateAttempts: (attempts, max) => `${attempts}/${max} attempts`,

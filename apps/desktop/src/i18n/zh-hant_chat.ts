@@ -268,6 +268,7 @@ export const zhHantChat = {
       waitUntil: target => `等待至 ${target}`,
       waitSession: target => `等待工作階段 ${target}`,
       waitPid: pid => `等待處理程序 ${pid}`,
+      waitBridge: target => `等待橋接 ${target}`,
       qualityGatesTitle: '品質關卡',
       gateCommand: '命令',
       gateAttempts: (attempts, max) => `嘗試 ${attempts}/${max}`,
