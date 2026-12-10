@@ -1,5 +1,6 @@
 import type { HermesGateway } from '@/hermes'
 import { translateNow } from '@/i18n'
+import { $gatewayActivationEpoch } from '@/store/gateway-activation-epoch'
 import { isTerminalSignedOut, normalizeBaseUrl } from '@/store/auth-terminal-state'
 
 export interface ReconnectOwnerKey {
@@ -53,6 +54,12 @@ export function recoverRegisteredPrimaryGateway(
 
 export interface GatewayReconnectOptions {
   /**
+   * Drop any cached remote backend descriptor before re-dialing instead of
+   * trusting the public `/api/status` liveness probe (used by explicit 401/403
+   * auth-failure recovery).
+   */
+  forceRevalidate?: boolean
+  /**
    * Why the reconnect is running. `'manual'` (default) is an explicit user
    * recovery — the handler may unconditionally re-dial, including retrying a
    * credential that requires sign-in. `'restart-followthrough'` is the
@@ -66,7 +73,7 @@ export interface GatewayReconnectOptions {
 type GatewayReconnectHandler = (options?: GatewayReconnectOptions) => Promise<void> | void
 
 const activeHandlers = new Map<string, GatewayReconnectHandler>()
-const inFlightPromises = new Map<string, Promise<void>>()
+const inFlightPromises = new Map<string, { promise: Promise<void>; forced: boolean }>()
 
 export function registerGatewayReconnect(
   handler: GatewayReconnectHandler,
@@ -93,7 +100,13 @@ export function reconnectGateway(options: GatewayReconnectOptions & ReconnectOwn
   const ownerKey = buildReconnectOwnerKey(key)
   const existing = inFlightPromises.get(ownerKey)
   if (existing) {
-    return existing
+    if (!options.forceRevalidate || existing.forced) return existing.promise
+    const epoch = $gatewayActivationEpoch.get()
+    const owner = activeHandlers.get(ownerKey)
+    return existing.promise.catch(() => undefined).then(() =>
+      activeHandlers.get(ownerKey) === owner && $gatewayActivationEpoch.get() === epoch
+        ? reconnectGateway(options) : undefined
+    )
   }
 
   const handler = activeHandlers.get(ownerKey)
@@ -102,14 +115,14 @@ export function reconnectGateway(options: GatewayReconnectOptions & ReconnectOwn
   }
 
   const promise = Promise.resolve()
-    .then(() => handler({ source: options.source }))
+    .then(() => handler({ source: options.source, forceRevalidate: options.forceRevalidate }))
     .finally(() => {
-      if (inFlightPromises.get(ownerKey) === promise) {
+      if (inFlightPromises.get(ownerKey)?.promise === promise) {
         inFlightPromises.delete(ownerKey)
       }
     })
 
-  inFlightPromises.set(ownerKey, promise)
+  inFlightPromises.set(ownerKey, { promise, forced: options.forceRevalidate === true })
   return promise
 }
 

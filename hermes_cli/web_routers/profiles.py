@@ -1179,7 +1179,7 @@ def _profiles_cache_key() -> tuple[str, Optional[str]]:
 def _fallback_profiles_response() -> dict[str, Any]:
     from hermes_cli import profiles as profiles_mod
 
-    return {"profiles": scope_to_launch_profile(_fallback_profile_dicts(profiles_mod), lambda row: row.get("name"))}
+    return _profiles_response(_fallback_profile_dicts(profiles_mod))
 
 
 @functools.partial(coalesced_read, thread_runner=lambda func: run_in_threadpool(func), timeout=10.0)
@@ -1188,7 +1188,26 @@ def _read_profiles():
 
     # Polled by the Desktop on every focus/roster tick: never walk skill trees in-request.
     profiles = [_profile_to_dict(p) for p in profiles_mod.list_profiles(lazy_skill_count=True)]
-    return {"profiles": scope_to_launch_profile(profiles, lambda row: row.get("name"))}
+    return _profiles_response(profiles)
+
+
+def _profiles_response(profiles):
+    return {"profiles": scope_to_launch_profile(profiles, lambda row: row.get("name")),
+            "unfinished_deletes": scope_to_launch_profile(_unfinished_delete_rows(), lambda row: row["name"])}
+
+
+def _unfinished_delete_rows() -> list[dict[str, str]]:
+    """What ``hermes profile list`` shows as delete incomplete, with its finish-or-keep remedy."""
+    from hermes_cli.profiles_remove import delete_incomplete_message, unfinished_deletes
+    rows = []
+    try:
+        for name, path in unfinished_deletes():
+            if message := delete_incomplete_message(name, path):  # None once a racing delete finished
+                rows.append({"name": name, "path": str(path), "message": message})
+    except OSError:  # never 500 the profile list over the notice beside it
+        _log.exception("GET /api/profiles could not list unfinished profile deletes")
+        return []
+    return rows
 
 
 @dataclass

@@ -63,7 +63,7 @@ async def test_profiles_burst_leaves_threadpool_status_responsive(monkeypatch):
                 release.set()
                 responses = await asyncio.gather(*tasks)
             assert all(r.status_code == 200 for r in responses)
-            assert all(r.json() == {"profiles": [{"name": "example"}]} for r in responses)
+            assert all(r.json() == {"profiles": [{"name": "example"}], "unfinished_deletes": []} for r in responses)
     finally:
         limiter.total_tokens = previous
 
@@ -100,9 +100,9 @@ async def test_profiles_timeout_falls_back_cleanly(monkeypatch):
         # First request times out and uses fallback
         resp1 = await client.get("/api/profiles")
         assert resp1.status_code == 200
-        assert resp1.json() == {"profiles": [{"name": "fallback"}]}
+        assert resp1.json() == {"profiles": [{"name": "fallback"}], "unfinished_deletes": []}
 
         # Second request must not deadlock in coalesced_read
         resp2 = await client.get("/api/profiles")
         assert resp2.status_code == 200
-        assert resp2.json() == {"profiles": [{"name": "fallback"}]}
+        assert resp2.json() == {"profiles": [{"name": "fallback"}], "unfinished_deletes": []}

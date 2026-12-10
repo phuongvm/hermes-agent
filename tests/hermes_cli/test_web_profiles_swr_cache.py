@@ -48,7 +48,7 @@ async def test_fresh_hit_returns_deep_copied_snapshot_without_rescanning(monkeyp
     monkeypatch.setattr(profiles, "_profiles_monotonic", lambda: clock[0])
 
     first = await profiles.list_profiles_endpoint()
-    assert first == {"profiles": [{"name": "prof-1", "ui_meta": {"k": 1}}]}
+    assert first == {"unfinished_deletes": [], "profiles": [{"name": "prof-1", "ui_meta": {"k": 1}}]}
     assert len(calls) == 1
 
     # Mutating caller's copy must not mutate cached snapshot
@@ -57,7 +57,7 @@ async def test_fresh_hit_returns_deep_copied_snapshot_without_rescanning(monkeyp
 
     clock[0] += 5.0  # < 15.0s TTL
     second = await profiles.list_profiles_endpoint()
-    assert second == {"profiles": [{"name": "prof-1", "ui_meta": {"k": 1}}]}
+    assert second == {"unfinished_deletes": [], "profiles": [{"name": "prof-1", "ui_meta": {"k": 1}}]}
     assert len(calls) == 1
 
 
@@ -83,13 +83,13 @@ async def test_stale_hit_serves_immediately_and_triggers_singleflight_background
 
     # Seed initial cache entry at t=2000.0
     initial = await profiles.list_profiles_endpoint()
-    assert initial == {"profiles": [{"name": "v1"}]}
+    assert initial == {"unfinished_deletes": [], "profiles": [{"name": "v1"}]}
     assert len(calls) == 1
 
     # Advance into stale window (15.0 <= age < 60.0)
     clock[0] = 2020.0
     stale_1 = await profiles.list_profiles_endpoint()
-    assert stale_1 == {"profiles": [{"name": "v1"}]}
+    assert stale_1 == {"unfinished_deletes": [], "profiles": [{"name": "v1"}]}
 
     await asyncio.to_thread(entered.wait, 2.0)
     assert entered.is_set()
@@ -97,15 +97,15 @@ async def test_stale_hit_serves_immediately_and_triggers_singleflight_background
     # Additional requests while refresh is running must NOT spawn a second worker
     stale_2 = await profiles.list_profiles_endpoint()
     stale_3 = await profiles.list_profiles_endpoint()
-    assert stale_2 == {"profiles": [{"name": "v1"}]}
-    assert stale_3 == {"profiles": [{"name": "v1"}]}
+    assert stale_2 == {"unfinished_deletes": [], "profiles": [{"name": "v1"}]}
+    assert stale_3 == {"unfinished_deletes": [], "profiles": [{"name": "v1"}]}
     assert len(calls) == 2
 
     release.set()
     await profiles._PROFILES_SWR_CACHE.wait_background_idle(timeout=2.0)
 
     refreshed = await profiles.list_profiles_endpoint()
-    assert refreshed == {"profiles": [{"name": "v2"}]}
+    assert refreshed == {"unfinished_deletes": [], "profiles": [{"name": "v2"}]}
     assert len(calls) == 2
 
 
@@ -126,25 +126,25 @@ async def test_background_refresh_failure_retains_stale_without_resetting_timest
     monkeypatch.setattr(profiles, "_profiles_monotonic", lambda: clock[0])
     monkeypatch.setattr(profiles, "run_in_threadpool", run_in_threadpool)
 
-    assert await profiles.list_profiles_endpoint() == {"profiles": [{"name": "good-v1"}]}
+    assert await profiles.list_profiles_endpoint() == {"unfinished_deletes": [], "profiles": [{"name": "good-v1"}]}
     assert len(calls) == 1
 
     # At t=3020 (age=20s), stale hit triggers background refresh which fails
     clock[0] = 3020.0
-    assert await profiles.list_profiles_endpoint() == {"profiles": [{"name": "good-v1"}]}
+    assert await profiles.list_profiles_endpoint() == {"unfinished_deletes": [], "profiles": [{"name": "good-v1"}]}
     await profiles._PROFILES_SWR_CACHE.wait_background_idle(timeout=2.0)
     assert len(calls) == 2
 
     # At t=3055 (age=55s < 60s from original t=3000), stale value is still servable
     clock[0] = 3055.0
-    assert await profiles.list_profiles_endpoint() == {"profiles": [{"name": "good-v1"}]}
+    assert await profiles.list_profiles_endpoint() == {"unfinished_deletes": [], "profiles": [{"name": "good-v1"}]}
     await profiles._PROFILES_SWR_CACHE.wait_background_idle(timeout=2.0)
 
     # At t=3061 (age=61s >= 60s from original t=3000 — proves ts was NOT reset at 3020!),
     # entry is evicted -> cold miss -> fails -> returns fallback without caching fallback
     clock[0] = 3061.0
     expired_resp = await profiles.list_profiles_endpoint()
-    assert expired_resp == {"profiles": [{"name": "fallback-dir"}]}
+    assert expired_resp == {"unfinished_deletes": [], "profiles": [{"name": "fallback-dir"}]}
 
 
 @async_test
@@ -162,12 +162,12 @@ async def test_cold_miss_timeout_or_error_never_poisons_cache(monkeypatch):
     monkeypatch.setattr(profiles, "run_in_threadpool", run_in_threadpool)
 
     first = await profiles.list_profiles_endpoint()
-    assert first == {"profiles": [{"name": "degraded-fallback"}]}
+    assert first == {"unfinished_deletes": [], "profiles": [{"name": "degraded-fallback"}]}
 
     # Immediately recovers on next request within TTL because fallback was NOT cached
     should_fail[0] = False
     second = await profiles.list_profiles_endpoint()
-    assert second == {"profiles": [{"name": "recovered"}]}
+    assert second == {"unfinished_deletes": [], "profiles": [{"name": "recovered"}]}
 
 
 @async_test
@@ -191,11 +191,11 @@ async def test_mutation_invalidation_discards_earlier_generation_refresh_and_wir
     monkeypatch.setattr(profiles, "_profiles_monotonic", lambda: clock[0])
     monkeypatch.setattr(profiles, "run_in_threadpool", run_in_threadpool)
 
-    assert await profiles.list_profiles_endpoint() == {"profiles": [{"name": "live-v1"}]}
+    assert await profiles.list_profiles_endpoint() == {"unfinished_deletes": [], "profiles": [{"name": "live-v1"}]}
 
     # Trigger background refresh from generation 0
     clock[0] = 4020.0
-    assert await profiles.list_profiles_endpoint() == {"profiles": [{"name": "live-v1"}]}
+    assert await profiles.list_profiles_endpoint() == {"unfinished_deletes": [], "profiles": [{"name": "live-v1"}]}
     await asyncio.to_thread(entered.wait, 2.0)
     assert entered.is_set()
 
@@ -212,4 +212,4 @@ async def test_mutation_invalidation_discards_earlier_generation_refresh_and_wir
     await profiles._PROFILES_SWR_CACHE.wait_background_idle(timeout=2.0)
 
     after_mut = await profiles.list_profiles_endpoint()
-    assert after_mut == {"profiles": [{"name": "live-v3"}]}
+    assert after_mut == {"unfinished_deletes": [], "profiles": [{"name": "live-v3"}]}
