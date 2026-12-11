@@ -98,6 +98,11 @@ def record_open_bridge_correlation(
     max_rounds: int = 3,
     commander_objective: str | None = None,
     scope_tier: str | None = None,
+    mission_phase_index: int | None = None,
+    mission_phases_total: int | None = None,
+    mission_phase_label: str | None = None,
+    mission_phase_objective: str | None = None,
+    max_mission_rounds: int | None = None,
     ttl_seconds: int = DEFAULT_BRIDGE_CORRELATION_TTL_S,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -129,6 +134,16 @@ def record_open_bridge_correlation(
         "expires_at": ts + eff_ttl,
         "status": "open",
     }
+    if mission_phase_index is not None:
+        record["mission_phase_index"] = int(mission_phase_index)
+    if mission_phases_total is not None:
+        record["mission_phases_total"] = int(mission_phases_total)
+    if mission_phase_label is not None:
+        record["mission_phase_label"] = str(mission_phase_label)
+    if mission_phase_objective is not None:
+        record["mission_phase_objective"] = str(mission_phase_objective)
+    if max_mission_rounds is not None:
+        record["max_mission_rounds"] = int(max_mission_rounds)
     corrs[clean_cid] = record
     _write_doc_atomic(
         corr_path,
@@ -354,6 +369,10 @@ def migrate_session_bridge_correlations(
     new_session_id: str,
     *,
     hermes_home: Path | str | None = None,
+    mission_phase_index: int | None = None,
+    mission_phases_total: int | None = None,
+    mission_phase_label: str | None = None,
+    mission_phase_objective: str | None = None,
     now: float | None = None,
 ) -> int:
     """Migrate open bridge correlations across context-compression session rotation."""
@@ -375,8 +394,30 @@ def migrate_session_bridge_correlations(
         cid = str(item.get("correlation_id") or "").strip()
         if not cid or cid in new_corrs:
             continue
-        copied = dict(item)
+        copied = {
+            k: v
+            for k, v in item.items()
+            if not (
+                k
+                in {
+                    "mission_phase_index",
+                    "mission_phases_total",
+                    "mission_phase_label",
+                    "mission_phase_objective",
+                    "max_mission_rounds",
+                }
+                and v is None
+            )
+        }
         copied["session_id"] = new_sid
+        if mission_phase_index is not None:
+            copied["mission_phase_index"] = int(mission_phase_index)
+        if mission_phases_total is not None:
+            copied["mission_phases_total"] = int(mission_phases_total)
+        if mission_phase_label is not None:
+            copied["mission_phase_label"] = str(mission_phase_label)
+        if mission_phase_objective is not None:
+            copied["mission_phase_objective"] = str(mission_phase_objective)
         new_corrs[cid] = copied
         migrated += 1
 

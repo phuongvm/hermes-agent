@@ -1,0 +1,181 @@
+{
+  "markers_version": 1,
+  "cases": [
+    {
+      "name": "incident_a_commander_two_phase_mission",
+      "role": "user",
+      "content": "PRs and issues to antigravity to independent review, then you share your analysis with antigravity to evaluate and provide the verdict to me.",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "human_principal"
+    },
+    {
+      "name": "incident_b_commander_confirmed",
+      "role": "user",
+      "content": "confirmed",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "human_principal"
+    },
+    {
+      "name": "human_text_with_submission_metadata",
+      "role": "user",
+      "content": "Please continue with phase 2 now.",
+      "display_kind": null,
+      "display_metadata": {"submission_id": "sub-123", "title_preview": "Please continue"},
+      "expected": "human_principal"
+    },
+    {
+      "name": "human_mentions_bridge_header_mid_text",
+      "role": "user",
+      "content": "Why did the [HERMES <-> ANTIGRAVITY SESSION BRIDGE HANDOFF] message stop you?",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "human_principal"
+    },
+    {
+      "name": "antigravity_bridge_handoff_reply",
+      "role": "user",
+      "content": "[HERMES <-> ANTIGRAVITY SESSION BRIDGE HANDOFF]\nIntent: REPLY | Delivery-Mode: agent_turn | Correlation-ID: corr-b8e2ba599634 | Hop: 2/4\nFrom: Phuong / Antigravity (agent4070) (antigravity:agent4070, session=local-6c87b65b)",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "hermes_operator_handoff",
+      "role": "user",
+      "content": "[HERMES <-> HERMES OPERATOR SESSION HANDOFF]\nIntent: REQUEST | Delivery-Mode: agent_turn | Correlation-ID: corr-42 | Hop: 1/4",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "bridge_handoff_with_leading_whitespace_and_bom",
+      "role": "user",
+      "content": "\ufeff\n  [HERMES <-> ANTIGRAVITY SESSION BRIDGE HANDOFF]\nIntent: FYI",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "standing_goal_continuation",
+      "role": "user",
+      "content": "[Continuing toward your standing goal]\nGoal: Review PRs\n\nContinue working toward this goal.",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "standing_goal_gate_failed_continuation",
+      "role": "user",
+      "content": "[Continuing toward your standing goal — a quality gate failed]\nGoal: Ship fix",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "kanban_goal_continuation",
+      "role": "user",
+      "content": "[Continuing toward this kanban task — judge says it is not done yet]\nReason: tests missing",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "background_process_notification_content",
+      "role": "user",
+      "content": "[IMPORTANT: Background process proc_abc completed (exit code 0)]",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "system_notice_content",
+      "role": "user",
+      "content": "[SYSTEM NOTICE — run time budget nearly exhausted] wrap up.",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "internal_notification_display_kind",
+      "role": "user",
+      "content": "confirmed",
+      "display_kind": "internal_notification",
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "process_complete_display_kind",
+      "role": "user",
+      "content": "Background job finished.",
+      "display_kind": "process_complete",
+      "display_metadata": {"display_text": "job done"},
+      "expected": "machine_origin"
+    },
+    {
+      "name": "hidden_admission_display_kind",
+      "role": "user",
+      "content": "widget intent",
+      "display_kind": "hidden",
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "internal_metadata_flag",
+      "role": "user",
+      "content": "approve",
+      "display_kind": null,
+      "display_metadata": {"internal": true},
+      "expected": "machine_origin"
+    },
+    {
+      "name": "bot_turn_author_metadata",
+      "role": "user",
+      "content": "Looks good to me.",
+      "display_kind": null,
+      "display_metadata": {"turn_author": {"id": "bot:researcher", "name": "Researcher", "is_bot": true}},
+      "expected": "machine_origin"
+    },
+    {
+      "name": "human_turn_author_metadata",
+      "role": "user",
+      "content": "Go ahead.",
+      "display_kind": null,
+      "display_metadata": {"turn_author": {"id": "u-1", "name": "Phuong", "is_bot": false}},
+      "expected": "human_principal"
+    },
+    {
+      "name": "multimodal_human_parts",
+      "role": "user",
+      "content": [{"type": "text", "text": "Review this screenshot and continue."}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "human_principal"
+    },
+    {
+      "name": "multimodal_bridge_parts",
+      "role": "user",
+      "content": [{"type": "text", "text": "[HERMES <-> ANTIGRAVITY SESSION BRIDGE HANDOFF]\nIntent: REPLY"}],
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "empty_content",
+      "role": "user",
+      "content": "   ",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "assistant_role",
+      "role": "assistant",
+      "content": "confirmed",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    }
+  ]
+}

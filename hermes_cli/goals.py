@@ -597,6 +597,10 @@ class GoalState:
     active_verification_receipt: Optional[VerificationReceipt] = None
     last_verified_receipt: Optional[VerificationReceipt] = None
     last_transition_history: tuple[str, ...] = ("ACTIVE",)
+    # Mission anchor & approval-wait linkage (defaults preserve legacy rows).
+    mission_id: Optional[str] = None
+    paused_at_principal_db_id: Optional[int] = None
+    last_mission_rounds_seen: int = 0
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -614,6 +618,7 @@ class GoalState:
                 "consecutive_transport_failures",
                 "consecutive_stagnant_turns",
                 "waiting_on_delegations",
+                "last_mission_rounds_seen",
             )
         }
         floats = {k: float(data.get(k) or 0.0) for k in ("created_at", "last_turn_at", "waiting_until", "waiting_since")}
@@ -649,6 +654,12 @@ class GoalState:
             active_verification_receipt=VerificationReceipt.from_dict(data.get("active_verification_receipt")),
             last_verified_receipt=VerificationReceipt.from_dict(data.get("last_verified_receipt")),
             last_transition_history=tuple(str(x) for x in (data.get("last_transition_history") or ("ACTIVE",))),
+            mission_id=(str(data["mission_id"]).strip() if data.get("mission_id") else None),
+            paused_at_principal_db_id=(
+                int(data["paused_at_principal_db_id"])
+                if data.get("paused_at_principal_db_id") is not None
+                else None
+            ),
             **ints, **floats,
         )
 
@@ -906,6 +917,12 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
     if not old_session_id or not new_session_id or old_session_id == new_session_id:
         return False
     try:
+        try:
+            from hermes_cli import bridge_mission
+
+            bridge_mission.migrate(old_session_id, new_session_id)
+        except Exception as mission_exc:
+            logger.debug("GoalManager: bridge mission migration failed: %s", mission_exc)
         state = load_goal(old_session_id)
         if state is None or state.status == "cleared":
             return False
@@ -1435,6 +1452,42 @@ _JUDGE_CONFIG_HINT = (
 )
 
 
+def _session_db_principal_lookup(session_id: str) -> Any:
+    """Newest human-principal user row for ``session_id`` across compression lineage; ``None`` on error."""
+    if not session_id:
+        return None
+    db = _get_session_db()
+    if db is None:
+        return None
+    from hermes_cli import bridge_mission
+    from persistence.conversation.messages import TranscriptRead
+
+    rows = db.messages.read_transcript(
+        str(session_id),
+        TranscriptRead(limit=200, latest=True, include_lineage=True),
+    )
+    for row in reversed(rows):
+        if row.role != "user" or row.compressed_summary:
+            continue
+        if (
+            bridge_mission.classify_principal_message(
+                row.role,
+                row.content,
+                display_kind=row.display_kind,
+                display_metadata=row.display_metadata,
+            )
+            == "human_principal"
+        ):
+            text = bridge_mission._extract_message_text(row.content)
+            if text and text.strip():
+                return bridge_mission.PrincipalMessage(
+                    db_id=int(row.id),
+                    content=text,
+                    timestamp=float(row.timestamp or 0.0),
+                )
+    return None
+
+
 class GoalManager:
     """Per-session goal state + continuation decisions.
 
@@ -1443,12 +1496,22 @@ class GoalManager:
     canonical user-role message to feed back into ``run_conversation``.
     """
 
-    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS):
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        default_max_turns: int = DEFAULT_MAX_TURNS,
+        principal_lookup: Optional[Any] = None,
+    ):
         self.session_id = session_id
         self.default_max_turns = int(default_max_turns or DEFAULT_MAX_TURNS)
+        self._principal_lookup = (
+            principal_lookup if callable(principal_lookup) else _session_db_principal_lookup
+        )
         self._state: Optional[GoalState] = load_goal(session_id)
         self._judged: Optional[tuple[float, str]] = None
         self.superseded = False
+        self._reconcile_on_load()
 
     @contextlib.contextmanager
     def unless_replaced(self):
@@ -1463,6 +1526,73 @@ class GoalManager:
     def refresh(self) -> None:
         """Re-read state from the DB (another writer, e.g. a tool, moved it)."""
         self._state = load_goal(self.session_id)
+        self._reconcile_on_load()
+
+    def _reconcile_on_load(self) -> None:
+        """Load-time mission reconcile, 2+-phase goal auto-arm, and approval-pause auto-resume.
+
+        Exception-safe: never raises into callers (including handoff admission's candidate managers).
+        """
+        if not self.session_id:
+            return
+        try:
+            from hermes_cli import bridge_mission
+
+            mv = bridge_mission.reconcile(
+                self.session_id,
+                principal_lookup=self._principal_lookup,
+            )
+            if mv is not None and mv.status == "active":
+                if self._state is None or (
+                    self._state.status in {"done", "cleared"}
+                    and self._state.mission_id != mv.mission_id
+                ):
+                    if mv.phases_total >= 2:
+                        self._state = GoalState(
+                            goal=mv.objective_projection,
+                            status="active",
+                            turns_used=0,
+                            max_turns=self.default_max_turns,
+                            created_at=time.time(),
+                            last_turn_at=0.0,
+                            subgoals=list(mv.phase_labels),
+                            mission_id=mv.mission_id,
+                            last_mission_rounds_seen=mv.rounds_used,
+                        )
+                        self._save()
+                elif (
+                    self._state is not None
+                    and self._state.status in {"active", "paused"}
+                    and self._state.mission_id is None
+                ):
+                    self._state.mission_id = mv.mission_id
+                    self._state.last_mission_rounds_seen = mv.rounds_used
+                    self._save()
+
+            s = self._state
+            if (
+                s is not None
+                and s.status == "paused"
+                and (s.paused_reason or "").startswith("awaiting_principal_input:")
+            ):
+                principal = bridge_mission._normalize_principal(
+                    self._principal_lookup(self.session_id)
+                )
+                if principal is not None:
+                    if s.paused_at_principal_db_id is not None:
+                        is_newer = principal.db_id > s.paused_at_principal_db_id
+                    elif principal.timestamp > 0:
+                        is_newer = principal.timestamp > s.last_turn_at
+                    else:
+                        is_newer = principal.db_id > 0
+                    if is_newer:
+                        s.status = "active"
+                        s.paused_reason = None
+                        s.paused_at_principal_db_id = None
+                        s.reset_stagnation()
+                        self._save()
+        except Exception as exc:
+            logger.debug("GoalManager: _reconcile_on_load failed for %s: %s", self.session_id, exc)
 
     # --- introspection ------------------------------------------------
 
@@ -1548,6 +1678,34 @@ class GoalManager:
         self._pause_state(paused_reason)
         return _decision("paused", False, None, verdict, reason, message)
 
+    def _pause_awaiting_principal(
+        self,
+        reason: str,
+        *,
+        verdict: str = "blocked",
+        message: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Non-terminal approval/escalation pause preserving `turns_used` and open bridge correlations."""
+        if self._state is not None:
+            current_db_id = 0
+            try:
+                from hermes_cli import bridge_mission
+
+                principal = bridge_mission._normalize_principal(
+                    self._principal_lookup(self.session_id)
+                )
+                if principal is not None:
+                    current_db_id = int(principal.db_id)
+            except Exception:
+                current_db_id = self._state.paused_at_principal_db_id or 0
+            self._state.paused_at_principal_db_id = current_db_id
+        paused_reason = f"awaiting_principal_input: judged unachievable / {verdict} — {reason}"
+        eff_msg = message or (
+            f"⏸ Goal judged unachievable / awaiting principal input — paused: {reason} "
+            "Send a follow-up message, re-scope with /goal set, or override with /goal resume."
+        )
+        return self._pause_decision(paused_reason, verdict, reason, eff_msg)
+
     def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None) -> GoalState:
         goal = (goal or "").strip()
         if not goal:
@@ -1589,6 +1747,12 @@ class GoalManager:
         return self._save()
 
     def clear(self) -> None:
+        try:
+            from hermes_cli import bridge_mission
+
+            bridge_mission.abandon(self.session_id, reason="principal_goal_clear")
+        except Exception as exc:
+            logger.debug("GoalManager: mission abandon on clear failed: %s", exc)
         if self._state is None:
             return
         self._state.status = "cleared"
@@ -2060,6 +2224,19 @@ class GoalManager:
             exp_at = float(active_corr.get("expires_at") or (time.time() + 900.0))
             wait_reason = self._format_bridge_wait_reason(active_corr)
             self.wait_on_bridge_correlation(corr_id, expires_at=exp_at, reason=wait_reason)
+            try:
+                from hermes_cli import bridge_mission
+
+                mv_open = bridge_mission.reconcile(
+                    self.session_id,
+                    principal_lookup=self._principal_lookup,
+                )
+                if mv_open is not None:
+                    if state.mission_id is None and mv_open.status == "active":
+                        state.mission_id = mv_open.mission_id
+                    state.last_mission_rounds_seen = mv_open.rounds_used
+            except Exception:
+                pass
             state.reset_stagnation()
             state.last_verdict = "wait"
             state.last_reason = wait_reason
@@ -2072,6 +2249,82 @@ class GoalManager:
                 "wait",
                 wait_reason,
                 f"⏳ Goal parked — waiting on bridge correlation {corr_id} ({rem}s TTL): {wait_reason}",
+            )
+
+        # Pending-phase mission guard: while a linked mission has pending phases, skip judge_goal
+        # (done is impossible) and continue autonomously toward the next pending phase under N=3 stagnation.
+        mv_guard = None
+        try:
+            from hermes_cli import bridge_mission
+
+            mv_guard = bridge_mission.reconcile(
+                self.session_id,
+                principal_lookup=self._principal_lookup,
+            )
+            if mv_guard is None:
+                mv_guard = bridge_mission.view(self.session_id)
+        except Exception:
+            mv_guard = None
+
+        if (
+            mv_guard is not None
+            and mv_guard.status != "abandoned"
+            and bool(mv_guard.pending)
+            and (
+                state.mission_id == mv_guard.mission_id
+                or mv_guard.status in {"active", "awaiting_principal", "budget_exhausted"}
+            )
+        ):
+            if state.mission_id is None:
+                state.mission_id = mv_guard.mission_id
+            nxt = mv_guard.next_pending()
+            assert nxt is not None
+            next_idx, next_lbl = nxt
+            if mv_guard.status == "awaiting_principal" or mv_guard.budget_exhausted():
+                esc_reason = (
+                    f"mission {mv_guard.mission_id} ({mv_guard.status}, rounds "
+                    f"{mv_guard.rounds_used}/{mv_guard.max_mission_rounds}) awaiting Human Principal "
+                    f"input before Phase {next_idx} ({next_lbl})"
+                )
+                state.last_verdict = "blocked"
+                state.last_reason = esc_reason
+                return self._pause_awaiting_principal(esc_reason, verdict="blocked")
+
+            if mv_guard.rounds_used > state.last_mission_rounds_seen:
+                state.last_mission_rounds_seen = mv_guard.rounds_used
+                state.reset_stagnation()
+            else:
+                state.consecutive_stagnant_turns += 1
+
+            n_stag = state.consecutive_stagnant_turns
+            if n_stag >= DEFAULT_MAX_CONSECUTIVE_STAGNANT_TURNS:
+                stag_reason = (
+                    f"no new mission REQUEST opened for {n_stag} consecutive turns while "
+                    f"Phase {next_idx} ({next_lbl}) of mission {mv_guard.mission_id} remains pending"
+                )
+                state.last_verdict = "continue"
+                state.last_reason = stag_reason
+                return self._pause_awaiting_principal(stag_reason, verdict="continue")
+
+            phase_reason = (
+                f"Mission {mv_guard.mission_id} has pending phases — continue autonomously to "
+                f"Phase {next_idx} ({next_lbl}) of {mv_guard.phases_total} "
+                f"(rounds {mv_guard.rounds_used}/{mv_guard.max_mission_rounds}) by opening a new "
+                f"bridge REQUEST for Phase {next_idx}."
+            )
+            state.last_verdict = "continue"
+            state.last_reason = phase_reason
+            if state.turns_used >= state.max_turns:
+                return self._budget_pause(state, "continue", phase_reason)
+            self._save()
+            return _decision(
+                "active",
+                True,
+                self.next_continuation_prompt(judge_feedback=phase_reason),
+                "continue",
+                phase_reason,
+                f"↻ Continuing mission {mv_guard.mission_id} toward Phase {next_idx} ({next_lbl}) "
+                f"({state.turns_used}/{state.max_turns})",
             )
 
         verdict, reason, parse_failed, wait_directive, transport_failed = judge_goal(
@@ -2098,10 +2351,7 @@ class GoalManager:
         # BLOCKED verdict: the judge ruled the goal genuinely cannot be satisfied as stated (impossible, out
         # of scope, needs user input). See #100954.
         if verdict == "blocked":
-            return self._pause_decision(
-                f"judged unachievable: {reason}", "blocked", reason,
-                f"🚫 Goal judged unachievable — paused: {reason} Re-scope with /goal set, or override with /goal resume.",
-            )
+            return self._pause_awaiting_principal(reason, verdict="blocked")
 
         if verdict == "done":
             state.status = "done"
