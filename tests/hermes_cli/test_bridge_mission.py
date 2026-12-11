@@ -34,6 +34,8 @@ class TestPrincipalClassifier:
             [sys.executable, "-B", "-E", "-S", "-c", "import site; " + code],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
@@ -846,3 +848,34 @@ class TestBridgeCorrelationsMissionPassthrough:
         assert carried["mission_phase_label"] == "Blind PR review"
         assert carried["mission_phase_objective"] == "Inspect PR diff without Hermes framing"
         assert carried["max_mission_rounds"] == 6
+
+    def test_utf8_bom_mission_file_reads_cleanly_and_labeled_verdict_beats_findings_bullet(
+        self, tmp_path: Path
+    ) -> None:
+        from hermes_cli import bridge_mission as bm
+
+        sid = "local-utf8-bom-check"
+        mv = bm.anchor_mission(
+            sid,
+            origin_message_db_id=601,
+            verbatim_content="Verify BOM-tolerant JSON read",
+            phases_total=1,
+            hermes_home=tmp_path,
+            now=100.0,
+        )
+        store_path = bm.bridge_mission_file(sid, hermes_home=tmp_path)
+        # Re-save with UTF-8 BOM (as Windows Set-Content / Out-File would produce)
+        raw_text = store_path.read_text(encoding="utf-8-sig")
+        store_path.write_bytes(b"\xef\xbb\xbf" + raw_text.encode("utf-8"))
+
+        reloaded = bm.view(sid, hermes_home=tmp_path)
+        assert reloaded is not None
+        assert reloaded.mission_id == mv.mission_id
+
+        # Labeled Formal eligibility/verdict: APPROVED wins over a Part-2 bullet mentioning REJECTED: SCOPE_DRIFT
+        body = (
+            "## 1. Task Outcome\nCOMPLETE\n\n"
+            "## 2. Findings\n- REJECTED: SCOPE_DRIFT was properly tested in unit suite.\n\n"
+            "## 3. Formal Eligibility / Verdict\nAPPROVED"
+        )
+        assert bm.parse_formal_verdict(body) == "APPROVED"

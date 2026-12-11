@@ -42,9 +42,9 @@ def _read_doc(corr_path: Path) -> dict[str, Any] | None:
     if not corr_path.is_file():
         return None
     try:
-        loaded = json.loads(corr_path.read_text(encoding="utf-8"))
+        loaded = json.loads(corr_path.read_text(encoding="utf-8-sig"))
         return dict(loaded) if isinstance(loaded, Mapping) else None
-    except Exception:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         return None
 
 

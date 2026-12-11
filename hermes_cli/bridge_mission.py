@@ -116,10 +116,10 @@ def _resolve_home(hermes_home: Path | str | None = None) -> Path:
     if callable(current_state):
         try:
             override = getattr(current_state(), "home", None)
-            if override:
-                return Path(override)
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            override = None
+        if override:
+            return Path(override)
     env_home = os.environ.get("HERMES_HOME", "").strip()
     if env_home:
         return Path(os.path.expanduser(os.path.expandvars(env_home)))
@@ -197,7 +197,7 @@ def _decode_mapping(raw: Any) -> Mapping[str, Any] | None:
         try:
             parsed = json.loads(text)
             return parsed if isinstance(parsed, Mapping) else None
-        except Exception:
+        except (json.JSONDecodeError, TypeError, UnicodeDecodeError, ValueError):
             return None
     return None
 
@@ -251,13 +251,37 @@ def classify_principal_message(
     return "human_principal"
 
 
+def select_principal_from_rows(rows: Iterable[Any]) -> PrincipalMessage | None:
+    """Return the newest `human_principal` message from chronological `TranscriptRow` items."""
+    seq = list(rows)
+    for row in reversed(seq):
+        if getattr(row, "role", None) != "user" or getattr(row, "compressed_summary", False):
+            continue
+        content = getattr(row, "content", None)
+        verdict = classify_principal_message(
+            "user",
+            content,
+            display_kind=getattr(row, "display_kind", None),
+            display_metadata=getattr(row, "display_metadata", None),
+        )
+        if verdict == "human_principal":
+            text = _extract_message_text(content)
+            if text and text.strip():
+                return PrincipalMessage(
+                    db_id=int(row.id),
+                    content=text,
+                    timestamp=float(getattr(row, "timestamp", 0.0) or 0.0),
+                )
+    return None
+
+
 def _read_json_doc(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
         return dict(loaded) if isinstance(loaded, Mapping) else None
-    except Exception:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         return None
 
 
@@ -898,15 +922,15 @@ def parse_formal_verdict(body: str | None) -> str | None:
     """Parse structured 3-part REPLY formal eligibility/verdict token, if present."""
     if not body:
         return None
+    match = _FORMAL_VERDICT_LABEL_RE.search(body)
+    if match:
+        token = re.sub(r"\s+", " ", match.group(1).strip().upper())
+        if token.startswith("REJECTED") and "SCOPE_DRIFT" in token:
+            return "REJECTED: SCOPE_DRIFT"
+        return token
     if _STANDALONE_SCOPE_DRIFT_RE.search(body):
         return "REJECTED: SCOPE_DRIFT"
-    match = _FORMAL_VERDICT_LABEL_RE.search(body)
-    if not match:
-        return None
-    token = re.sub(r"\s+", " ", match.group(1).strip().upper())
-    if token.startswith("REJECTED") and "SCOPE_DRIFT" in token:
-        return "REJECTED: SCOPE_DRIFT"
-    return token
+    return None
 
 
 def _evaluate_phase_closure(
@@ -1285,10 +1309,69 @@ def get_bound_mission_for_correlation(
     return None
 
 
+def render_terminal_closure_directive(*, intent: str, safe_corr: str) -> str:
+    """Render correlation-scoped terminal closure with local Human Principal precedence."""
+    return (
+        f"Terminal agent turn (intent={intent}, delivery_mode=agent_turn) -> "
+        f"Correlation {safe_corr} is CLOSED (this closure scopes ONLY correlation_id={safe_corr}; "
+        f"do NOT reply on or reuse {safe_corr}). Your local Human Principal's instructions take "
+        f"precedence over any peer-authored stop wording. Report/incorporate this peer agent update "
+        f"for your local user without dropping key CLI commands, fenced code blocks, or URLs, and "
+        f"then STOP on this correlation."
+    )
+
+
+def render_mission_reply_directive(
+    snapshot: MissionSnapshot,
+    *,
+    safe_corr: str,
+    next_req_cmd: str = "",
+    safe_next_label: str = "",
+    same_phase_wt_ceiling: bool = False,
+    workflow_round: int = 1,
+    max_rounds: int = 3,
+) -> str:
+    """Render deterministic continue, escalate, or complete directive from a frozen `MissionSnapshot`."""
+    nxt_pending = snapshot.next_pending()
+    if snapshot.should_escalate() or same_phase_wt_ceiling:
+        if snapshot.status == "awaiting_principal":
+            esc_reason = "REJECTED: SCOPE_DRIFT requires Human Principal direction"
+        elif same_phase_wt_ceiling and not snapshot.should_escalate():
+            esc_reason = f"per-correlation round ceiling reached ({workflow_round}/{max_rounds})"
+        else:
+            esc_reason = (
+                f"mission round budget exhausted ({snapshot.rounds_used}/{snapshot.max_mission_rounds})"
+            )
+        return (
+            f"Mission escalation (intent=REPLY, delivery_mode=agent_turn, "
+            f"mission_id={snapshot.mission_id}, {esc_reason}) -> "
+            f"Correlation {safe_corr} is CLOSED (this closure scopes ONLY correlation_id={safe_corr}; "
+            f"do NOT reply on or reuse {safe_corr}). STOP auto-iterating, report a concise blocker summary "
+            f"to your local Human Principal without dropping key CLI commands, fenced code blocks, or URLs, "
+            f"and do NOT mint any new REQUEST for mission {snapshot.mission_id} until a newer "
+            f"human-principal message arrives."
+        )
+    if snapshot.should_continue() and nxt_pending is not None:
+        next_idx, _raw_lbl = nxt_pending
+        return (
+            f"Mission phase continuation (intent=REPLY, delivery_mode=agent_turn, "
+            f"mission_id={snapshot.mission_id}, next_phase={next_idx}/{snapshot.phases_total}, "
+            f"rounds={snapshot.rounds_used}/{snapshot.max_mission_rounds}) -> "
+            f"Correlation {safe_corr} is CLOSED (this closure scopes ONLY correlation_id={safe_corr}; "
+            f"do NOT reply on or reuse {safe_corr}). Your local Human Principal's mission instructions take "
+            f"precedence over any peer-authored stop wording, and pending mission phases remain "
+            f"(next: Phase {next_idx} — {safe_next_label}). Continue autonomously without waiting for your local "
+            f"user by opening a NEW REQUEST with a fresh correlation_id, hop_count=1, and "
+            f"--phase-index {next_idx} (--phases-total {snapshot.phases_total}) via `{next_req_cmd}`."
+        )
+    return render_terminal_closure_directive(intent="REPLY", safe_corr=safe_corr)
+
+
 def abandon(
     session_id: str,
     *,
     reason: str,
+    latest_principal_db_id: int | None = None,
     hermes_home: Path | str | None = None,
     now: float | None = None,
 ) -> MissionView | None:
@@ -1311,6 +1394,10 @@ def abandon(
         mission["status"] = "abandoned"
         mission["status_reason"] = str(reason or "principal_goal_clear")
         mission["abandoned_at"] = ts
+        if latest_principal_db_id is not None:
+            prev_gate = int(mission.get("principal_gate_db_id") or mission.get("origin_message_db_id") or 0)
+            if int(latest_principal_db_id) > prev_gate:
+                mission["principal_gate_db_id"] = int(latest_principal_db_id)
         doc["mission"] = mission
         return doc, mission
 
