@@ -1,10 +1,12 @@
 import { type MutableRefObject, useCallback, useEffect, useRef, useState } from 'react'
 
+import { resolveOwnerNow } from '@/api/client'
 import { setTerminalFontFamilyFromConfig } from '@/app/right-sidebar/terminal/terminal-font'
 import { getApiRequestConnection, getApiRequestProfile, getHermesConfig, getHermesConfigDefaults } from '@/hermes'
 import { BUILTIN_PERSONALITIES, normalizePersonalityValue, personalityNamesFromConfig } from '@/lib/chat-runtime'
 import { composerServiceTier } from '@/lib/model-status-label'
 import { normalize } from '@/lib/text'
+import { noteLiveGrantConfig } from '@/lib/voice-live-grant'
 import { isTerminalSignedOut, normalizeBaseUrl, registerResumeSyncHandler } from '@/store/auth-terminal-state'
 import { $busyInputConfig, busyInputOwnerKey, normalizeBusyInputMode } from '@/store/busy-input-mode'
 import { setDisplayTimestampsFromConfig } from '@/store/display-timestamps'
@@ -29,16 +31,12 @@ import {
   applyBargeInEnabledFromConfig,
   applyBargeInThresholdFromConfig,
   applyThinkingSoundFromConfig,
+  applyVoiceEndpointFromConfig,
   applyVoiceSilenceMsFromConfig,
-  applyVoiceStopPhraseFromConfig
+  applyVoiceStopPhraseFromConfig,
+  rememberVoiceMaxRecordingSeconds
 } from '@/store/voice-prefs'
 import { setChatFontFamilyFromConfig } from '@/themes/chat-font'
-
-const DEFAULT_VOICE_SECONDS = 120
-
-function recordingLimit(value: unknown) {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : DEFAULT_VOICE_SECONDS
-}
 
 /** config.yaml hands back whatever the user wrote — `reasoning_effort: false`
  *  (or `off`/`no`, which YAML also parses to boolean false) means thinking
@@ -68,7 +66,6 @@ interface InFlightConfigFetch {
 }
 
 export function useHermesConfig({ activeSessionIdRef }: HermesConfigOptions) {
-  const [voiceMaxRecordingSeconds, setVoiceMaxRecordingSeconds] = useState(DEFAULT_VOICE_SECONDS)
   const [sttEnabled, setSttEnabled] = useState(true)
   const profileRefreshEpochRef = useRef(0)
   const inFlightFetchRef = useRef<InFlightConfigFetch | null>(null)
@@ -119,8 +116,15 @@ export function useHermesConfig({ activeSessionIdRef }: HermesConfigOptions) {
         }
       }
 
+      // The ambient owner the unscoped config read below goes to.
+      const owner = resolveOwnerNow()
+
       try {
         const [config, defaults] = await fetchPromise
+
+        // Keyed by owner, so it is right even when this refresh no longer publishes: a take
+        // from this owner starts on the cap even if its own config read fails.
+        rememberVoiceMaxRecordingSeconds(owner, config)
 
         if (!isGatewayOpen()) {
           return
@@ -191,7 +195,6 @@ export function useHermesConfig({ activeSessionIdRef }: HermesConfigOptions) {
           return
         }
 
-        setVoiceMaxRecordingSeconds(recordingLimit(config.voice?.max_recording_seconds))
         setSttEnabled(config.stt?.enabled !== false)
 
         if (!canPublish()) {
@@ -222,6 +225,8 @@ export function useHermesConfig({ activeSessionIdRef }: HermesConfigOptions) {
         applyBargeInThresholdFromConfig(config)
         applyThinkingSoundFromConfig(config)
         applyVoiceSilenceMsFromConfig(config, defaults)
+        applyVoiceEndpointFromConfig(config)
+        noteLiveGrantConfig(JSON.stringify(config.voice ?? {}))
         // Resolved server-side (mode + whether a key resolves); non-critical.
         void refreshVoiceLiveStatus().catch(() => undefined)
       } catch {
@@ -244,5 +249,5 @@ export function useHermesConfig({ activeSessionIdRef }: HermesConfigOptions) {
     })
   }, [refreshHermesConfig])
 
-  return { refreshHermesConfig, sttEnabled, voiceMaxRecordingSeconds }
+  return { refreshHermesConfig, sttEnabled }
 }
