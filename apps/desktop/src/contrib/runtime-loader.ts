@@ -73,6 +73,7 @@ interface LoadOptions {
   /** Agent package whose desktop half this is (unified packages). */
   packageName?: string
   packageOrigin?: PackageOrigin
+  packageVersion?: string
   /** Source `plugin.js` mtimeMs stamped into `.hermes-package.json`. */
   sourceMtimeMs?: number
 }
@@ -509,7 +510,8 @@ export async function loadRuntimePlugin(
       kind: options.kind ?? 'disk',
       file: options.file,
       packageName: options.packageName,
-      packageOrigin: options.packageOrigin
+      packageOrigin: options.packageOrigin,
+      packageVersion: options.packageVersion
     }
 
     const failRegistration = (error: unknown) => {
@@ -584,6 +586,7 @@ export async function loadRuntimePlugin(
       file: options.file,
       packageName: options.packageName,
       packageOrigin: options.packageOrigin,
+      packageVersion: options.packageVersion,
       status: 'error',
       error: error instanceof Error ? error.message : String(error)
     })
@@ -639,6 +642,7 @@ interface PackageMarker {
   origin?: PackageOrigin
   package: string
   sourceMtimeMs?: number
+  version?: string
 }
 
 /** The installer-written JSON files in a plugin folder, parsed (`null` when absent or unreadable), from one
@@ -697,7 +701,8 @@ function packageMarker(parsed: null | Record<string, unknown>): null | PackageMa
         linkedSource: parsed.linked ? nonEmpty(parsed.source) : undefined,
         origin: packageOrigin(parsed),
         package: pkg,
-        sourceMtimeMs: finiteNumber(parsed.sourceMtimeMs)
+        sourceMtimeMs: finiteNumber(parsed.sourceMtimeMs),
+        version: nonEmpty(parsed.version)
       }
     : null
 }
@@ -711,7 +716,7 @@ async function readFolderIdentity(
 ): Promise<
   Pick<
     DiskPlugin,
-    'defaultEnabled' | 'linkedSource' | 'packageName' | 'packageOrigin' | 'sourceFile' | 'sourceMtimeMs'
+    'defaultEnabled' | 'linkedSource' | 'packageName' | 'packageOrigin' | 'packageVersion' | 'sourceFile' | 'sourceMtimeMs'
   >
 > {
   const [markerJson, originJson] = await readFolderJson(desktop, folder, [PACKAGE_MARKER, INSTALL_ORIGIN])
@@ -724,6 +729,7 @@ async function readFolderIdentity(
     linkedSource: marker?.linkedSource,
     packageName: marker?.package,
     packageOrigin: marker ? marker.origin : standalone?.catalogName ? standalone : undefined,
+    packageVersion: marker?.version,
     sourceFile: marker?.linkedSource ? `${marker.linkedSource}/plugin.js` : undefined,
     sourceMtimeMs: marker?.sourceMtimeMs
   }
@@ -740,6 +746,7 @@ interface DiskPlugin {
   /** Agent package this folder is the desktop half of (unified packages). */
   packageName?: string
   packageOrigin?: PackageOrigin
+  packageVersion?: string
   /** Loaded plugin id (null while broken — kept so a fixing save reloads). */
   id: null | string
   /** Origin label (folder name) — the toast/inventory name for load errors. */
@@ -750,6 +757,8 @@ interface DiskPlugin {
   sourceMtimeMs?: number
   /** Watch on `sourceFile` — a save re-syncs the copy, then reloads it. */
   sourceWatchId?: null | string
+  /** The `sourceFile` that watch is on: adopting another linked checkout moves `sourceFile`. */
+  sourceWatchFile?: string
   watchId: null | string
 }
 
@@ -823,6 +832,7 @@ async function loadDiskPlugin(entry: DiskPlugin): Promise<boolean> {
       linkedSource: entry.linkedSource,
       packageName: entry.packageName,
       packageOrigin: entry.packageOrigin,
+      packageVersion: entry.packageVersion,
       sourceMtimeMs: entry.sourceMtimeMs
     })
 
@@ -939,9 +949,21 @@ async function watchDiskPluginFile(desktop: NonNullable<Window['hermesDesktop']>
  *  edits their checkout while the app keeps running the copy in
  *  `desktop-plugins/` — the copy is only refreshed on Rescan or restart. */
 async function watchDiskPluginSource(desktop: NonNullable<Window['hermesDesktop']>, record: DiskPlugin): Promise<void> {
-  if (!record.sourceFile || record.sourceWatchId) {
+  if (record.sourceWatchId && record.sourceWatchFile === record.sourceFile) {
     return
   }
+
+  // A copy adopted from another checkout (or one no longer linked): its saves come from elsewhere now.
+  if (record.sourceWatchId) {
+    void desktop.stopPreviewFileWatch(record.sourceWatchId)
+    record.sourceWatchId = null
+  }
+
+  if (!record.sourceFile) {
+    return
+  }
+
+  record.sourceWatchFile = record.sourceFile
 
   try {
     const watch = await desktop.watchPreviewFile(record.sourceFile)
