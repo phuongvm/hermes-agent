@@ -72,6 +72,35 @@ def _table_struct(conn: sqlite3.Connection, table: str):
 
 
 
+def _index_cols(conn: sqlite3.Connection, index_name: str) -> list[str]:
+    return [r["name"] for r in conn.execute(f"PRAGMA index_info({index_name})")]
+
+
+def test_rebuilt_schema_matches_fresh(tmp_path, monkeypatch):
+    """Fresh, additive-migrated, and rebuilt legacy DBs must match 100% on
+    table columns and indexes (including ``idx_events_kind_task``)."""
+    legacy_path = _setup_home(tmp_path, monkeypatch)
+    _make_legacy_db(legacy_path)
+    fresh_path = kb.kanban_db_path(board="fresh")
+    fresh_path.parent.mkdir(parents=True, exist_ok=True)
+    kb._INITIALIZED_PATHS.discard(str(fresh_path.resolve()))
+
+    with kbc.connect_closing(legacy_path) as rebuilt, kbc.connect_closing(fresh_path) as fresh:
+        for table in ("task_events", "task_comments", "task_runs", "kanban_notify_subs"):
+            assert _table_struct(rebuilt, table) == _table_struct(fresh, table)
+        assert "idx_events_kind_task" in _table_struct(fresh, "task_events")[1]
+        assert _index_cols(fresh, "idx_events_kind_task") == ["kind", "task_id"]
+        assert _index_cols(rebuilt, "idx_events_kind_task") == ["kind", "task_id"]
+
+        # Direct additive migration pass must also restore idx_events_kind_task
+        # on an already-AUTOINCREMENT board whose schema predates the index.
+        fresh.execute("DROP INDEX idx_events_kind_task")
+        assert "idx_events_kind_task" not in _table_struct(fresh, "task_events")[1]
+        kbc._migrate_add_optional_columns(fresh)
+        assert "idx_events_kind_task" in _table_struct(fresh, "task_events")[1]
+        assert _index_cols(fresh, "idx_events_kind_task") == ["kind", "task_id"]
+
+
 def test_legacy_text_pk_tables_rebuilt_to_integer_autoincrement(tmp_path, monkeypatch):
     """A pre-AUTOINCREMENT DB is migrated in place: id columns become INTEGER
     PKs, ``last_event_id`` becomes INTEGER, data is preserved, and indexes
@@ -97,8 +126,8 @@ def test_legacy_text_pk_tables_rebuilt_to_integer_autoincrement(tmp_path, monkey
 
         # Indexes restored, including idx_events_run (added by the additive pass).
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-        for name in ("idx_events_task", "idx_events_run", "idx_comments_task",
-                     "idx_runs_task", "idx_runs_status", "idx_notify_task"):
+        for name in ("idx_events_task", "idx_events_kind_task", "idx_events_run",
+                     "idx_comments_task", "idx_runs_task", "idx_runs_status", "idx_notify_task"):
             assert name in indexes
 
         # AUTOINCREMENT actually works after the rebuild.

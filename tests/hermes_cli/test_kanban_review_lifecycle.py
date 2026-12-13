@@ -928,3 +928,55 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+def test_respawn_guarded_event_dedupes_consecutive_ticks_and_reemits_after_activity(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Consecutive ticks hitting the same respawn guard must keep per-tick
+    ``result.respawn_guarded`` reporting without spamming ``task_events``, while
+    a changed guard reason or an intervening event on the card re-emits once."""
+    import hermes_cli.config as cfgmod
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda _name: True)
+    monkeypatch.setattr(cfgmod, "load_config", lambda *_a, **_k: {})
+    pr_comment = "Opened https://github.com/example/repo/pull/99 for review."
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="guarded card", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=pr_comment)
+
+        dry = kbd.dispatch_once(conn, dry_run=True)
+        assert dry.respawn_guarded == [(tid, "active_pr")]
+        assert _events(conn, tid, kind="respawn_guarded") == []
+
+        for _ in range(3):
+            res = kbd.dispatch_once(conn, dry_run=False)
+            assert res.respawn_guarded == [(tid, "active_pr")]
+        assert _events(conn, tid, kind="respawn_guarded") == [
+            ("respawn_guarded", {"reason": "active_pr"}),
+        ]
+
+        # A different guard reason on the latest event still writes a new row once.
+        monkeypatch.setattr(
+            kbd, "check_respawn_guard", lambda _c, _tid, **_kw: "rate_limit_cooldown",
+        )
+        for _ in range(2):
+            res = kbd.dispatch_once(conn, dry_run=False)
+            assert res.respawn_guarded == [(tid, "rate_limit_cooldown")]
+        assert _events(conn, tid, kind="respawn_guarded") == [
+            ("respawn_guarded", {"reason": "active_pr"}),
+            ("respawn_guarded", {"reason": "rate_limit_cooldown"}),
+        ]
+
+        # An intervening card event (even in the same second) re-arms emission once.
+        kb.add_comment(conn, tid, author="dev", body="still waiting on quota")
+        for _ in range(2):
+            res = kbd.dispatch_once(conn, dry_run=False)
+            assert res.respawn_guarded == [(tid, "rate_limit_cooldown")]
+        assert _events(conn, tid, kind="respawn_guarded") == [
+            ("respawn_guarded", {"reason": "active_pr"}),
+            ("respawn_guarded", {"reason": "rate_limit_cooldown"}),
+            ("respawn_guarded", {"reason": "rate_limit_cooldown"}),
+        ]

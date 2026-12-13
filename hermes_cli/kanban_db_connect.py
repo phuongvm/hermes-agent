@@ -991,6 +991,7 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
 
     # Same ordering rule as the ``tasks`` indexes above: index after column.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_events_run ON task_events(run_id, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_kind_task ON task_events(kind, task_id)")
 
     if _table_exists(conn, "kanban_notify_subs"):
         notify_cols = _column_names(conn, "kanban_notify_subs")
@@ -1101,6 +1102,7 @@ _REBUILD_SPECS = {
         " payload TEXT, created_at INTEGER NOT NULL)",
         (
             "CREATE INDEX idx_events_task ON task_events(task_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_events_kind_task ON task_events(kind, task_id)",
             "CREATE INDEX idx_events_run ON task_events(run_id, id)",
         ),
     ),
@@ -1343,6 +1345,24 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
             raise
         # Post-commit torn-extend check — raise now rather than silently corrupt.
         _check_file_length_invariant(conn)
+
+
+def _append_deduped_event(
+    conn: sqlite3.Connection, task_id: str, kind: str, payload: dict[str, Any],
+) -> None:
+    """Append a per-tick diagnostic event unless the card's latest event already matches."""
+    with _kb.write_txn(conn):
+        last = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if (
+            last is None
+            or last["kind"] != kind
+            or last["payload"] != _kb._json_or_null(payload)
+        ):
+            _kb._append_event(conn, task_id, kind, payload)
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this

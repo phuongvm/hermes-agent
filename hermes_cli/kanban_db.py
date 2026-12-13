@@ -280,13 +280,9 @@ def _fire_dispatch_tick_hook(
 # ``heartbeat_claim`` or raise it via HERMES_KANBAN_CLAIM_TTL_SECONDS.
 DEFAULT_CLAIM_TTL_SECONDS = 15 * 60
 
-# A live PID with a heartbeat older than this is wedged and reclaimed anyway
-# (``_touch_activity`` keeps genuinely active workers fresh).
-# If a worker's PID is still alive but its ``last_heartbeat_at`` is older than this when
-# ``release_stale_claims`` runs, treat the worker as wedged and reclaim regardless of PID liveness (#29747
-# gap 3). This catches the logic-loop case where the process is technically running but not making
-# observable progress. ``_touch_activity`` bridges chunk-level liveness into ``last_heartbeat_at`` via
-# #31752, so any genuinely active worker keeps its heartbeat fresh as a side effect of normal API traffic.
+# A live PID whose ``last_heartbeat_at`` exceeds this when ``release_stale_claims`` runs is
+# treated as wedged (logic-loop) and reclaimed anyway (#29747 gap 3); ``_touch_activity`` keeps
+# genuinely active workers fresh via normal API traffic (#31752).
 DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 60 * 60
 
 # Grace when a host-local worker survived termination (e.g. parked in D state
@@ -982,6 +978,7 @@ CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
 CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_events_kind_task      ON task_events(kind, task_id);
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
