@@ -400,3 +400,137 @@ class TestInsightsToolCallIndex:
             )
         finally:
             db2.close()
+
+
+class TestMessagesTimestampIndex:
+    """Standalone messages(timestamp) index creation, sqlite_stat1 backfill, and planner preservation."""
+
+    _INDEX = "idx_messages_timestamp"
+
+    def _index_defn(self, conn):
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            (self._INDEX,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def _seed_store(self, db_path):
+        from persistence.sqlite.conversation._store.messages import append_messages_batch
+        from persistence.sqlite.conversation._store.sessions import create_session
+
+        db = StoreHolder(db_path=db_path)
+        try:
+            for i in range(4):
+                sid = f"sess-{i}"
+                create_session(db, sid, "cli")
+                append_messages_batch(
+                    db,
+                    sid,
+                    [
+                        {
+                            "role": "user" if j % 2 == 0 else "assistant",
+                            "content": f"{sid} turn {j}",
+                            "timestamp": 1_000.0 + i * 100 + j,
+                        }
+                        for j in range(20)
+                    ],
+                )
+        finally:
+            db.close()
+
+    def test_created_on_fresh_and_reopened_db_without_forcing_stat1_on_fresh_store(self, tmp_path):
+        fresh_path = tmp_path / "fresh.db"
+        db = StoreHolder(db_path=fresh_path)
+        try:
+            defn = self._index_defn(db._conn)
+            assert defn is not None and "messages(timestamp)" in defn.replace(" ", "")
+            has_stat1 = db._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+            ).fetchone()
+            assert has_stat1 is None, "fresh store must not run ANALYZE or create sqlite_stat1"
+            db._conn.execute(f"DROP INDEX IF EXISTS {self._INDEX}")
+            db._conn.commit()
+            assert self._index_defn(db._conn) is None
+        finally:
+            db.close()
+
+        reopened = StoreHolder(db_path=fresh_path)
+        try:
+            assert self._index_defn(reopened._conn) is not None
+        finally:
+            reopened.close()
+
+    def test_backfills_sqlite_stat1_on_analyzed_legacy_db_and_preserves_planner_choices(self, tmp_path):
+        db_path = tmp_path / "analyzed_legacy.db"
+        self._seed_store(db_path)
+
+        # Simulate a pre-upgrade analyzed DB: idx_messages_timestamp absent when ANALYZE ran.
+        raw = sqlite3.connect(db_path)
+        raw.execute(f"DROP INDEX IF EXISTS {self._INDEX}")
+        raw.execute("ANALYZE")
+        raw.execute("DELETE FROM sqlite_stat1 WHERE idx = 'idx_messages_session_id'")
+        raw.commit()
+        assert self._index_defn(raw) is None
+        assert raw.execute(
+            "SELECT 1 FROM sqlite_stat1 WHERE tbl = 'messages' AND idx = ?",
+            (self._INDEX,),
+        ).fetchone() is None
+        raw.close()
+
+        reopened = StoreHolder(db_path=db_path)
+        try:
+            assert self._index_defn(reopened._conn) is not None
+            stat_row = reopened._conn.execute(
+                "SELECT stat FROM sqlite_stat1 WHERE tbl = 'messages' AND idx = ?",
+                (self._INDEX,),
+            ).fetchone()
+            assert stat_row is not None and stat_row[0], "sqlite_stat1 row for idx_messages_timestamp was not backfilled"
+            # Targeted ANALYZE idx_messages_timestamp must not re-analyze unrelated deleted stat1 rows.
+            assert reopened._conn.execute(
+                "SELECT 1 FROM sqlite_stat1 WHERE tbl = 'messages' AND idx = 'idx_messages_session_id'"
+            ).fetchone() is None
+
+            ts_plan = "\n".join(
+                r[3]
+                for r in reopened._conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT session_id, timestamp FROM messages "
+                    "WHERE timestamp BETWEEN ? AND ? ORDER BY timestamp ASC LIMIT 12",
+                    (1_005.0, 1_015.0),
+                ).fetchall()
+            )
+            assert "idx_messages_timestamp" in ts_plan, ts_plan
+            assert "SCAN" not in ts_plan, ts_plan
+
+            sess_ts_plan = "\n".join(
+                r[3]
+                for r in reopened._conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT content FROM messages "
+                    "WHERE session_id = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp DESC LIMIT 1",
+                    ("sess-0", 1_002.0, 1_018.0),
+                ).fetchall()
+            )
+            assert "idx_messages_session" in sess_ts_plan, sess_ts_plan
+        finally:
+            reopened.close()
+
+    def test_apply_declared_schema_recreates_index_and_backfills_stat1_in_caller_transaction(self, tmp_path):
+        db_path = tmp_path / "raw_catch_up.db"
+        self._seed_store(db_path)
+
+        raw = sqlite3.connect(db_path)
+        try:
+            raw.execute(f"DROP INDEX IF EXISTS {self._INDEX}")
+            raw.execute("ANALYZE")
+            raw.commit()
+            raw.execute("INSERT INTO state_meta (key, value) VALUES ('tx_marker', 'open')")
+            assert raw.in_transaction
+            _schema.apply_declared_schema(raw.cursor(), tmp_path)
+            assert raw.in_transaction, "apply_declared_schema must preserve caller transaction"
+            assert self._index_defn(raw) is not None
+            assert raw.execute(
+                "SELECT stat FROM sqlite_stat1 WHERE tbl = 'messages' AND idx = ?",
+                (self._INDEX,),
+            ).fetchone() is not None
+            raw.commit()
+        finally:
+            raw.close()

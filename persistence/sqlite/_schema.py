@@ -1059,6 +1059,30 @@ def _index_healed_rows_for_trigram(holder: StoreHolder, cursor: sqlite3.Cursor, 
 
 # ── _init_schema ───────────────────────────────────────────────────────
 
+def _backfill_messages_timestamp_stat1(cursor: sqlite3.Cursor) -> None:
+    """Populate sqlite_stat1 for idx_messages_timestamp when an already-analyzed store adds the index.
+
+    Fresh stores have no sqlite_stat1 table and stay un-analyzed. Stores that previously ran ANALYZE carry
+    sqlite_stat1 rows for older messages indexes; analyzing idx_messages_timestamp alone prevents missing-stat
+    cardinality guesses from biasing the planner away from idx_messages_session without re-analyzing other tables.
+    """
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1' LIMIT 1"
+    ).fetchone() is None:
+        return
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_timestamp' LIMIT 1"
+    ).fetchone() is None:
+        return
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_stat1 WHERE tbl = 'messages' AND idx = 'idx_messages_timestamp' LIMIT 1"
+    ).fetchone() is not None:
+        return
+    if cursor.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is None:
+        return
+    cursor.execute("ANALYZE idx_messages_timestamp")
+
+
 def _init_schema(holder: StoreHolder):
     """Create tables and FTS if missing, reconcile columns, run data migrations. Column
     additions are declarative via _reconcile_columns(), so reordered migrations can
@@ -1090,6 +1114,7 @@ def _init_schema(holder: StoreHolder):
     if _legacy_lineage_idx and _legacy_lineage_idx[0] and "WHERE" in _legacy_lineage_idx[0].upper():
         cursor.execute("DROP INDEX idx_state_meta_local_lineage")
     cursor.executescript(SCHEMA_SQL)
+    _backfill_messages_timestamp_stat1(cursor)
     # Before the table rebuilds below: renaming a table re-parses every trigger, and the retired
     # index's triggers name a tokenizer this process cannot load.
     if drop_retired_cjk_index(cursor):
@@ -1988,6 +2013,7 @@ def apply_declared_schema(cursor: sqlite3.Cursor, home: Path) -> None:
     implementation."""
     _reconcile_columns(cursor, home)
     _execute_ddl_script_transactional(cursor, SCHEMA_SQL)
+    _backfill_messages_timestamp_stat1(cursor)
     _reconcile_columns(cursor, home)
     create_state_meta_value_indexes(cursor)
 
