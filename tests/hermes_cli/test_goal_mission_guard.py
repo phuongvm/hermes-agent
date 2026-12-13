@@ -17,7 +17,7 @@ from hermes_cli.bridge_correlations import (
     record_open_bridge_correlation,
     resolve_bridge_correlation,
 )
-from hermes_cli.goals import GoalManager, migrate_goal_to_session
+from hermes_cli.goals import GoalManager, manager as goals_manager, migrate_goal_to_session
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import close_stores_under
@@ -70,7 +70,7 @@ class TestNonTerminalApprovalWaitAndAutoResume:
 
         # Turn 1 burns 1 turn
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("continue", "inspecting files", False, None, False),
         ):
             d1 = mgr.evaluate_after_turn("Inspected target files.", turn_had_tool_calls=True)
@@ -80,7 +80,7 @@ class TestNonTerminalApprovalWaitAndAutoResume:
 
         # Turn 2 judge returns blocked (approval checkpoint) while a correlation is tracked
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("blocked", "needs user approval to create a worktree", False, None, False),
         ):
             d2 = mgr.evaluate_after_turn(
@@ -96,7 +96,7 @@ class TestNonTerminalApprovalWaitAndAutoResume:
             summary="Advisory pre-check",
         )
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("blocked", "needs user approval to create a worktree", False, None, False),
         ):
             # Re-verify blocked path never dismisses correlations
@@ -121,7 +121,7 @@ class TestNonTerminalApprovalWaitAndAutoResume:
         mgr.set("Ship feature after worktree approval")
 
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("blocked", "needs user approval to create a worktree", False, None, False),
         ):
             mgr.evaluate_after_turn("Awaiting worktree approval.", turn_had_tool_calls=True)
@@ -169,7 +169,7 @@ class TestNonTerminalApprovalWaitAndAutoResume:
         # Resolve open correlation and verify post-turn evaluation runs normally on that turn
         resolve_bridge_correlation(sid, "corr-survives-resume", hermes_home=isolated_hermes_home)
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("continue", "worktree approved, implementing", False, None, False),
         ):
             d_after = mgr_resumed.evaluate_after_turn("Created worktree.", turn_had_tool_calls=True)
@@ -186,7 +186,7 @@ class TestNonTerminalApprovalWaitAndAutoResume:
         mgr = GoalManager(session_id=sid)
         mgr.set("Deploy preview")
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("blocked", "awaiting credentials", False, None, False),
         ):
             mgr.evaluate_after_turn("Blocked on credentials.", turn_had_tool_calls=True)
@@ -263,7 +263,7 @@ class TestMissionGoalAutoArmAndPendingPhaseGuard:
             judge_calls[0] += 1
             return ("done", "all phases complete and reported to Commander", False, None, False)
 
-        monkeypatch.setattr(goals, "judge_goal", _counted_judge)
+        monkeypatch.setattr(goals_manager, "judge_goal", _counted_judge)
 
         # Evaluate while Phase 2 is pending -> ZERO judge calls, done impossible, names Phase 2
         d_pending = mgr.evaluate_after_turn(
@@ -338,7 +338,7 @@ class TestMissionGoalAutoArmAndPendingPhaseGuard:
         bm.confirm_reply(sid, "corr-stag-1", idempotency_key="idem-stag-1", hermes_home=isolated_hermes_home)
 
         monkeypatch.setattr(
-            goals,
+            goals_manager,
             "judge_goal",
             lambda *a, **kw: (_ for _ in ()).throw(AssertionError("judge_goal must not run while pending")),
         )

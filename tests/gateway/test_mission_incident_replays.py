@@ -15,7 +15,7 @@ from hermes_cli.bridge_correlations import (
     list_open_bridge_correlations,
     record_open_bridge_correlation,
 )
-from hermes_cli.goals import GoalManager
+from hermes_cli.goals import GoalManager, manager as goals_manager
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from persistence.conversation.messages import NewMessage
 from persistence_assembly import close_stores_under
@@ -143,7 +143,7 @@ class TestDec11MissionIncidentReplays:
             try:
                 mgr_after = GoalManager(session_id=desktop_sid, default_max_turns=15)
                 assert mgr_after.is_waiting() is False
-                monkeypatch.setattr(goals, "judge_goal", _forbidden_judge)
+                monkeypatch.setattr(goals_manager, "judge_goal", _forbidden_judge)
                 d_cont = mgr_after.evaluate_after_turn("Prepared Hermes analysis; ready for Phase 2.")
                 assert judge_calls[0] == 0
                 assert d_cont["status"] == "active"
@@ -241,7 +241,7 @@ class TestDec11MissionIncidentReplays:
             try:
                 mgr_exhausted = GoalManager(session_id=desktop_sid)
                 with patch(
-                    "hermes_cli.goals.judge_goal",
+                    "hermes_cli.goals.manager.judge_goal",
                     side_effect=AssertionError("judge_goal must not run when mission is budget_exhausted"),
                 ):
                     d_pause = mgr_exhausted.evaluate_after_turn("Escalating blocker summary to Commander.")
@@ -294,7 +294,7 @@ class TestDec11MissionIncidentReplays:
                 with (
                     patch("hermes_cli.bridge_correlations.list_open_bridge_correlations", return_value=[]),
                     patch(
-                        "hermes_cli.goals.judge_goal",
+                        "hermes_cli.goals.manager.judge_goal",
                         return_value=(
                             "blocked",
                             "needs user approval to create a worktree",
