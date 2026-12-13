@@ -107,7 +107,7 @@ class TestJudgeFeedback:
         # 1. Plain goal
         mgr_plain = GoalManager(session_id="jf-plain")
         mgr_plain.set("Ship token refresh flow")
-        with patch("hermes_cli.goals.judge_goal", return_value=("continue", reason, False, None, False)):
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", reason, False, None, False)):
             d_plain = mgr_plain.evaluate_after_turn("Implemented refresh endpoint.")
         p_plain = d_plain["continuation_prompt"]
         assert p_plain is not None
@@ -123,7 +123,7 @@ class TestJudgeFeedback:
         mgr_sub = GoalManager(session_id="jf-sub")
         mgr_sub.set("Ship token refresh flow")
         mgr_sub.add_subgoal("Verify revocation audit log")
-        with patch("hermes_cli.goals.judge_goal", return_value=("continue", reason, False, None, False)):
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", reason, False, None, False)):
             d_sub = mgr_sub.evaluate_after_turn("Updated revocation logic.")
         p_sub = d_sub["continuation_prompt"]
         assert p_sub is not None
@@ -139,7 +139,7 @@ class TestJudgeFeedback:
             contract=GoalContract(outcome="Refresh endpoint works", verification="pytest tests/test_auth.py"),
         )
         mgr_con.add_subgoal("Zero lint warnings")
-        with patch("hermes_cli.goals.judge_goal", return_value=("continue", reason, False, None, False)):
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", reason, False, None, False)):
             d_con = mgr_con.evaluate_after_turn("Edited auth handler.")
         p_con = d_con["continuation_prompt"]
         assert p_con is not None
@@ -178,7 +178,7 @@ class TestJudgeFeedback:
         mgr = GoalManager(session_id="jf-trunc")
         mgr.set("Harden parser")
         noisy_reason = "First   line\n\n\tSecond   line   " + ("word " * 140)
-        with patch("hermes_cli.goals.judge_goal", return_value=("continue", noisy_reason, False, None, False)):
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", noisy_reason, False, None, False)):
             decision = mgr.evaluate_after_turn("Drafted parser.")
         prompt = decision["continuation_prompt"]
         assert prompt is not None
@@ -197,7 +197,7 @@ class TestJudgeFeedback:
 
         # Parse failure must NOT leak internal parse-error diagnostics as judge feedback
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("continue", "judge reply was not JSON: 'oops'", True, None, False),
         ):
             d_parse = mgr.evaluate_after_turn("Ran initial repro.")
@@ -206,7 +206,7 @@ class TestJudgeFeedback:
 
         # Transport failure must NOT inject transport error text as judge feedback
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("continue", "judge error: TimeoutError", False, None, True),
         ):
             d_tx = mgr.evaluate_after_turn("Checked logs.")
@@ -246,7 +246,7 @@ class TestStagnationCircuitBreaker:
             "Schema update not applied",
         ]
 
-        with patch("hermes_cli.goals.judge_goal", side_effect=[(
+        with patch("hermes_cli.goals.manager.judge_goal", side_effect=[(
             "continue", reasons[i], False, None, False
         ) for i in range(3)]):
             d1 = mgr.evaluate_after_turn(replies[0], turn_had_tool_calls=False)
@@ -271,7 +271,7 @@ class TestStagnationCircuitBreaker:
         mgr_reset = GoalManager(session_id="stag-reset-progress", default_max_turns=20)
         mgr_reset.set("Implement migration script")
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             side_effect=[
                 ("continue", "Reason alpha one", False, None, False),
                 ("continue", "Reason beta two", False, None, False),
@@ -311,7 +311,7 @@ class TestStagnationCircuitBreaker:
         mgr = GoalManager(session_id="stag-near-dup", default_max_turns=20)
         mgr.set("Roll out staging manifest")
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             side_effect=[("continue", r, False, None, False) for r in distinct_reasons],
         ):
             # Turn 1 establishes baseline fingerprint (tool call happened, no prior reply)
@@ -346,7 +346,7 @@ class TestStagnationCircuitBreaker:
         mgr_short = GoalManager(session_id="stag-short-synthetic", default_max_turns=20)
         mgr_short.set("Synthetic multi-turn test")
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             side_effect=[("continue", f"distinct reason {i}", False, None, False) for i in range(5)],
         ):
             for idx in range(1, 6):
@@ -376,7 +376,7 @@ class TestStagnationCircuitBreaker:
         ]
 
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             side_effect=[("continue", r, False, None, False) for r in repeated_reasons],
         ):
             d1 = mgr.evaluate_after_turn(distinct_replies[0], turn_had_tool_calls=True)
@@ -414,7 +414,7 @@ class TestStagnationCircuitBreaker:
         mgr = GoalManager(session_id="stag-wait-fallthrough", default_max_turns=20)
         mgr.set("Deploy background worker")
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             side_effect=[
                 ("continue", "Reason 1", False, None, False),
                 ("continue", "judge reply was not JSON", True, None, False),
@@ -422,7 +422,7 @@ class TestStagnationCircuitBreaker:
                 ("continue", "Reason 2", False, None, False),
                 ("wait", "Waiting on dead remote pid", False, {"pid": 999999}, False),
             ],
-        ), patch("hermes_cli.goals._pid_alive", return_value=False):
+        ), patch("hermes_cli.goals.manager._pid_alive", return_value=False):
             mgr.evaluate_after_turn("First planning note without tools.", turn_had_tool_calls=False)
             assert mgr.state is not None and mgr.state.consecutive_stagnant_turns == 1
 
@@ -483,7 +483,7 @@ class TestStagnationCircuitBreaker:
         # Confirmed judge `wait` park resets stagnation
         _seed_dirty(mgr)
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("wait", "Waiting 30s for worker boot", False, {"seconds": 30}, False),
         ):
             d_wait = mgr.evaluate_after_turn("Spawned worker; waiting 30s.", turn_had_tool_calls=True)
@@ -494,7 +494,7 @@ class TestStagnationCircuitBreaker:
         # `done` verdict resets stagnation
         _seed_dirty(mgr)
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("done", "All checks green", False, None, False),
         ):
             d_done = mgr.evaluate_after_turn("Worker verified healthy.", turn_had_tool_calls=True)
@@ -583,7 +583,7 @@ class TestStagnationCircuitBreaker:
         gw_mgr = GatewayGoalManager("stag-viewer-rpc", _LocalConn())
         gw_mgr.set("Verify viewer RPC tool-call forwarding")
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("continue", "Still needs verification", False, None, False),
         ):
             dec = gw_mgr.evaluate_after_turn("No tools used in CLI turn.", turn_had_tool_calls=False)
@@ -700,7 +700,7 @@ class TestFallbackNoticeSkip:
         assert loop_mgr.state is not None and loop_mgr.state.awaiting_response is True
 
         assert execution_result.get() is None
-        with patch("hermes_cli.goals.judge_goal", side_effect=AssertionError("goal judge must not run on fallback")):
+        with patch("hermes_cli.goals.manager.judge_goal", side_effect=AssertionError("goal judge must not run on fallback")):
             await runner._run_post_turn_hooks(
                 agent_result={"final_response": f"Partial tool log\n\n{PARTIAL_FAILED_TURN_NOTICE}"},
                 source=source,
@@ -762,7 +762,7 @@ class TestFallbackNoticeSkip:
                 return FAILED_TURN_NOTICE
 
         cli_obj = _DummyCLI()
-        with patch("hermes_cli.goals.judge_goal", side_effect=AssertionError("CLI must skip fallback notice")):
+        with patch("hermes_cli.goals.manager.judge_goal", side_effect=AssertionError("CLI must skip fallback notice")):
             cli_obj._maybe_continue_goal_after_turn()
 
         assert mgr.state is not None and mgr.state.turns_used == 0
@@ -851,3 +851,149 @@ class TestBridgeBarrierWireContract:
             GoalSnapshot.model_validate(
                 _base_goal({"type": "bridge", "target": "corr-1", "until_at": "not-a-float", "reason": ""})
             )
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Slice D — Facade export parity & post-turn import resilience (-k facade)
+# ──────────────────────────────────────────────────────────────────────
+
+
+class TestGoalsFacadeContract:
+    def test_goals_facade_exports_all_imported_symbols_across_gateway_and_hermes_cli(self) -> None:
+        import ast
+
+        import hermes_cli.goals as goals_pkg
+        from hermes_cli.goals import manager as goals_manager
+
+        restored_exports = (
+            "DEFAULT_MAX_CONSECUTIVE_STAGNANT_TURNS",
+            "_JUDGE_FEEDBACK_MAX_CHARS",
+            "list_active_bridge_parked_goals",
+            "store_has_parked_bridge_goal",
+            "turn_messages_have_tool_activity",
+        )
+        for sym in restored_exports:
+            assert sym in goals_pkg.__all__, f"{sym} missing from hermes_cli.goals.__all__"
+            assert hasattr(goals_pkg, sym), f"{sym} missing from hermes_cli.goals"
+            assert getattr(goals_pkg, sym) is getattr(goals_manager, sym)
+
+        # Shared mutable DB cache & bootstrap helper used by isolated_hermes_home fixtures
+        assert goals_pkg._DB_CACHE is goals_manager._DB_CACHE
+        assert goals_pkg._get_session_db is goals_manager._get_session_db
+
+        for exported in goals_pkg.__all__:
+            assert hasattr(goals_pkg, exported), f"__all__ symbol {exported!r} undefined on hermes_cli.goals"
+
+        repo_root = Path(__file__).resolve().parents[2]
+        discovered_symbols: set[str] = set()
+        missing_imports: list[str] = []
+        for pkg_dir in ("gateway", "hermes_cli", "tui_gateway", "agent"):
+            base = repo_root / pkg_dir
+            assert base.is_dir(), f"expected package directory {base}"
+            for py_file in sorted(base.rglob("*.py")):
+                src = py_file.read_text(encoding="utf-8")
+                if "hermes_cli" not in src or "goals" not in src:
+                    continue
+                tree = ast.parse(src, filename=str(py_file))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.module == "hermes_cli.goals":
+                        for alias in node.names:
+                            assert alias.name != "*", f"wildcard import forbidden in {py_file}:{node.lineno}"
+                            discovered_symbols.add(alias.name)
+                            if not hasattr(goals_pkg, alias.name):
+                                rel = py_file.relative_to(repo_root)
+                                missing_imports.append(f"{rel}:{node.lineno} -> {alias.name}")
+
+        assert discovered_symbols >= {
+            "turn_messages_have_tool_activity",
+            "list_active_bridge_parked_goals",
+            "store_has_parked_bridge_goal",
+        }
+        assert missing_imports == []
+
+    @pytest.mark.asyncio
+    async def test_run_turn_post_turn_tool_activity_import_is_suppressed_on_import_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from contextlib import nullcontext
+
+        import hermes_cli.goals as goals_pkg
+        from gateway.platforms.event import MessageType
+        from gateway.run_turn import GatewayTurnMixin
+
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            user_id="u-guard",
+            chat_id="c-guard",
+            user_name="tester",
+            chat_type="dm",
+        )
+        prepared = SimpleNamespace(
+            history=[],
+            message_text="ping",
+            context_prompt="",
+            title_user_message="ping",
+            persist_user_message="ping",
+            persist_user_timestamp=0.0,
+            persist_user_display_kind=None,
+            persistence_owner="gateway",
+        )
+        session_entry = SimpleNamespace(session_id="sid-guard")
+
+        class _TurnHarness(GatewayTurnMixin):
+            def _clear_session_env(self, _tokens) -> None:
+                return None
+
+            def _reply_anchor_for_event(self, _event):
+                return None
+
+            async def _run_agent(self, **_kwargs):
+                return {
+                    "messages": [
+                        {"role": "user", "content": "ping"},
+                        {"role": "assistant", "content": "", "tool_calls": [{"id": "tc-1"}]},
+                    ],
+                    "history_offset": 0,
+                }
+
+            async def _hmwa_stop_typing_for_turn(self, _event, _source) -> None:
+                return None
+
+            def _is_session_run_current(self, _key: str, _gen: int) -> bool:
+                return False
+
+            def _hmwa_discard_stale_result(self, _source, _key: str, _gen: int) -> None:
+                return None
+
+            async def _hmwa_agent_error_reply(self, exc, *_args):
+                raise AssertionError(f"post-turn tool-activity import/call escaped suppress guard: {exc!r}") from exc
+
+        def _make_event() -> SimpleNamespace:
+            return SimpleNamespace(
+                text="ping",
+                message_id="m-guard",
+                reply_to_message_id=None,
+                reply_expected=True,
+                message_type=MessageType.TEXT,
+                metadata={},
+            )
+
+        harness = _TurnHarness()
+        with (
+            patch(
+                "gateway.run_turn_setup_guard.run_preagent_setup",
+                return_value=((source, session_entry, "tg:c-guard", prepared, [], object(), ("", source)), None),
+            ),
+            patch("agent.prerequisite.workflow.proposal_turn", return_value=nullcontext()),
+        ):
+            ev_ok = _make_event()
+            res_ok = await harness._handle_message_with_agent(ev_ok, source, "tg:c-guard", 1)
+            assert res_ok is None
+            assert ev_ok._goal_turn_had_tool_calls is True
+
+            # Missing attribute / ImportError on hermes_cli.goals must be suppressed and never abort the turn
+            monkeypatch.delattr(goals_pkg, "turn_messages_have_tool_activity", raising=False)
+            ev_missing = _make_event()
+            res = await harness._handle_message_with_agent(ev_missing, source, "tg:c-guard", 1)
+            assert res is None
+            assert not hasattr(ev_missing, "_goal_turn_had_tool_calls")

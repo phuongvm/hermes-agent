@@ -227,8 +227,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 if isinstance(agent_result.get("_notification_reply_muted"), bool):
                     event._notification_reply_muted = agent_result["_notification_reply_muted"]
                 if event is not None and "messages" in agent_result:
-                    from hermes_cli.goals import turn_messages_have_tool_activity
                     with suppress(Exception):
+                        from hermes_cli.goals import turn_messages_have_tool_activity
                         event._goal_turn_had_tool_calls = turn_messages_have_tool_activity(
                             agent_result.get("messages"),
                             int(agent_result.get("history_offset") or 0),
