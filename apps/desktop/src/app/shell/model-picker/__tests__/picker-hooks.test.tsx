@@ -74,6 +74,7 @@ describe('portal picker telemetry wiring', () => {
     renderHook(() =>
       usePickerProviders({
         customModels: [],
+        includeMoa: false,
         localModelsShown: false,
         providers: [
           { models: ['a'], name: 'Google', slug: 'google' },
