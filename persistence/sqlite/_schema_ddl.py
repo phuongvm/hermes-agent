@@ -549,6 +549,30 @@ def create_state_meta_value_indexes(cursor: sqlite3.Cursor) -> None:
     for sql in (LOCAL_LINEAGE_INDEX_SQL, LOCAL_POLICY_TARGET_INDEX_SQL, LOCAL_RECEIPT_TARGET_INDEX_SQL):
         cursor.execute(sql)
 
+
+def backfill_messages_timestamp_stat1(cursor: sqlite3.Cursor) -> None:
+    """Populate sqlite_stat1 for idx_messages_timestamp when an already-analyzed store adds the index.
+
+    Fresh stores have no sqlite_stat1 table and stay un-analyzed. Stores that previously ran ANALYZE carry
+    sqlite_stat1 rows for older messages indexes; analyzing idx_messages_timestamp alone prevents missing-stat
+    cardinality guesses from biasing the planner away from idx_messages_session without re-analyzing other tables.
+    """
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1' LIMIT 1"
+    ).fetchone() is None:
+        return
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_timestamp' LIMIT 1"
+    ).fetchone() is None:
+        return
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_stat1 WHERE tbl = 'messages' AND idx = 'idx_messages_timestamp' LIMIT 1"
+    ).fetchone() is not None:
+        return
+    if cursor.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is None:
+        return
+    cursor.execute("ANALYZE idx_messages_timestamp")
+
 SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"
 SESSIONS_LIST_REVISION_TRIGGERS = (
     "sessions_list_revision_insert", "sessions_list_revision_delete", "sessions_list_revision_update",
