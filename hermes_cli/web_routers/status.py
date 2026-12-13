@@ -977,9 +977,6 @@ async def _collect_canonical_status_snapshot(
     if install_id:
         status["install_id"] = install_id
 
-    from hermes_cli.shared_profile_warning import shared_profile_warning
-    status["shared_profile_warning"] = bool(await run_in_threadpool(shared_profile_warning))
-
     components = await _component_health(gateway, storage_component=storage_component)
     status["components"] = components
     status["overall"] = "ok" if all(item.get("status") == "ok" for item in components.values()) else "degraded"
