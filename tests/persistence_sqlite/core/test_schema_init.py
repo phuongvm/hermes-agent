@@ -534,3 +534,225 @@ class TestMessagesTimestampIndex:
             raw.commit()
         finally:
             raw.close()
+
+
+class TestSessionsListPartialIndexes:
+    """Partial indexes on sessions eliminate O(N) archived scans in list_sessions_rich."""
+
+    _VISIBLE_IDX = "idx_sessions_visible_activity"
+    _VISIBLE_SOURCE_IDX = "idx_sessions_visible_source_activity"
+    _PINNED_IDX = "idx_sessions_pinned_started"
+    _ALL_PARTIAL_IDXS = (_VISIBLE_IDX, _VISIBLE_SOURCE_IDX, _PINNED_IDX)
+
+    def _index_defn(self, conn, name):
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+            (name,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def _seed_500_archived_5_visible(self, db_path):
+        from persistence.sqlite.conversation._store.messages import append_messages_batch
+        from persistence.sqlite.conversation._store.sessions import (
+            set_session_archived,
+            set_session_pinned,
+        )
+
+        db = StoreHolder(db_path=db_path)
+        try:
+            db._conn.executemany(
+                "INSERT INTO sessions (id, source, started_at, last_activity_at, archived, hidden, pinned) "
+                "VALUES (?, 'cli', ?, ?, 1, 0, 0)",
+                [(f"arch-{i}", 1_000.0 + i, 1_000.0 + i) for i in range(500)],
+            )
+            db._conn.executemany(
+                "INSERT INTO sessions (id, source, started_at, last_activity_at, archived, hidden, pinned) "
+                "VALUES (?, 'cron', ?, ?, 1, 0, 0)",
+                [(f"cron-arch-{i}", 2_000.0 + i, 2_000.0 + i) for i in range(500)],
+            )
+            db._conn.commit()
+            for i in range(5):
+                sid = f"vis-{i}"
+                create_session(db, sid, "cli")
+                append_messages_batch(
+                    db,
+                    sid,
+                    [{"role": "user", "content": f"{sid} hello", "timestamp": 5_000.0 + i}],
+                )
+            for i in range(5):
+                sid = f"cron-vis-{i}"
+                create_session(db, sid, "cron")
+                append_messages_batch(
+                    db,
+                    sid,
+                    [{"role": "user", "content": f"{sid} tick", "timestamp": 6_000.0 + i}],
+                )
+            set_session_pinned(db, "vis-0", True)
+            set_session_archived(db, "arch-0", True, notify=False)
+            set_session_pinned(db, "arch-0", True)
+        finally:
+            db.close()
+
+    def test_created_on_fresh_and_reopened_db_without_forcing_stat1(self, tmp_path):
+        fresh_path = tmp_path / "fresh_sessions_idx.db"
+        db = StoreHolder(db_path=fresh_path)
+        try:
+            vis_sql = self._index_defn(db._conn, self._VISIBLE_IDX)
+            vis_src_sql = self._index_defn(db._conn, self._VISIBLE_SOURCE_IDX)
+            pin_sql = self._index_defn(db._conn, self._PINNED_IDX)
+            assert vis_sql is not None
+            assert "WHERE archived = 0 AND hidden = 0" in " ".join(vis_sql.split())
+            assert vis_src_sql is not None
+            normalized_src_sql = " ".join(vis_src_sql.split())
+            assert "ON sessions(source, COALESCE(last_activity_at, started_at) DESC, started_at DESC)" in normalized_src_sql
+            assert "WHERE archived = 0 AND hidden = 0" in normalized_src_sql
+            assert pin_sql is not None
+            assert "WHERE pinned = 1" in " ".join(pin_sql.split())
+            has_stat1 = db._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
+            ).fetchone()
+            assert has_stat1 is None, "fresh store must not run ANALYZE or create sqlite_stat1"
+            for idx_name in self._ALL_PARTIAL_IDXS:
+                db._conn.execute(f"DROP INDEX IF EXISTS {idx_name}")
+            db._conn.commit()
+        finally:
+            db.close()
+
+        reopened = StoreHolder(db_path=fresh_path)
+        try:
+            for idx_name in self._ALL_PARTIAL_IDXS:
+                assert self._index_defn(reopened._conn, idx_name) is not None
+        finally:
+            reopened.close()
+
+    @pytest.mark.parametrize("analyzed_before_upgrade", [False, True])
+    def test_list_sessions_rich_uses_partial_indexes_instead_of_full_scan(
+        self, tmp_path, monkeypatch, analyzed_before_upgrade
+    ):
+        from persistence.sqlite.conversation._store.sessions import list_sessions_rich
+
+        db_path = tmp_path / "sessions_500_5.db"
+        self._seed_500_archived_5_visible(db_path)
+
+        if analyzed_before_upgrade:
+            raw = sqlite3.connect(db_path)
+            for idx_name in self._ALL_PARTIAL_IDXS:
+                raw.execute(f"DROP INDEX IF EXISTS {idx_name}")
+            raw.execute("ANALYZE")
+            raw.commit()
+            raw.close()
+
+        statements = []
+        real_connect = sqlite3.connect
+
+        def traced_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", traced_connect)
+        db = StoreHolder(db_path=db_path)
+        statements.clear()
+        rows = list_sessions_rich(db, limit=20, order_by_last_active=True, include_pinned=True)
+        unfiltered_reads = [
+            s for s in statements if s.lstrip().split(None, 1)[0].upper() in ("SELECT", "WITH")
+        ]
+        statements.clear()
+        cron_started_rows = list_sessions_rich(
+            db, source="cron", limit=20, order_by_last_active=False
+        )
+        cron_started_reads = [
+            s for s in statements if s.lstrip().split(None, 1)[0].upper() in ("SELECT", "WITH")
+        ]
+        statements.clear()
+        cron_rows = list_sessions_rich(db, source="cron", limit=20, order_by_last_active=True)
+        cron_reads = [
+            s for s in statements if s.lstrip().split(None, 1)[0].upper() in ("SELECT", "WITH")
+        ]
+        db.close()
+        monkeypatch.undo()
+
+        assert {r["id"] for r in rows} >= (
+            {f"vis-{i}" for i in range(5)}
+            | {f"cron-vis-{i}" for i in range(5)}
+            | {"arch-0"}
+        )
+        assert {r["id"] for r in cron_started_rows} == {f"cron-vis-{i}" for i in range(5)}
+        assert {r["id"] for r in cron_rows} == {f"cron-vis-{i}" for i in range(5)}
+        plan_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            if analyzed_before_upgrade:
+                for idx_name in self._ALL_PARTIAL_IDXS:
+                    stat_row = plan_conn.execute(
+                        "SELECT stat FROM sqlite_stat1 WHERE tbl = 'sessions' AND idx = ?",
+                        (idx_name,),
+                    ).fetchone()
+                    assert stat_row is not None and stat_row[0], f"missing sqlite_stat1 for {idx_name}"
+            plans = [
+                row[3] for sql in unfiltered_reads for row in plan_conn.execute("EXPLAIN QUERY PLAN " + sql)
+            ]
+            cron_started_plans = [
+                row[3] for sql in cron_started_reads for row in plan_conn.execute("EXPLAIN QUERY PLAN " + sql)
+            ]
+            cron_plans = [
+                row[3] for sql in cron_reads for row in plan_conn.execute("EXPLAIN QUERY PLAN " + sql)
+            ]
+        finally:
+            plan_conn.close()
+
+        s_scans = [p for p in plans if p == "SCAN s" or p.startswith("SCAN s ")]
+        assert s_scans, plans
+        assert "SCAN s" not in s_scans, s_scans
+        assert not any("idx_sessions_started" in p for p in s_scans), s_scans
+        assert any(self._VISIBLE_IDX in p for p in s_scans), s_scans
+        assert any(self._PINNED_IDX in p for p in s_scans), s_scans
+
+        archived_scanning_idxs = (
+            "idx_sessions_source ",
+            "idx_sessions_source_id",
+            "idx_sessions_gateway_peer",
+            "idx_sessions_started",
+            self._VISIBLE_IDX,
+        )
+        cron_started_s_access = [
+            p for p in cron_started_plans if p == "SCAN s" or p.startswith(("SCAN s ", "SEARCH s "))
+        ]
+        assert cron_started_s_access, cron_started_plans
+        assert "SCAN s" not in cron_started_s_access, cron_started_s_access
+        assert any(self._VISIBLE_SOURCE_IDX in p for p in cron_started_s_access), cron_started_s_access
+        for archived_scanning_idx in archived_scanning_idxs:
+            assert not any(archived_scanning_idx in p for p in cron_started_s_access), cron_started_s_access
+
+        cron_s_access = [
+            p for p in cron_plans if p == "SCAN s" or p.startswith(("SCAN s ", "SEARCH s "))
+        ]
+        assert cron_s_access, cron_plans
+        assert "SCAN s" not in cron_s_access, cron_s_access
+        assert any(self._VISIBLE_SOURCE_IDX in p for p in cron_s_access), cron_s_access
+        if analyzed_before_upgrade:
+            for archived_scanning_idx in archived_scanning_idxs:
+                assert not any(archived_scanning_idx in p for p in cron_s_access), cron_s_access
+
+    def test_apply_declared_schema_creates_partial_indexes_and_backfills_stat1_in_caller_tx(self, tmp_path):
+        db_path = tmp_path / "raw_partial_catch_up.db"
+        self._seed_500_archived_5_visible(db_path)
+
+        raw = sqlite3.connect(db_path)
+        try:
+            for idx_name in self._ALL_PARTIAL_IDXS:
+                raw.execute(f"DROP INDEX IF EXISTS {idx_name}")
+            raw.execute("ANALYZE")
+            raw.commit()
+            raw.execute("INSERT INTO state_meta (key, value) VALUES ('tx_partial_marker', 'open')")
+            assert raw.in_transaction
+            _schema.apply_declared_schema(raw.cursor(), tmp_path)
+            assert raw.in_transaction, "apply_declared_schema must preserve caller transaction"
+            for idx_name in self._ALL_PARTIAL_IDXS:
+                assert self._index_defn(raw, idx_name) is not None
+                assert raw.execute(
+                    "SELECT stat FROM sqlite_stat1 WHERE tbl = 'sessions' AND idx = ?",
+                    (idx_name,),
+                ).fetchone() is not None
+            raw.commit()
+        finally:
+            raw.close()

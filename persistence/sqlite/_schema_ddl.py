@@ -573,6 +573,63 @@ def backfill_messages_timestamp_stat1(cursor: sqlite3.Cursor) -> None:
         return
     cursor.execute("ANALYZE idx_messages_timestamp")
 
+
+_SESSIONS_LIST_PARTIAL_INDEX_DDL = (
+    (
+        "idx_sessions_visible_activity",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_visible_activity\n"
+        "    ON sessions(COALESCE(last_activity_at, started_at) DESC, started_at DESC)\n"
+        "    WHERE archived = 0 AND hidden = 0",
+    ),
+    (
+        "idx_sessions_visible_source_activity",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_visible_source_activity\n"
+        "    ON sessions(source, COALESCE(last_activity_at, started_at) DESC, started_at DESC)\n"
+        "    WHERE archived = 0 AND hidden = 0",
+    ),
+    (
+        "idx_sessions_pinned_started",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_pinned_started\n"
+        "    ON sessions(started_at DESC)\n"
+        "    WHERE pinned = 1",
+    ),
+)
+_SESSIONS_LIST_PARTIAL_INDEX_SQL = "".join(
+    f"{ddl};\n" for _idx_name, ddl in _SESSIONS_LIST_PARTIAL_INDEX_DDL
+).rstrip()
+
+
+def backfill_sessions_list_indexes_stat1(
+    cursor: sqlite3.Cursor, *, create_indexes: bool = False
+) -> None:
+    """Populate sqlite_stat1 for the session-list partial indexes on already-analyzed stores.
+
+    Fresh stores lack sqlite_stat1 and stay un-analyzed. Stores that previously ran ANALYZE carry
+    sqlite_stat1 rows for idx_sessions_started; without matching stat1 rows, SQLite defaults an
+    un-analyzed partial index to a 1M-row estimate and scans idx_sessions_started instead.
+    """
+    if create_indexes:
+        for _idx_name, ddl in _SESSIONS_LIST_PARTIAL_INDEX_DDL:
+            cursor.execute(ddl)
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1' LIMIT 1"
+    ).fetchone() is None:
+        return
+    if cursor.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() is None:
+        return
+    for idx_name, _ddl in _SESSIONS_LIST_PARTIAL_INDEX_DDL:
+        if cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1",
+            (idx_name,),
+        ).fetchone() is None:
+            continue
+        if cursor.execute(
+            "SELECT 1 FROM sqlite_stat1 WHERE tbl = 'sessions' AND idx = ? LIMIT 1",
+            (idx_name,),
+        ).fetchone() is not None:
+            continue
+        cursor.execute(f"ANALYZE {idx_name}")
+
 SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"
 SESSIONS_LIST_REVISION_TRIGGERS = (
     "sessions_list_revision_insert", "sessions_list_revision_delete", "sessions_list_revision_update",
@@ -608,7 +665,7 @@ BEGIN
 # gateway runtime reaches it. Such a release (schema_version 31 too, and it never refuses a newer schema)
 # otherwise dies on the bare FK with no hint. It prints the RAISE text verbatim and buckets errors by phrase,
 # so the text must stay free of the words it reads as storage damage, lock contention or disk trouble.
-DEFERRED_INDEX_SQL = """
+DEFERRED_INDEX_SQL = f"""
 DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard;
 CREATE TRIGGER IF NOT EXISTS sessions_runtime_ledger_delete_guard
 BEFORE DELETE ON sessions
@@ -742,6 +799,9 @@ CREATE INDEX IF NOT EXISTS idx_sessions_tool_names
 -- a small candidate set before compression-chain and preview hydration.
 CREATE INDEX IF NOT EXISTS idx_sessions_effective_activity
     ON sessions(COALESCE(last_activity_at, started_at) DESC, started_at DESC);
+-- Default session listings exclude archived and hidden rows; partial indexes avoid scanning
+-- O(N) archived history in list_sessions_rich and its pinned back-fill query.
+{_SESSIONS_LIST_PARTIAL_INDEX_SQL}
 -- CLI/TUI listings match gateway rows stored as source='local' by created_source,
 -- before LIMIT. created_source is reconciled onto legacy DBs, so this index lives
 -- here rather than in SCHEMA_SQL. A source-only index would walk every local row

@@ -36,7 +36,7 @@ from ._schema_ddl import (
     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
-    SESSIONS_LIST_REVISION_SQL, backfill_messages_timestamp_stat1, create_state_meta_value_indexes,
+    SESSIONS_LIST_REVISION_SQL, backfill_messages_timestamp_stat1, backfill_sessions_list_indexes_stat1, create_state_meta_value_indexes,
     _ephemeral_child_sql, _first_segments_not_marked_with_their_parent, _sql_json_extract, base_index_recognised,
     base_source_view_is_stale, fts_layout_current, fts_layout_drift, fts_trigram_session_sql,
 )
@@ -1063,8 +1063,6 @@ def _init_schema(holder: StoreHolder):
     """Create tables and FTS if missing, reconcile columns, run data migrations. Column
     additions are declarative via _reconcile_columns(), so reordered migrations can
     never skip a column; schema_version remains for data migrations only."""
-    # Startup-watchdog lease: on multi-GB files this is I/O-bound (near-zero CPU), which
-    # the watchdog's CPU fallback would misread as a parked deadlock.
     # Declare a startup-watchdog progress lease before potentially long synchronous work: on multi-GB
     # state.db files the reconciliation + version-gated data migrations below are legitimately slow and
     # can be I/O-bound (near-zero CPU), which the watchdog's CPU fallback would misread as a parked
@@ -1125,6 +1123,7 @@ def _init_schema(holder: StoreHolder):
     except sqlite3.OperationalError as exc:
         logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
+    backfill_sessions_list_indexes_stat1(cursor)
     # A missing list-revision trigger is (re)created here; that DDL moves the schema cookie
     # session_projection_revision() returns with the revision, so no stamp read before the gap matches.
     _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
@@ -1989,6 +1988,7 @@ def apply_declared_schema(cursor: sqlite3.Cursor, home: Path) -> None:
     backfill_messages_timestamp_stat1(cursor)
     _reconcile_columns(cursor, home)
     create_state_meta_value_indexes(cursor)
+    backfill_sessions_list_indexes_stat1(cursor, create_indexes=True)
 
 
 def reconcile_state_schema(conn: sqlite3.Connection, home: Path) -> None:
