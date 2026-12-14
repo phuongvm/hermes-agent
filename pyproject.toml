@@ -724,8 +724,9 @@ override-dependencies = [
 # advisory floors must be explicit constraints, not just a bump in uv.lock:
 # multidict 6.9.1 fixes GHSA-54p9-h82j-f925 / PYSEC-2026-4244;
 # opentelemetry-api 1.45.1 fixes GHSA-xcq7-p3pf-p88h;
-# filelock (via torch/huggingface-hub/virtualenv) 4.2.1 fixes GHSA-v4x8-3wr5-3wq8,
-# GHSA-567q-5qvw-pf92 and GHSA-9vhv-jxww-xfm5;
+# filelock (via torch/huggingface-hub/virtualenv) 4.3.0 fixes GHSA-22wc-j8c9-7gxg,
+# GHSA-c7vg-7rqj-fjhq, GHSA-cx2x-xp53-fq3w, GHSA-fmp2-7mgr-gp5h, GHSA-jcf5-mpj4-xfg8
+# and the 4.2.6 soft/strict lock advisory batch;
 # msgpack (via fal-client) 1.2.3 fixes GHSA-j586-36cw-2gc2 (HIGH, C-extension
 # memory leak) and tornado (via python-telegram-bot[webhooks]) 6.6 fixes
 # GHSA-pcg2-g6cj-q92c / GHSA-r4j5-9xpp-3985 / GHSA-pw9p-v7r6-gx4p. The committed
@@ -737,7 +738,7 @@ constraint-dependencies = [
   "oauthlib>=4.0.1,<5",
   "multidict>=6.9.1,<7",
   "opentelemetry-api>=1.45.1,<2",
-  "filelock>=4.2.1,<5",
+  "filelock>=4.3.0,<5",
   "msgpack>=1.2.3,<2",
   "tornado>=6.6,<7",
   "pyasn1>=0.6.5,<0.8",
@@ -756,7 +757,7 @@ constraint-dependencies = [
 # `honcho-ai` is temporarily bounded to a fixed UTC cutoff right after 2.11.0's
 # upload (2026-12-04T16:43:44Z); remove once 2.11.0 clears the 3-day window (after 2026-12-07).
 exclude-newer = "3 days"
-exclude-newer-package = { certifi = false, "honcho-ai" = "2026-12-04T17:00:00Z", oauthlib = false, ty = "2026-12-03T12:00:00Z" }
+exclude-newer-package = { certifi = false, "honcho-ai" = "2026-12-04T17:00:00Z", ty = "2026-12-03T12:00:00Z" }
 
 [tool.setuptools]
 # Root single-file modules are derived by setup.py at build time from the
