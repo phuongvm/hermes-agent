@@ -159,6 +159,7 @@ import { PluginInstallModal } from '../settings/plugin-install-modal'
 import { useTitlebarClusterCounts } from '../shell/band-tools'
 import { useOverlayRouting } from '../shell/hooks/use-overlay-routing'
 import { useWindowControlsOverlayWidth } from '../shell/hooks/use-window-controls-overlay-width'
+import { useSessionHistoryReplay } from '../shell/session-history'
 import {
   bandEndsAtWindow,
   TITLEBAR_CHROME_CHANGED_EVENT,
@@ -460,7 +461,6 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   const gatewayState = useStore($gatewayState)
   const activeSessionId = useStore($activeSessionId)
   const currentCwd = useStore($currentCwd)
-
   useRouteRequestNavigation(navigate)
   useRecoveryRequestToasts()
   useEffect(() => preloadRailPagesInRedesign(), [])
@@ -500,6 +500,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   useEffect(() => {
     syncWorkspaceRoute(location.pathname)
   }, [location.pathname])
+  useSessionHistoryReplay(navigate)
 
   const {
     agentsOpen,
