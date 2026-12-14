@@ -1,7 +1,116 @@
 """Runtime-bound API storage selection; borrowed stores are never adapter-owned. Without a runtime the adapter caches
 one storage interface handle per profile home and closes it. An authority's handle for the API and webhook doors:
 :func:`authority_store`."""
+import asyncio
 import contextlib
+import hashlib
+import json
+import sqlite3
+import threading
+import time
+from collections import OrderedDict
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Callable, Optional
+from weakref import WeakKeyDictionary
+
+from aiohttp import web
+
+from hermes_cli.sqlite_safe_read import connect_tracked
+from storage_errors import is_sqlite_lock_error
+
+_API_SESSIONS_TTL_S = 2.0
+_API_SESSIONS_CACHE_MAX = 128
+_API_FP_MEMO_MAX = 256
+
+_api_sessions_lock = threading.Lock()
+_api_sessions_gen = 0
+_api_sessions_cache: OrderedDict[tuple[Any, ...], tuple[bytes, str, float, int]] = OrderedDict()
+_api_in_flight: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[Any, ...], asyncio.Task[tuple[bytes, str]]]
+] = WeakKeyDictionary()
+
+_api_fp_lock = threading.Lock()
+_api_fp_gen = 0
+_api_fp_memo: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
+
+
+def invalidate_api_sessions_cache() -> None:
+    """Invalidate cached ``GET /api/sessions`` snapshots and revision fingerprints."""
+    global _api_sessions_gen, _api_fp_gen
+    with _api_sessions_lock:
+        _api_sessions_gen += 1
+        _api_sessions_cache.clear()
+    with _api_fp_lock:
+        _api_fp_gen += 1
+        _api_fp_memo.clear()
+
+
+def _stat_fp(path: Path) -> Optional[tuple[int, int, int, int, int]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _raw_db_fp(db_path: Path) -> tuple[Any, Any]:
+    wal_fp = _stat_fp(Path(f"{db_path}-wal"))
+    if wal_fp is not None and wal_fp[2] == 0:
+        wal_fp = None
+    return (_stat_fp(db_path), wal_fp)
+
+
+def _probe_api_db_revision(db_path: Path, raw_fp: tuple[Any, Any]) -> tuple[bool, Any]:
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    try:
+        with closing(connect_tracked(uri, tracking_path=db_path, uri=True, timeout=0.2)) as conn:
+            has_trigger = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+                "AND name = 'sessions_list_revision_update' LIMIT 1"
+            ).fetchone()
+            has_meta = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state_meta' LIMIT 1"
+            ).fetchone()
+            if has_trigger is None or has_meta is None:
+                return True, raw_fp
+            row = conn.execute(
+                "SELECT value FROM state_meta WHERE key = 'sessions_list_revision' LIMIT 1"
+            ).fetchone()
+            val = int(row[0]) if (row is not None and row[0] is not None) else 0
+            return True, (raw_fp[0][0], raw_fp[0][1], "rev", val)
+    except sqlite3.OperationalError as exc:
+        return (not is_sqlite_lock_error(exc)), raw_fp
+    except (sqlite3.Error, OSError, ValueError, TypeError, RuntimeError):
+        return True, raw_fp
+
+
+def _resolve_api_store_fp(store: Any) -> tuple[str, Any]:
+    from persistence_assembly import store_location
+
+    scope = getattr(store, "scope", None)
+    db_path = store_location(scope) if scope is not None else None
+    if db_path is None:
+        return f"mem:{id(store)}", None
+    raw_fp = _raw_db_fp(db_path)
+    if raw_fp[0] is None or raw_fp[0][2] == 0:
+        return str(db_path), raw_fp
+    key = str(db_path)
+    with _api_fp_lock:
+        start_gen = _api_fp_gen
+        cached = _api_fp_memo.get(key)
+        if cached is not None and cached[0] == raw_fp:
+            _api_fp_memo.move_to_end(key)
+            return key, cached[1]
+    should_memoize, state_fp = _probe_api_db_revision(db_path, raw_fp)
+    if should_memoize:
+        with _api_fp_lock:
+            if _api_fp_gen == start_gen:
+                _api_fp_memo[key] = (raw_fp, state_fp)
+                _api_fp_memo.move_to_end(key)
+                while len(_api_fp_memo) > _API_FP_MEMO_MAX:
+                    _api_fp_memo.popitem(last=False)
+    return key, state_fp
 
 
 def selected_session_db(adapter, home):
@@ -62,11 +171,13 @@ def delete_session(store, session_id, sessions_dir) -> bool:
     removed = store.sessions.delete(session_id, refuse_guarded=True, media_root=str(native_inputs_root()))
     after_sessions_removed(store, store.scope.profile_dir, removed, reason="delete", primary=session_id,
                            sessions_dir=sessions_dir)
+    invalidate_api_sessions_cache()
     return bool(removed)
 
 
 def close_cached_stores(adapter) -> None:
     """Close the storage interface handles ``adapter``'s profile cache holds."""
+    invalidate_api_sessions_cache()
     with adapter._session_db_cache_lock:
         adapter._session_db_cache_closed = True
         handles = list(adapter._home_stores.values())
@@ -179,4 +290,149 @@ async def read_session_single_message_response(adapter, request, *, error_respon
         "session_id": resolved_id,
         "data": adapter._message_response(row.as_wire_row()),
     })
+
+
+def _encode_sessions_list_payload(adapter, sessions: list[dict[str, Any]], *, limit: int, offset: int) -> tuple[bytes, str]:
+    windowed = sum(1 for s in sessions if not s.get("pinned"))
+    payload = {
+        "object": "list",
+        "data": [adapter._session_response(s) for s in sessions],
+        "limit": limit,
+        "offset": offset,
+        "has_more": windowed >= limit,
+    }
+    body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(body).hexdigest()}"'
+    return body, etag
+
+
+def _conditional_api_list_response(request: web.Request, body: bytes, etag: str) -> web.Response:
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    inm = request.headers.get("If-None-Match")
+    if inm:
+        if inm.strip() == "*" or any(tok.strip().removeprefix("W/") == etag for tok in inm.split(",")):
+            return web.Response(status=304, headers=headers)
+    return web.Response(body=body, content_type="application/json", headers=headers)
+
+
+async def _get_or_compute_api_sessions(
+    key: tuple[Any, ...], compute: Callable[[], Any]
+) -> tuple[bytes, str]:
+    now = time.monotonic()
+    with _api_sessions_lock:
+        entry = _api_sessions_cache.get(key)
+        if entry is not None:
+            body, etag, ts, gen = entry
+            if gen == _api_sessions_gen and (now - ts) <= _API_SESSIONS_TTL_S:
+                _api_sessions_cache.move_to_end(key)
+                return body, etag
+            _api_sessions_cache.pop(key, None)
+        start_gen = _api_sessions_gen
+
+    loop = asyncio.get_running_loop()
+    loop_map = _api_in_flight.setdefault(loop, {})
+    existing = loop_map.get(key)
+    if existing is not None and not existing.done():
+        return await asyncio.shield(existing)
+
+    async def _worker() -> tuple[bytes, str]:
+        try:
+            body, etag = await compute()
+            with _api_sessions_lock:
+                if _api_sessions_gen == start_gen:
+                    _api_sessions_cache[key] = (body, etag, time.monotonic(), start_gen)
+                    _api_sessions_cache.move_to_end(key)
+                    while len(_api_sessions_cache) > _API_SESSIONS_CACHE_MAX:
+                        _api_sessions_cache.popitem(last=False)
+            return body, etag
+        finally:
+            if loop_map.get(key) is task:
+                loop_map.pop(key, None)
+
+    task = loop.create_task(_worker())
+    loop_map[key] = task
+    task.add_done_callback(lambda d: None if d.cancelled() else d.exception())
+    return await asyncio.shield(task)
+
+
+async def _list_title_filtered_sessions(
+    adapter, store, *, limit: int, offset: int, source: Optional[str],
+    include_children: bool, title_filter: str, include_hidden: bool,
+    session_row, reset_title_owner, drain_gate,
+) -> list[dict[str, Any]]:
+    from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+
+    async def _list() -> list[dict[str, Any]]:
+        entries = await store.aio.sessions.list_sessions(
+            SessionQuery(
+                sources=(source,) if source else None,
+                include_children=include_children,
+                order=SessionOrder.LAST_ACTIVE,
+                include_pinned=True,
+                search_text=title_filter,
+                include_hidden=include_hidden,
+            ),
+            SessionWindow(limit=limit, offset=offset),
+        )
+        matched = [e for e in entries if (e.session.title or "").strip() == title_filter]
+        return [session_row(e.session, e) for e in matched]
+
+    sessions = await _list() or (await reset_title_owner(store, title_filter, include_hidden, source))
+    if not sessions:
+        with contextlib.suppress(Exception):
+            from bots.roster_probe import BOT_CHAT_TITLE
+
+            def _resurrect() -> bool:
+                stale = store.sessions.get_by_title(title_filter)
+                return bool(stale and stale.archived and store.sessions.unarchive_recoverable(stale.session_id))
+
+            if title_filter == BOT_CHAT_TITLE and await drain_gate(adapter).to_thread(_resurrect):
+                invalidate_api_sessions_cache()
+                sessions = await _list()
+    return sessions
+
+
+async def list_sessions_response(
+    adapter, request: web.Request, *, coerce_bool, session_row, reset_title_owner, drain_gate,
+) -> web.Response:
+    """Handle ``GET /api/sessions`` with async singleflight + 2.0s revision-fenced TTL cache and ETag 304."""
+    from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+
+    store = adapter._store_beside(await adapter._ensure_store_async())
+    if store is None:
+        return adapter._session_db_unavailable()
+    limit = adapter._parse_nonnegative_int(request.query.get("limit"), default=50, maximum=200)
+    offset = adapter._parse_nonnegative_int(request.query.get("offset"), default=0, maximum=1_000_000)
+    source = request.query.get("source") or None
+    include_children = coerce_bool(request.query.get("include_children"), default=False)
+    title_filter = (request.query.get("title") or "").strip() or None
+    if title_filter is not None:
+        include_hidden = coerce_bool(request.query.get("include_hidden"), default=False)
+        sessions = await _list_title_filtered_sessions(
+            adapter, store, limit=limit, offset=offset, source=source,
+            include_children=include_children, title_filter=title_filter,
+            include_hidden=include_hidden, session_row=session_row,
+            reset_title_owner=reset_title_owner, drain_gate=drain_gate,
+        )
+        body, etag = _encode_sessions_list_payload(adapter, sessions, limit=limit, offset=offset)
+        return _conditional_api_list_response(request, body, etag)
+
+    db_key, state_db_revision_fp = await asyncio.to_thread(_resolve_api_store_fp, store)
+    cache_key = (db_key, state_db_revision_fp, limit, offset, source, include_children)
+
+    async def _compute_unfiltered() -> tuple[bytes, str]:
+        entries = await store.aio.sessions.list_sessions(
+            SessionQuery(
+                sources=(source,) if source else None,
+                include_children=include_children,
+                order=SessionOrder.LAST_ACTIVE,
+                include_pinned=True,
+            ),
+            SessionWindow(limit=limit, offset=offset),
+        )
+        rows = [session_row(e.session, e) for e in entries]
+        return _encode_sessions_list_payload(adapter, rows, limit=limit, offset=offset)
+
+    body, etag = await _get_or_compute_api_sessions(cache_key, _compute_unfiltered)
+    return _conditional_api_list_response(request, body, etag)
 

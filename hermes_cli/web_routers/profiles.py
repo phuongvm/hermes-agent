@@ -46,6 +46,12 @@ from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name,
 )
 from hermes_cli.web_server_sessions import _open_session_db_at_path, _session_rows
+from hermes_cli.web_routers._session_list_cache import (
+    _sidebar_state_db_fingerprint,
+    clear_session_list_caches,
+    profile_pr_cache_lookup,
+    profile_pr_cache_store,
+)
 from gateway.session_persistence import owner_rule
 from persistence import AuthorityRefusal, SessionId, StorageState
 from persistence.conversation.sessions import SessionCountQuery, SessionQuery, SessionWindow
@@ -301,7 +307,7 @@ def _sidebar_targets_fingerprint(
         home_path = Path(home)
         scope = profile_scope(home=home_path)
         db_path = store_location(scope)
-        db_fp = (str(db_path), _sidebar_db_fingerprint(db_path)) if db_path is not None else None
+        db_fp = (str(db_path), _sidebar_state_db_fingerprint(db_path)) if db_path is not None else None
         projects_fp = _sidebar_db_fingerprint(home_path / "projects.db") if include_projects_db else None
         storage_fp = storage_health(scope).storage_state().value if include_storage_state else None
         entries.append((
@@ -328,6 +334,8 @@ def _sidebar_projects_tree_fingerprint(arguments: dict[str, Any]) -> tuple[Any, 
 
 
 def _sidebar_profile_cache_get(key):
+    if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+        return None
     with _SIDEBAR_PROFILE_CACHE_LOCK:
         value = _SIDEBAR_PROFILE_CACHE.get(key)
         if value is None:
@@ -337,6 +345,8 @@ def _sidebar_profile_cache_get(key):
 
 
 def _sidebar_profile_cache_put(key, value):
+    if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+        return
     db_path, fingerprint = key[:2]
     snapshot = copy.deepcopy(value)
     with _SIDEBAR_PROFILE_CACHE_LOCK:
@@ -352,6 +362,7 @@ def _sidebar_profile_cache_put(key, value):
 
 
 def _sidebar_profile_cache_clear():
+    clear_session_list_caches()
     with _SIDEBAR_PROFILE_CACHE_LOCK:
         _SIDEBAR_PROFILE_CACHE.clear()
 
@@ -780,6 +791,14 @@ def get_profiles_sessions(
         ("active_before", resolved_active_before),
         ("max_messages", resolved_max_messages),
         ("exclude_pinned", bool(exclude_pinned)),
+        (
+            "targets_fp",
+            _sidebar_targets_fingerprint(
+                "profiles_sessions_fp", normalized_profile, include_storage_state=True
+            )
+            if _SIDEBAR_CACHE_TTL_SECONDS > 0
+            else None,
+        ),
     )
     key = _sessions_swr_scope_key(bound_args)
     body = _PROFILES_SESSIONS_SWR_CACHE.get_or_compute(
@@ -893,7 +912,7 @@ def _sidebar_sessions_payload(
         if not db_path.exists():
             continue
         recents_subagents = subagent_listing_scope(home, exclude_sources=recents_exclude_list or None)
-        profile_cache_key = (str(db_path), _sidebar_db_fingerprint(db_path), cap["recents"],
+        profile_cache_key = (str(db_path), _sidebar_state_db_fingerprint(db_path), cap["recents"],
                              tuple(recents_exclude_list), cap["cron"], cap["messaging"],
                              tuple(messaging_exclude_list), recents_subagents[0])
         slices = _sidebar_profile_cache_get(profile_cache_key)
@@ -1144,16 +1163,38 @@ def post_profiles_sessions_pull_requests(body: SessionPrScanBody, profile: Optio
         return {"pull_requests": {}, "scanned": []}
 
     found: dict[str, dict[str, Any]] = {}
-
-    def _read(store):
-        for pr in store.messages.find_pr_url_hits(wanted):
-            parsed = _pr_url_from_tool_output(pr.content)
-            if parsed:
-                # Oldest-first, so a later `gh pr create` (the replacement PR) wins.
-                found[pr.session_id] = {"number": parsed[0], "url": parsed[1]}
+    use_cache = _SIDEBAR_CACHE_TTL_SECONDS > 0
 
     for name, home in _scoped_profile_targets("POST /api/profiles/sessions/pull-requests", profile):
+        db_path = _profile_state_db(home)
+        if db_path is None or not db_path.exists():
+            continue
+        state_fp = _sidebar_state_db_fingerprint(db_path) if use_cache else None
+        if use_cache:
+            cached_hits, missing_ids, start_gen = profile_pr_cache_lookup(db_path, state_fp, wanted)
+            found.update(cached_hits)
+            if not missing_ids:
+                continue
+        else:
+            missing_ids, start_gen = wanted, 0
+
+        profile_found: dict[str, dict[str, Any]] = {}
+        scan_ok = False
+
+        def _read(store, ids_to_scan=missing_ids):
+            nonlocal scan_ok
+            for pr in store.messages.find_pr_url_hits(ids_to_scan):
+                parsed = _pr_url_from_tool_output(pr.content)
+                if parsed:
+                    # Oldest-first, so a later `gh pr create` (the replacement PR) wins.
+                    profile_found[pr.session_id] = {"number": parsed[0], "url": parsed[1]}
+            scan_ok = True
+
         _read_profile_db(name, home, None, _read)
+        if scan_ok:
+            found.update(profile_found)
+            if use_cache:
+                profile_pr_cache_store(db_path, state_fp, start_gen, missing_ids, profile_found)
 
     # ``scanned``: every id looked at, so the caller can remember "nothing there".
     return {"pull_requests": found, "scanned": wanted}

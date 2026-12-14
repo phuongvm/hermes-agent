@@ -588,6 +588,33 @@ _SESSIONS_LIST_PARTIAL_INDEX_DDL = (
         "    WHERE archived = 0 AND hidden = 0",
     ),
     (
+        "idx_sessions_unarchived_source",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_unarchived_source\n"
+        "    ON sessions(source)\n"
+        "    WHERE archived = 0",
+    ),
+    # Created AFTER idx_sessions_unarchived_source so it precedes it in SQLite's LIFO pTab->pIndex
+    # chain and wins equal-cost 1-column tie-breaks when both archived=0 and hidden=0 hold.
+    (
+        "idx_sessions_visible_source",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_visible_source\n"
+        "    ON sessions(source)\n"
+        "    WHERE archived = 0 AND hidden = 0",
+    ),
+    (
+        "idx_sessions_visible_source_started",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_visible_source_started\n"
+        "    ON sessions(source, started_at DESC)\n"
+        "    WHERE archived = 0 AND hidden = 0",
+    ),
+    (
+        "idx_sessions_unarchived_usage",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_unarchived_usage\n"
+        "    ON sessions(parent_session_id, message_count, input_tokens, output_tokens,"
+        " actual_cost_usd, estimated_cost_usd)\n"
+        "    WHERE COALESCE(archived, 0) = 0",
+    ),
+    (
         "idx_sessions_pinned_started",
         "CREATE INDEX IF NOT EXISTS idx_sessions_pinned_started\n"
         "    ON sessions(started_at DESC)\n"

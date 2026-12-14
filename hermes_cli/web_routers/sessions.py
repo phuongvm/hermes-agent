@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -26,8 +27,11 @@ from fastapi.responses import StreamingResponse
 
 from tui_gateway import git_probe
 
+from hermes_cli.isolated_scope import isolated_launch_profile
 from hermes_cli.session_listing import subagent_listing_scope
+from hermes_cli.swr_cache import SingleflightSWRCache
 from hermes_cli.web_deps import late
+from hermes_cli.web_routers._session_list_cache import _sidebar_state_db_fingerprint
 from hermes_cli.web_server_gateway import _strip_session_list_rows
 from hermes_cli.web_server_sessions import _listing_filters, _session_latest_descendant, _session_rows
 from hermes_cli.web_models import (
@@ -285,6 +289,83 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
             raise
 
 
+_GET_SESSIONS_CACHE_TTL_S = 2.0
+_GET_SESSIONS_COLD_TIMEOUT_S = 10.0
+_GET_SESSIONS_CACHE_LOCK = threading.Lock()
+_GET_SESSIONS_SWR_CACHE: Optional[SingleflightSWRCache[dict]] = None
+
+
+def _get_sessions_swr_cache() -> SingleflightSWRCache[dict]:
+    global _GET_SESSIONS_SWR_CACHE
+    with _GET_SESSIONS_CACHE_LOCK:
+        if _GET_SESSIONS_SWR_CACHE is None:
+            from hermes_cli.web_routers.profiles import _register_sessions_swr_cache
+
+            _GET_SESSIONS_SWR_CACHE = _register_sessions_swr_cache(
+                SingleflightSWRCache(
+                    name="get_sessions",
+                    ttl_s=_GET_SESSIONS_CACHE_TTL_S,
+                    cold_timeout_s=_GET_SESSIONS_COLD_TIMEOUT_S,
+                    swr_soft_deadline_s=_GET_SESSIONS_CACHE_TTL_S,
+                    max_stale_s=_GET_SESSIONS_CACHE_TTL_S,
+                    max_entries=64,
+                    max_workers=2,
+                )
+            )
+        return _GET_SESSIONS_SWR_CACHE
+
+
+def _invalidate_sessions_caches() -> None:
+    from hermes_cli.web_routers.profiles import invalidate_profiles_sessions_caches
+
+    invalidate_profiles_sessions_caches()
+
+
+def _compute_get_sessions_payload(
+    *,
+    profile: Optional[str],
+    row_profile: str,
+    home: Path,
+    limit: int,
+    offset: int,
+    order_by_last_active: bool,
+    full: bool,
+    scope: dict,
+) -> dict:
+    store = _open_session_db_for_profile(profile, read_only=True)
+    try:
+        sessions = _session_rows(
+            store,
+            limit=limit,
+            offset=offset,
+            order_by_last_active=order_by_last_active,
+            compact_rows=not full,
+            include_pinned=True,
+            **scope,
+        )
+        total = store.sessions.count_sessions(
+            SessionCountQuery(**_listing_filters(**scope), exclude_children=True)
+        )
+        now = time.time()
+        for s in sessions:
+            s["is_active"] = _is_active(s, now)
+            s["profile"] = row_profile
+            s["is_default_profile"] = row_profile == "default"
+            s["archived"] = bool(s.get("archived"))
+            s["pinned"] = bool(s.get("pinned"))
+        if not full:
+            _strip_session_list_rows(sessions)
+        health = storage_health(profile_scope(home=home))
+        storage = (
+            {row_profile: StorageState.CORRUPT.value}
+            if health.storage_state() is StorageState.CORRUPT
+            else {}
+        )
+        return {"sessions": sessions, "total": total, "limit": limit, "offset": offset, "storage": storage}
+    finally:
+        store.close()
+
+
 # ``le=100`` on limit: an unbounded limit lets one request drag every session
 # row (plus correlated-subquery preview work) out of SQLite in a single hit.
 @list_router.get("/api/sessions")
@@ -305,57 +386,59 @@ def get_sessions(
             status_code=400, detail="archived must be one of: exclude, only, include")
     if order not in ("created", "recent"):
         raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+    resolved_limit = int(limit.default if hasattr(limit, "default") and not isinstance(limit, int) else limit)
+    resolved_offset = int(offset.default if hasattr(offset, "default") and not isinstance(offset, int) else offset)
     profile_name = _cron_profile_home(profile)[0] if profile else None
     try:
-        store = _open_session_db_for_profile(profile, read_only=True)
-        try:
-            home = _session_db_path_for_profile(profile).parent
-            min_message_count = max(0, min_messages)
-            archived_only = archived == "only"
-            include_archived = archived == "include"
-            # Source scoping: the desktop splits recents (exclude=cron) from
-            # the cron-jobs section (source=cron) into two independent lists.
-            source_list = _csv(sources)
-            include_subagents, exclude_list = subagent_listing_scope(
-                home, source=source or None, sources=source_list or None,
-                exclude_sources=_csv(exclude_sources) or None)
-            scope = dict(
-                source=source or None, sources=source_list or None,
-                exclude_sources=exclude_list or None, cwd_prefix=(cwd_prefix or None),
-                min_message_count=min_message_count, include_archived=include_archived,
-                archived_only=archived_only, include_subagents=include_subagents)
-            sessions = _session_rows(
-                store,
-                limit=limit,
-                offset=offset,
+        db_path = _session_db_path_for_profile(profile)
+        home = db_path.parent
+        min_message_count = max(0, int(min_messages))
+        source_list = _csv(sources)
+        raw_exclude = _csv(exclude_sources)
+        include_subagents, exclude_list = subagent_listing_scope(
+            home, source=source or None, sources=source_list or None,
+            exclude_sources=raw_exclude or None)
+        scope = dict(
+            source=source or None, sources=source_list or None,
+            exclude_sources=exclude_list or None, cwd_prefix=(cwd_prefix or None),
+            min_message_count=min_message_count, include_archived=archived == "include",
+            archived_only=archived == "only", include_subagents=include_subagents)
+        row_profile = profile_name or _cron_default_profile()
+        storage_state = storage_health(profile_scope(home=home)).storage_state().value
+        subagent_scope = (include_subagents, tuple(exclude_list or ()))
+        query_params = (
+            resolved_limit, resolved_offset, min_message_count, archived, order,
+            source or None, tuple(source_list), tuple(raw_exclude),
+            cwd_prefix or None, bool(full), row_profile,
+        )
+        cache_key = (
+            str(db_path),
+            isolated_launch_profile(),
+            _sidebar_state_db_fingerprint(db_path),
+            storage_state,
+            subagent_scope,
+            query_params,
+        )
+        payload = _get_sessions_swr_cache().get_or_compute(
+            cache_key,
+            lambda _cancel: _compute_get_sessions_payload(
+                profile=profile,
+                row_profile=row_profile,
+                home=home,
+                limit=resolved_limit,
+                offset=resolved_offset,
                 order_by_last_active=order == "recent",
-                # Skip the system_prompt blob inside SQLite too (pairs with
-                # _strip_session_list_rows below).
-                compact_rows=not full,
-                include_pinned=True,
-                **scope)
-            total = store.sessions.count_sessions(SessionCountQuery(**_listing_filters(**scope), exclude_children=True))
-            now = time.time()
-            row_profile = profile_name or _cron_default_profile()
-            for s in sessions:
-                s["is_active"] = _is_active(s, now)
-                s["profile"] = row_profile
-                s["is_default_profile"] = row_profile == "default"
-                # SQLite stores the flags as 0/1; expose real JSON booleans.
-                s["archived"] = bool(s.get("archived"))
-                s["pinned"] = bool(s.get("pinned"))
-            if not full:
-                _strip_session_list_rows(sessions)
-            # ``storage`` tells an empty page apart from an unreadable store (#72046); same
-            # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
-            health = storage_health(profile_scope(home=home))
-            storage = {row_profile: StorageState.CORRUPT.value} if health.storage_state() is StorageState.CORRUPT else {}
-            return _conditional_list_response(
-                request,
-                {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
-                 "storage": storage})
-        finally:
-            store.close()
+                full=bool(full),
+                scope=scope,
+            ),
+            ttl_s=_GET_SESSIONS_CACHE_TTL_S,
+            max_stale_s=_GET_SESSIONS_CACHE_TTL_S,
+            cold_timeout_s=_GET_SESSIONS_COLD_TIMEOUT_S,
+            cold_timeout_error=lambda: HTTPException(
+                status_code=504, detail="GET /api/sessions timed out"
+            ),
+        )
+        return _conditional_list_response(request, payload)
     except HTTPException:
         raise
     except StoreReplaced as exc:
@@ -618,7 +701,10 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
 
     # skipped: rows a live turn/compression still owns; the UI must keep them listed
     ids = [sid for sid in body.ids or () if isinstance(sid, str) and sid]
-    via_owner, result = await _write_or_hand_to_owner(profile, _delete, {"ids": ids})
+    try:
+        via_owner, result = await _write_or_hand_to_owner(profile, _delete, {"ids": ids})
+    finally:
+        _invalidate_sessions_caches()
     deleted, skipped = (result["deleted"], result.get("skipped_ids") or []) if via_owner else result
     return {"ok": True, "deleted": deleted, "skipped_active": skipped}
 
@@ -637,9 +723,12 @@ async def import_sessions_endpoint(request: Request):
 
     from hermes_cli.web_server_sessions import _mutate_session_request
     anchor = body.sessions[0].get('id', '') if body.sessions else ''
-    return await _mutate_session_request(request, body.profile, anchor,
-        request_id=body.request_id, expected_revision=body.expected_revision,
-        operation='import', payload={'sessions': body.sessions})
+    try:
+        return await _mutate_session_request(request, body.profile, anchor,
+            request_id=body.request_id, expected_revision=body.expected_revision,
+            operation='import', payload={'sessions': body.sessions})
+    finally:
+        _invalidate_sessions_caches()
 
 
 @manage_router.get("/api/sessions/empty/count")
@@ -672,7 +761,10 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
                                sessions_dir=_session_files_dir(profile))
         return len(removed)
 
-    via_owner, deleted = await _write_or_hand_to_owner(profile, _delete_empty, {"empty": True})
+    try:
+        via_owner, deleted = await _write_or_hand_to_owner(profile, _delete_empty, {"empty": True})
+    finally:
+        _invalidate_sessions_caches()
     return {"ok": True, "deleted": deleted["deleted"] if via_owner else deleted}
 
 
@@ -1154,29 +1246,32 @@ async def delete_session_endpoint(session_id: str, request: Request, profile: Op
     from hermes_cli.web_server_sessions import _mutate_session_request
     from session_retention import remove_session_files
     try:
-        result = await _mutate_session_request(request, profile, session_id,
-            request_id=request_id, expected_revision=expected_revision,
-            expected_generation=expected_generation, operation='delete',
-            payload={'keep_pinned': True} if keep_pinned else {})
-    except HTTPException as exc:
-        # Already-absent is an idempotent success: the desktop optimistically removes the row
-        # and RESTORES it on any error, so a 404 resurrected ghost rows (a row deleted by
-        # another client between the sidebar snapshot and this DELETE). An exact retry of the
-        # caller's own committed request never reaches here: mutate_session checks the receipt
-        # before resolving the id, so it replays that receipt (or 409s on a changed digest).
-        # The authority also answers ``not_found`` for an EXISTING cold row it cannot restore
-        # (e.g. an API-server row without its binding); that row was not deleted, so only a
-        # genuinely absent id is the idempotent success.
-        if exc.status_code == 404 and exc.detail == 'not_found' and await asyncio.to_thread(
-                _with_db, profile, lambda store: store.sessions.get(session_id) is None, read_only=True):
-            return {"ok": True, "already_absent": True}
-        raise
-    # The canonical delete retires rows only: scrub each deleted session's on-disk artifacts
-    # (secret-bearing ``session_<id>.json`` snapshots, ``request_dump_<id>_*.json``) as the CLI
-    # delete path does (#60207). Idempotent, so an exact retry of the receipt repeats it safely.
-    sessions_dir = _session_files_dir(profile)
-    await asyncio.to_thread(remove_session_files, sessions_dir, [str(sid) for sid in result.get('deleted_ids') or ()])
-    return result
+        try:
+            result = await _mutate_session_request(request, profile, session_id,
+                request_id=request_id, expected_revision=expected_revision,
+                expected_generation=expected_generation, operation='delete',
+                payload={'keep_pinned': True} if keep_pinned else {})
+        except HTTPException as exc:
+            # Already-absent is an idempotent success: the desktop optimistically removes the row
+            # and RESTORES it on any error, so a 404 resurrected ghost rows (a row deleted by
+            # another client between the sidebar snapshot and this DELETE). An exact retry of the
+            # caller's own committed request never reaches here: mutate_session checks the receipt
+            # before resolving the id, so it replays that receipt (or 409s on a changed digest).
+            # The authority also answers ``not_found`` for an EXISTING cold row it cannot restore
+            # (e.g. an API-server row without its binding); that row was not deleted, so only a
+            # genuinely absent id is the idempotent success.
+            if exc.status_code == 404 and exc.detail == 'not_found' and await asyncio.to_thread(
+                    _with_db, profile, lambda store: store.sessions.get(session_id) is None, read_only=True):
+                return {"ok": True, "already_absent": True}
+            raise
+        # The canonical delete retires rows only: scrub each deleted session's on-disk artifacts
+        # (secret-bearing ``session_<id>.json`` snapshots, ``request_dump_<id>_*.json``) as the CLI
+        # delete path does (#60207). Idempotent, so an exact retry of the receipt repeats it safely.
+        sessions_dir = _session_files_dir(profile)
+        await asyncio.to_thread(remove_session_files, sessions_dir, [str(sid) for sid in result.get('deleted_ids') or ()])
+        return result
+    finally:
+        _invalidate_sessions_caches()
 
 
 def _owner_store_for(request: Request, profile: Optional[str]):
@@ -1225,6 +1320,7 @@ async def backfill_session_owner_profiles(body: SessionOwnerBackfill, request: R
             stamped = await _backfill_owners_via_gateway_owner(body.profile, _offline_backfill)
 
     if stamped:
+        _invalidate_sessions_caches()
         _log.info(
             "owner-backfill: stamped %d legacy NULL-profile session row(s) with profile %r",
             stamped, stamp)
@@ -1241,9 +1337,12 @@ async def rename_session_endpoint(session_id: str, body: SessionRename, request:
         if body.project_membership is None:
             raise HTTPException(status_code=400, detail='invalid_params')
         payload['project_membership'] = body.project_membership.model_dump(exclude_none=True)
-    return await _mutate_session_request(request, body.profile, session_id,
-        request_id=body.request_id, expected_revision=body.expected_revision,
-        expected_generation=body.expected_generation, operation='sidebar', payload=payload)
+    try:
+        return await _mutate_session_request(request, body.profile, session_id,
+            request_id=body.request_id, expected_revision=body.expected_revision,
+            expected_generation=body.expected_generation, operation='sidebar', payload=payload)
+    finally:
+        _invalidate_sessions_caches()
 
 
 def _compact_json(obj) -> str:
@@ -1300,7 +1399,10 @@ async def prune_sessions_endpoint(body: SessionPrune):
     filters = {"older_than_days": older_than,
                **{key: value for key, value in (("source", source), *fields.items()) if value is not None}}
     from hermes_cli.web_server_sessions import _maintain_via_gateway_owner
-    via_owner, result = await _maintain_via_gateway_owner(body.profile, {"filters": filters}, _prune_sessions, body)
+    try:
+        via_owner, result = await _maintain_via_gateway_owner(body.profile, {"filters": filters}, _prune_sessions, body)
+    finally:
+        _invalidate_sessions_caches()
     if not via_owner:
         return result
 

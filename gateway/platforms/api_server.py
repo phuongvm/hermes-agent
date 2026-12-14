@@ -2516,56 +2516,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     @_require_auth
     async def _handle_list_sessions(self, request: web.Request) -> web.Response:
         """GET /api/sessions — list persisted Hermes sessions."""
-        store = self._store_beside(await self._ensure_store_async())
-        if store is None:
-            return self._session_db_unavailable()
-        limit = self._parse_nonnegative_int(request.query.get("limit"), default=50, maximum=200)
-        offset = self._parse_nonnegative_int(request.query.get("offset"), default=0, maximum=1_000_000)
-        source = request.query.get("source") or None
-        include_children = _coerce_request_bool(request.query.get("include_children"), default=False)
-        # Exact-title lookup (`hermes peer dm` -> canonical "Bot Chat"). include_hidden is honored
-        # ONLY with a title filter: a blanket hidden listing stays off this client surface.
-        title_filter = (request.query.get("title") or "").strip() or None
-        include_hidden = bool(title_filter) and _coerce_request_bool(
-            request.query.get("include_hidden"), default=False)
-
-        async def _list() -> list:
-            # include_pinned back-fills pins past the recency window; search_query pushes the
-            # title needle into SQL (substring) so a hidden/old row is found, exact match below.
-            entries = await store.aio.sessions.list_sessions(SessionQuery(
-                sources=(source,) if source else None, include_children=include_children,
-                order=SessionOrder.LAST_ACTIVE, include_pinned=True, search_text=title_filter,
-                include_hidden=include_hidden), SessionWindow(limit=limit, offset=offset))
-            if title_filter:
-                entries = [e for e in entries if (e.session.title or "").strip() == title_filter]
-            return [_session_row(e.session, e) for e in entries]
-
-        sessions = await _list() or (await reset_local_title_owner(store, title_filter, include_hidden, source))
-        if title_filter and not sessions:
-            # A canonical Bot Chat auto-archived by the orphan reaper would make `hermes peer dm`
-            # mint transient sessions: resurrect and re-list; deliberate archives stay put.
-            try:
-                # Recoverable-archive resurrection (#92687): a canonical Bot Chat archived by the ws-orphan
-                # reaper / older agent cleanup is invisible to list_sessions_rich (include_archived=False),
-                # which would fail `hermes peer dm` resolution and mint transient sessions — same accident
-                # the tui_gateway lookups heal.
-                from bots.roster_probe import BOT_CHAT_TITLE
-
-                def _resurrect() -> bool:
-                    # Lookup + unarchive (a WRITE with the full write patience) as one worker-thread
-                    # hop: a contended lock parks this thread, never the event loop (#113772).
-                    stale = store.sessions.get_by_title(title_filter)
-                    return bool(stale and stale.archived and store.sessions.unarchive_recoverable(stale.session_id))
-
-                if title_filter == BOT_CHAT_TITLE and await _api_drain.drain_gate(self).to_thread(_resurrect):
-                    sessions = await _list()
-            except Exception:
-                pass  # resolution degrades to today's no-row behavior
-        # Back-filled pins arrive PAST the limit: counting them would report a page that doesn't exist.
-        windowed = sum(1 for s in sessions if not s.get("pinned"))
-        return web.json_response({
-            "object": "list", "data": [self._session_response(s) for s in sessions],
-            "limit": limit, "offset": offset, "has_more": windowed >= limit})
+        from gateway.platforms.api_server_store import list_sessions_response
+        return await list_sessions_response(
+            self, request, coerce_bool=_coerce_request_bool, session_row=_session_row,
+            reset_title_owner=reset_local_title_owner, drain_gate=_api_drain.drain_gate)
 
     @_require_auth
     async def _handle_create_session(self, request: web.Request) -> web.Response:
@@ -2575,7 +2529,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if err:
             return err
         from gateway.platforms.api_server_bot_chat import create_peer_bot_chat
+        from gateway.platforms.api_server_store import invalidate_api_sessions_cache
         if (bot_chat := await create_peer_bot_chat(self, body)) is not None:
+            invalidate_api_sessions_cache()
             return bot_chat  # the owner minted the canonical Bot Chat (#139370)
         store = self._store_beside(await self._ensure_store_async())
         if store is None:
@@ -2618,6 +2574,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 f"Session was deleted; its id cannot be reused: {session_id}", 409, code="session_deleted")
         except (TitleConflict, CanonicalTitleLocked) as exc:
             return _error_response(str(exc), 400, code="invalid_title")
+        invalidate_api_sessions_cache()
         return web.json_response({"object": "hermes.session", "session": self._session_response(session)}, status=201)
 
     @_require_auth
@@ -2669,6 +2626,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             await sessions.set_read(session_id, read=not body["unread"])
         if body.get("end_reason"):
             await sessions.end(session_id, str(body["end_reason"]))
+        from gateway.platforms.api_server_store import invalidate_api_sessions_cache
+        invalidate_api_sessions_cache()
         session = _session_row(updated) if (updated := await sessions.get(session_id)) is not None else session
         return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
 
@@ -2763,6 +2722,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             await sessions.set_title(fork_id, str(title))
         except ValueError as exc:
             return _error_response(str(exc), 400, code="invalid_title")
+        from gateway.platforms.api_server_store import invalidate_api_sessions_cache
+        invalidate_api_sessions_cache()
         fork = _session_row(f) if (f := await sessions.get(fork_id)) else {"id": fork_id, "parent_session_id": source_id}
         return web.json_response({"object": "hermes.session", "session": self._session_response(fork)}, status=201)
 

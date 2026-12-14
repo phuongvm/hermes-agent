@@ -541,8 +541,20 @@ class TestSessionsListPartialIndexes:
 
     _VISIBLE_IDX = "idx_sessions_visible_activity"
     _VISIBLE_SOURCE_IDX = "idx_sessions_visible_source_activity"
+    _VISIBLE_SOURCE_ONLY_IDX = "idx_sessions_visible_source"
+    _VISIBLE_SOURCE_STARTED_IDX = "idx_sessions_visible_source_started"
+    _UNARCHIVED_SOURCE_IDX = "idx_sessions_unarchived_source"
+    _UNARCHIVED_USAGE_IDX = "idx_sessions_unarchived_usage"
     _PINNED_IDX = "idx_sessions_pinned_started"
-    _ALL_PARTIAL_IDXS = (_VISIBLE_IDX, _VISIBLE_SOURCE_IDX, _PINNED_IDX)
+    _ALL_PARTIAL_IDXS = (
+        _VISIBLE_IDX,
+        _VISIBLE_SOURCE_IDX,
+        _VISIBLE_SOURCE_ONLY_IDX,
+        _VISIBLE_SOURCE_STARTED_IDX,
+        _UNARCHIVED_SOURCE_IDX,
+        _UNARCHIVED_USAGE_IDX,
+        _PINNED_IDX,
+    )
 
     def _index_defn(self, conn, name):
         row = conn.execute(
@@ -719,7 +731,11 @@ class TestSessionsListPartialIndexes:
         ]
         assert cron_started_s_access, cron_started_plans
         assert "SCAN s" not in cron_started_s_access, cron_started_s_access
-        assert any(self._VISIBLE_SOURCE_IDX in p for p in cron_started_s_access), cron_started_s_access
+        assert any(
+            idx in p
+            for idx in (self._VISIBLE_SOURCE_STARTED_IDX, self._VISIBLE_SOURCE_IDX)
+            for p in cron_started_s_access
+        ), cron_started_s_access
         for archived_scanning_idx in archived_scanning_idxs:
             assert not any(archived_scanning_idx in p for p in cron_started_s_access), cron_started_s_access
 
@@ -728,10 +744,13 @@ class TestSessionsListPartialIndexes:
         ]
         assert cron_s_access, cron_plans
         assert "SCAN s" not in cron_s_access, cron_s_access
-        assert any(self._VISIBLE_SOURCE_IDX in p for p in cron_s_access), cron_s_access
-        if analyzed_before_upgrade:
-            for archived_scanning_idx in archived_scanning_idxs:
-                assert not any(archived_scanning_idx in p for p in cron_s_access), cron_s_access
+        assert any(
+            idx in p
+            for idx in (self._VISIBLE_SOURCE_ONLY_IDX, self._VISIBLE_SOURCE_IDX)
+            for p in cron_s_access
+        ), cron_s_access
+        for archived_scanning_idx in archived_scanning_idxs:
+            assert not any(archived_scanning_idx in p for p in cron_s_access), cron_s_access
 
     def test_apply_declared_schema_creates_partial_indexes_and_backfills_stat1_in_caller_tx(self, tmp_path):
         db_path = tmp_path / "raw_partial_catch_up.db"

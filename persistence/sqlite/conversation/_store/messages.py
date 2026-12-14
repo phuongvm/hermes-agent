@@ -42,6 +42,10 @@ from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
     _sanitize_surrogates, coerce_epoch, lift_data_use, stamp_message_uid,
 )
+from persistence.sqlite.conversation._store._pr_hits_cache import (
+    find_pr_url_messages_cached,
+    invalidate_session_pr_hits,
+)
 from persistence.sqlite.conversation._store.tool_preview import build_tool_preview_select
 
 
@@ -688,6 +692,7 @@ def clear_messages(holder: StoreHolder, session_id: str) -> None:
         conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
         conn.execute(_RESET_COUNTERS_SQL, (session_id,))
     holder._execute_write(_do)
+    invalidate_session_pr_hits(holder, session_id)
 
 
 def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
@@ -722,6 +727,7 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, 
     inserted, inserted_tool_calls = _insert_message_rows(holder, conn, session_id, messages[kept:])
     conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?",
                  (kept + inserted, kept_tool_calls + inserted_tool_calls, session_id))
+    invalidate_session_pr_hits(holder, session_id)
 
 
 def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -> tuple:
@@ -1398,14 +1404,7 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
 
 def find_pr_url_messages(holder: StoreHolder, session_ids: list[str]) -> list[dict[str, Any]]:
     """Tool results containing ``/pull/``: a deliberately loose scan, oldest-first so the caller takes the last."""
-    ids = [s for s in session_ids if s]
-    chunks = (ids[start : start + 900] for start in range(0, len(ids), 900))  # SQLite's bound-variable ceiling.
-    return [{"session_id": row[0], "content": row[1]} for chunk in chunks for row in holder._read_all(
-            f"""SELECT session_id, content FROM messages
-                    WHERE session_id IN ({_placeholders(chunk)})
-                      AND role = 'tool' AND content LIKE '%/pull/%'
-                    ORDER BY id ASC""",
-            chunk)]
+    return find_pr_url_messages_cached(holder, session_ids)
 
 
 def get_messages_around(holder: StoreHolder, session_id: str, around_message_id: int, window: int = 5) -> dict[str, Any]:
