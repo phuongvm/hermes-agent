@@ -620,6 +620,12 @@ _SESSIONS_LIST_PARTIAL_INDEX_DDL = (
         "    ON sessions(started_at DESC)\n"
         "    WHERE pinned = 1",
     ),
+    (
+        "idx_sessions_pinned_source",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_pinned_source\n"
+        "    ON sessions(source, started_at DESC)\n"
+        "    WHERE pinned = 1",
+    ),
 )
 _SESSIONS_LIST_PARTIAL_INDEX_SQL = "".join(
     f"{ddl};\n" for _idx_name, ddl in _SESSIONS_LIST_PARTIAL_INDEX_DDL

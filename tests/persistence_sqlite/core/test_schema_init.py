@@ -546,6 +546,7 @@ class TestSessionsListPartialIndexes:
     _UNARCHIVED_SOURCE_IDX = "idx_sessions_unarchived_source"
     _UNARCHIVED_USAGE_IDX = "idx_sessions_unarchived_usage"
     _PINNED_IDX = "idx_sessions_pinned_started"
+    _PINNED_SOURCE_IDX = "idx_sessions_pinned_source"
     _ALL_PARTIAL_IDXS = (
         _VISIBLE_IDX,
         _VISIBLE_SOURCE_IDX,
@@ -554,6 +555,7 @@ class TestSessionsListPartialIndexes:
         _UNARCHIVED_SOURCE_IDX,
         _UNARCHIVED_USAGE_IDX,
         _PINNED_IDX,
+        _PINNED_SOURCE_IDX,
     )
 
     def _index_defn(self, conn, name):
@@ -677,7 +679,9 @@ class TestSessionsListPartialIndexes:
             s for s in statements if s.lstrip().split(None, 1)[0].upper() in ("SELECT", "WITH")
         ]
         statements.clear()
-        cron_rows = list_sessions_rich(db, source="cron", limit=20, order_by_last_active=True)
+        cron_rows = list_sessions_rich(
+            db, source="cron", limit=20, order_by_last_active=True, include_pinned=True
+        )
         cron_reads = [
             s for s in statements if s.lstrip().split(None, 1)[0].upper() in ("SELECT", "WITH")
         ]
@@ -749,6 +753,7 @@ class TestSessionsListPartialIndexes:
             for idx in (self._VISIBLE_SOURCE_ONLY_IDX, self._VISIBLE_SOURCE_IDX)
             for p in cron_s_access
         ), cron_s_access
+        assert any(self._PINNED_SOURCE_IDX in p for p in cron_s_access), cron_s_access
         for archived_scanning_idx in archived_scanning_idxs:
             assert not any(archived_scanning_idx in p for p in cron_s_access), cron_s_access
 

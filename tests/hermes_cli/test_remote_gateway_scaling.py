@@ -340,7 +340,7 @@ class TestR3UnanalyzedPartialIndexPlans:
 
             statements.clear()
             cron_recent = list_sessions_rich(
-                holder, sources=["cron"], limit=20, order_by_last_active=True
+                holder, sources=["cron"], limit=20, order_by_last_active=True, include_pinned=True
             )
             cron_recent_sql = [
                 s for s in statements if s.lstrip().split(None, 1)[0].upper() in ("SELECT", "WITH")
@@ -389,7 +389,9 @@ class TestR3UnanalyzedPartialIndexPlans:
             ]
 
         assert any("idx_sessions_visible_source (" in p for p in recent_plans), recent_plans
+        assert any("idx_sessions_pinned_source" in p for p in recent_plans), recent_plans
         assert not any("idx_sessions_source (" in p for p in recent_plans), recent_plans
+        assert not any("idx_sessions_source_id" in p for p in recent_plans), recent_plans
         assert any("idx_sessions_visible_source_started" in p for p in started_plans), started_plans
         assert any("idx_sessions_unarchived_source" in p for p in count_plans), count_plans
         assert "SCAN s" not in count_plans, count_plans

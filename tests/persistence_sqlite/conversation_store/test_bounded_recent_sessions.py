@@ -40,6 +40,7 @@ def test_writable_startup_reconciles_legacy_activity_column_before_index(tmp_pat
         conn.execute("DROP INDEX IF EXISTS idx_sessions_visible_source_started")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_unarchived_source")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_unarchived_usage")
+        conn.execute("DROP INDEX IF EXISTS idx_sessions_pinned_source")
         conn.execute("ALTER TABLE sessions DROP COLUMN last_activity_at")
         conn.commit()
     finally:
