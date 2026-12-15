@@ -196,3 +196,27 @@ def test_failed_end_cannot_replace_original_exception(admitted, monkeypatch):
     assert caught.value is original
     db.sessions.end.assert_called_once_with("cleanup-session", "cron_suppressed")
     db.sessions.set_title.assert_not_called()
+
+
+def test_empty_output_skipped_when_silent_prerun_short_circuits(monkeypatch):
+    from cron import delivery_queue
+
+    save_mock = MagicMock()
+    deliver_mock = MagicMock(return_value={"status": "queued"})
+    job = {
+        "id": "idle-prerun-job",
+        "name": "idle-prerun",
+        "deliver": "origin",
+        "origin": {"platform": "telegram", "chat_id": "123"},
+        "schedule": {"kind": "interval", "minutes": 30},
+    }
+    monkeypatch.setattr(sched, "get_due_jobs", lambda: [job])
+    monkeypatch.setattr(sched, "claim_job_for_fire", lambda *_a, **_kw: True)
+    monkeypatch.setattr(sched, "run_job", lambda *_a, **_kw: (True, "", sched.SILENT_MARKER, None))
+    monkeypatch.setattr(sched, "save_job_output", save_mock)
+    monkeypatch.setattr(delivery_queue, "enqueue", deliver_mock)
+    monkeypatch.setattr(sched, "mark_job_run", lambda *_a, **_kw: None)
+
+    sched.tick(verbose=False)
+    save_mock.assert_not_called()
+    deliver_mock.assert_not_called()

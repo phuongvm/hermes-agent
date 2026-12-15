@@ -506,6 +506,12 @@ _PS_RECURSE = r"-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b"
 _PS_FORCE = r"-fo(?:r(?:c(?:e)?)?)?\b"
 _PS_FORCE_ONLY_F = r"-f(?:o(?:r(?:c(?:e)?)?)?)?\b"
 _PS_DELETE_VERB = r"(?:remove-item|rmdir|erase|del|rd|ri|rm)"
+_PS_ENCODED_DESCRIPTION = "PowerShell encoded command execution"
+_SHELL_TEST_COMMANDS = frozenset({"test", "[", "/usr/bin/test", "/bin/test", "/usr/bin/[", "/bin/["})
+_SHELL_GREP_COMMANDS = frozenset({
+    "grep", "egrep", "fgrep", "rg",
+    "/usr/bin/grep", "/bin/grep", "/usr/bin/egrep", "/bin/egrep", "/usr/bin/fgrep", "/bin/fgrep", "/usr/bin/rg",
+})
 # powershell/pwsh as the program a command runs: line start, a shell separator, or a launcher
 # (sudo -u bob, env FOO=1, timeout 5, xargs, wsl, cmd /c, ssh -p 22 <host>; option tokens may carry
 # one value; ssh and cmd /c may quote the remote command), with an optional directory prefix (`C:\\...\\powershell.exe`). The prefix excludes
@@ -560,7 +566,7 @@ DANGEROUS_PATTERNS = [
     # to the rm rules. The span runs to the OUTER quote, so a nested `'C:\\work dir'` cannot end it.
     (_PS_EXE_AT_COMMAND_POSITION + r'(?:\s+-\S+)*\s+(?:"[^"\n]*|\'[^\'\n]*)[|;{(]\s*' + _PS_DELETE_VERB + r'(?![\w-])',
      "Windows PowerShell destructive delete (later in the script)"),
-    (r'\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:encodedcommand|enc|e)\b', "PowerShell encoded command execution"),
+    (r'\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:encodedcommand|enc|e)\b', _PS_ENCODED_DESCRIPTION),
     # ── Windows destructive tier: native Windows EXEs/cmdlets reachable from ANY backend on a
     # Windows host (incl. git-bash). Input is lowercased by the variant loop, so patterns are
     # lowercase. Each requires the destructive flag/verb so benign usage (`taskkill /IM app.exe`,
@@ -1833,6 +1839,73 @@ def _quoted_text_is_executed(variant: str, pattern_re: "re.Pattern[str] | _PipeR
     return False
 
 
+def _collect_double_bracket_e_spans(command: str, pos: int) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    n = len(command)
+    while pos < n:
+        pos = _skip_shell_whitespace(command, pos)
+        if pos >= n or _is_shell_comment_start(command, pos) or command[pos] in ";\n`":
+            break
+        if command.startswith(("&&", "||"), pos):
+            pos += 2
+            continue
+        if command[pos] in "()!<>":
+            pos += 1
+            continue
+        if command[pos] in "&|":
+            break
+        s, e, tok = _read_shell_word(command, pos)
+        if s == e or tok == "]]":
+            break
+        pos = e
+        if tok == "-e":
+            spans.append((s, e))
+    return spans
+
+
+def _collect_command_e_spans(command: str, pos: int, *, is_grep: bool, bracket_end: bool) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    n = len(command)
+    while pos < n:
+        ws = _skip_shell_whitespace(command, pos)
+        if ws >= n or _is_shell_comment_start(command, ws):
+            break
+        if redir := _SHELL_REDIRECTION_RE.match(command, ws):
+            _, pos, _ = _read_shell_word(command, redir.end())
+            continue
+        s, e, tok = _read_shell_word(command, ws)
+        if s == e or (is_grep and tok == "--") or (bracket_end and tok == "]"):
+            break
+        pos = e
+        if (tok.lower() == "-e") if is_grep else (tok == "-e"):
+            spans.append((s, e))
+    return spans
+
+
+def _mask_shell_owned_e_flags(command: str) -> str:
+    """Mask bare ``-e``/``-E`` tokens owned by shell ``test``/``[``/``[[`` or ``grep``/``rg`` commands,
+    preserving cross-segment and command-substitution PowerShell ``-e``/``-enc`` detection."""
+    raw_edits: list[tuple[int, int]] = []
+    for _, word_end, word in _iter_shell_command_word_spans(command):
+        cmd = _deobfuscate_shell_word_for_detection(word).lower()
+        if cmd == "[[":
+            raw_edits.extend(_collect_double_bracket_e_spans(command, word_end))
+        elif cmd in _SHELL_TEST_COMMANDS or cmd in _SHELL_GREP_COMMANDS:
+            raw_edits.extend(
+                _collect_command_e_spans(
+                    command, word_end, is_grep=(cmd in _SHELL_GREP_COMMANDS), bracket_end=cmd.endswith("[")
+                )
+            )
+    if not raw_edits:
+        return command
+    edits, cursor = [], 0
+    for s, e in sorted(raw_edits):
+        if s >= cursor:
+            edits.append((s, e, " " * (e - s)))
+            cursor = e
+    return _splice(command, edits)
+
+
 def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = None):
     """Yield the description (= pattern key) of every dangerous match, in detection order; may repeat.
     *only* restricts the scan to those pattern rules and skips the parser-limit, execution-flag and
@@ -1871,6 +1944,10 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                 if any(_upload_flag_owned_by_curl_or_wget(owner_ranges, match.start()) for match in matches):
                     yield description
             elif pattern_re.search(command_lower):
+                if description == _PS_ENCODED_DESCRIPTION and not pattern_re.search(
+                    _mask_shell_owned_e_flags(command_lower)
+                ):
+                    continue
                 yield description
     if capped and only is None:
         yield _PARSER_LIMIT_DESCRIPTION

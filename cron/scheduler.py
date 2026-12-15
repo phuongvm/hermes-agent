@@ -2920,8 +2920,14 @@ def _save_compose_deliver(
         if not owns_output:
             raise _FireClaimLostDuringSideEffect
         # remove_job() already deleted this job's output dir; saving would re-create an orphan.
+        # Empty output on a silent pre-run short-circuit (`prompt is None`) also skips creating a
+        # 0-byte .md stub that would rotate real run artifacts out of the retention window.
         output_file = (
-            None if self_removal_delivery_allowed(job["id"])
+            None
+            if (
+                self_removal_delivery_allowed(job["id"])
+                or (d.success and not output and _is_cron_silence_response(final_response))
+            )
             else save_job_output(job["id"], output))
     if verbose and output_file is not None:
         logger.info("Output saved to: %s", output_file)
