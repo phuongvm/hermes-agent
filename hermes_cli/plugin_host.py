@@ -25,6 +25,7 @@ import dataclasses
 import inspect
 import functools
 import importlib
+import io
 import itertools
 import logging
 import os
@@ -33,6 +34,7 @@ import sys
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -52,6 +54,8 @@ _SHUTDOWN_GRACE_SECS = 3.0
 # that kills the host while loading is not reloaded, so one bad plugin cannot crash-loop the rest.
 _RESTART_BUDGET = 3
 _RESTART_WINDOW_SECS = 600.0
+_ASGI_ETAG_CACHE_MAX_ENTRIES = 64
+_ASGI_ETAG_CACHE_MAX_BYTES = 4 * 1024 * 1024
 
 
 def _hosted_ambient_credentials(home: Path, own: Optional[bool] = None,
@@ -106,6 +110,8 @@ class PluginHost:
         # (object ids restart at 1, so a stale id would silently land on a different object).
         self._generation = 0
         self._releases: list = []
+        self._asgi_etag_lock = threading.Lock()
+        self._asgi_etag_cache: OrderedDict[tuple[int, str, str, bool, str, str], tuple[str, list, bytes]] = OrderedDict()
         self.info: dict[str, Any] = {}
 
     # -- lifecycle ----------------------------------------------------------------------------------
@@ -236,6 +242,8 @@ class PluginHost:
                 f"its plugins automatically" if code is not None else "the plugin host is not running")
 
     def _on_channel_close(self, generation: int, reason: str) -> None:
+        with self._asgi_etag_lock:
+            self._asgi_etag_cache.clear()
         if self._stopping or generation != self._generation:
             return  # a deliberate shutdown, or a late close from a host already replaced
         culprit = self._loading
@@ -272,6 +280,8 @@ class PluginHost:
 
     def shutdown(self) -> None:
         self._stopping = True
+        with self._asgi_etag_lock:
+            self._asgi_etag_cache.clear()
         with self._lock:
             proc, channel = self._proc, self._channel
             self._proc = self._channel = None
@@ -409,13 +419,68 @@ class PluginHost:
         loaded another one (the plugin was updated)."""
         from hermes_cli.plugin_isolation import refuse_moved_plugin_dir
         self.ensure_started()
+        method_upper = (method or "").upper()
+        if method_upper not in ("GET", "HEAD"):
+            with self._asgi_etag_lock:
+                for k in [k for k in self._asgi_etag_cache if k[1] == plugin_name]:
+                    self._asgi_etag_cache.pop(k, None)
+
+        wire_headers = [list(h) for h in headers]
+        can_revalidate = (
+            method_upper == "GET"
+            and not body
+            and not any(str(h[0]).lower() in ("if-none-match", "range") for h in wire_headers if h)
+        )
+        cache_key = (self._generation, plugin_name, revision, bool(authenticated), path, query)
+        cached_entry: Optional[tuple[str, list, bytes]] = None
+        if can_revalidate:
+            with self._asgi_etag_lock:
+                cached_entry = self._asgi_etag_cache.get(cache_key)
+                if cached_entry is not None:
+                    self._asgi_etag_cache.move_to_end(cache_key)
+            if cached_entry is not None:
+                wire_headers.append(["if-none-match", cached_entry[0]])
+
         # The request waited in its profile's queue, and the host may have just started or have releases to flush
         # first, since the lookup read ``dashboard_dir``: its name is checked right before the host is sent it.
-        return self._call("asgi", {"plugin": plugin_name, "dashboard_dir": dashboard_dir, "api_file": api_file,
-                                   "method": method, "path": path, "query": query,
-                                   "authenticated": authenticated is True, "revision": revision,
-                                   "headers": [list(h) for h in headers], "body": encode(body)},
-                          timeout=timeout, before_send=lambda: refuse_moved_plugin_dir(dashboard_dir))
+        result = self._call("asgi", {"plugin": plugin_name, "dashboard_dir": dashboard_dir, "api_file": api_file,
+                                     "method": method, "path": path, "query": query,
+                                     "authenticated": authenticated is True, "revision": revision,
+                                     "headers": wire_headers, "body": encode(body)},
+                            timeout=timeout, before_send=lambda: refuse_moved_plugin_dir(dashboard_dir))
+
+        if can_revalidate and isinstance(result, dict):
+            status_code = int(result.get("status", 0))
+            if status_code == 304 and cached_entry is not None:
+                return {
+                    "status": 200,
+                    "headers": [list(h) for h in cached_entry[1]],
+                    "body": cached_entry[2],
+                }
+            if status_code == 200:
+                resp_headers = [list(h) for h in (result.get("headers") or [])]
+                resp_body = result.get("body", b"")
+                etag_val = next(
+                    (str(h[1]) for h in resp_headers if len(h) >= 2 and str(h[0]).lower() == "etag" and str(h[1]).strip()),
+                    "",
+                )
+                has_cookie = any(len(h) >= 1 and str(h[0]).lower() in ("set-cookie", "set-cookie2") for h in resp_headers)
+                if (
+                    etag_val
+                    and not has_cookie
+                    and isinstance(resp_body, (bytes, bytearray))
+                    and len(resp_body) <= _ASGI_ETAG_CACHE_MAX_BYTES
+                ):
+                    stored_body = bytes(resp_body)
+                    with self._asgi_etag_lock:
+                        self._asgi_etag_cache[cache_key] = (etag_val, resp_headers, stored_body)
+                        self._asgi_etag_cache.move_to_end(cache_key)
+                        while len(self._asgi_etag_cache) > _ASGI_ETAG_CACHE_MAX_ENTRIES:
+                            self._asgi_etag_cache.popitem(last=False)
+                else:
+                    with self._asgi_etag_lock:
+                        self._asgi_etag_cache.pop(cache_key, None)
+        return result
 
     def asgi_load(self, plugin_name: str, dashboard_dir: str, api_file: str, revision: str, *,
                   timeout: Optional[float] = None) -> None:
@@ -431,6 +496,12 @@ class PluginHost:
     def _unload(self, plugin_key: str) -> None:
         self._contexts.pop(plugin_key, None)
         self._loads.pop(plugin_key, None)
+        with self._asgi_etag_lock:
+            for k in [
+                k for k in self._asgi_etag_cache
+                if k[1] == plugin_key or plugin_key.endswith("/" + k[1])
+            ]:
+                self._asgi_etag_cache.pop(k, None)
         channel = self._channel
         if channel is None or channel.closed_reason is not None:
             return
@@ -828,6 +899,8 @@ def _pump_stderr(proc: subprocess.Popen, label: str) -> None:
     stream = proc.stderr
     if stream is None:
         return
+    if isinstance(stream, io.RawIOBase):
+        stream = io.BufferedReader(stream, buffer_size=65536)
     for raw in iter(stream.readline, b""):
         line = raw.decode("utf-8", "replace").rstrip()
         if line:

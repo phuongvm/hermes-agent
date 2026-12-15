@@ -24,6 +24,7 @@ import enum
 import functools
 import importlib
 import inspect
+import io
 import itertools
 import json
 import logging
@@ -38,6 +39,7 @@ from typing import Any, BinaryIO, Callable, Dict, Optional
 logger = logging.getLogger("hermes_cli.plugins")
 
 PROTOCOL_VERSION = 1
+_CHANNEL_READ_BUFFER_BYTES = 262_144
 
 
 class PluginHostError(RuntimeError):
@@ -350,6 +352,8 @@ class Channel:
                  handler: Callable[[str, dict[str, Any], Optional[int]], Any], *, name: str,
                  on_close: Optional[Callable[[str], None]] = None,
                  context_for_origin: Optional[Callable[[Optional[int]], contextvars.Context]] = None):
+        if isinstance(reader, io.RawIOBase):
+            reader = io.BufferedReader(reader, buffer_size=_CHANNEL_READ_BUFFER_BYTES)
         self._reader, self._writer = reader, writer
         self._handler, self._name, self._on_close = handler, name, on_close
         self._context_for_origin = context_for_origin

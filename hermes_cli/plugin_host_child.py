@@ -496,6 +496,11 @@ class HostRuntime:
         """Import the API file afresh and wrap its router."""
         from fastapi import FastAPI
         api_path = Path(str(params["dashboard_dir"])) / str(params["api_file"])
+        importlib.invalidate_caches()
+        try:
+            Path(importlib.util.cache_from_source(str(api_path))).unlink(missing_ok=True)
+        except (NotImplementedError, OSError, ValueError):
+            pass
         module_name = f"hermes_dashboard_plugin_{params['plugin']}"
         spec = importlib.util.spec_from_file_location(module_name, api_path)
         if spec is None or spec.loader is None:

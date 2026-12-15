@@ -305,3 +305,124 @@ def test_plugins_loader_and_web_server_dashboard_share_auto_host_seam_with_paren
         resp = client.get(f"/api/plugins/{name}/ping")
         assert resp.status_code == 200, resp.text
         assert resp.json() == {"plugin": name, "in_process": True}
+
+
+def test_channel_buffers_raw_pipe_reader_without_one_byte_read_storm():
+    """Channel wrapping an unbuffered RawIOBase (Popen bufsize=0) must read in chunks, not 1 byte/syscall."""
+    import io
+    import json
+    from hermes_cli.plugin_host_wire import Channel
+
+    payload = (
+        json.dumps({"id": 1, "result": {"blob": "x" * 100_000}}) + "\n"
+    ).encode("utf-8")
+
+    class CountingRawPipe(io.RawIOBase):
+        def __init__(self, data: bytes) -> None:
+            self._buf = memoryview(data)
+            self._pos = 0
+            self.read_calls = 0
+
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, b) -> int:
+            self.read_calls += 1
+            if self._pos >= len(self._buf):
+                return 0
+            # Simulate OS anonymous pipe chunking (up to 16 KiB per ReadFile).
+            n = min(len(b), len(self._buf) - self._pos, 16384)
+            b[:n] = self._buf[self._pos : self._pos + n]
+            self._pos += n
+            return n
+
+    raw_in = CountingRawPipe(payload)
+    raw_out = io.BytesIO()
+    ch = Channel(raw_in, raw_out, lambda m, p, o: None, name="test-raw-pipe")
+    ch._read_loop()
+    assert raw_in.read_calls <= 12, (
+        f"Expected chunked buffered reads (<=12 syscalls for 100 KB), got {raw_in.read_calls} syscalls"
+    )
+
+
+def test_plugin_host_asgi_request_revalidates_etag_and_preserves_caller_304(tmp_path, monkeypatch):
+    """PluginHost.asgi_request sends conditional If-None-Match across IPC for ETag-bearing GETs."""
+    from hermes_cli.plugin_host import PluginHost
+
+    fake_mgr = SimpleNamespace(owner_home=str(tmp_path))
+    host = PluginHost(fake_mgr)
+    monkeypatch.setattr(host, "ensure_started", lambda: None)
+    monkeypatch.setattr("hermes_cli.plugin_isolation.refuse_moved_plugin_dir", lambda _d: None)
+
+    rpc_calls: list[dict[str, Any]] = []
+    current_etag = '"etag-v1"'
+    current_body = b'{"sources": [' + (b"1," * 50_000) + b"1]}"
+
+    def fake_call(method: str, params: dict[str, Any], **kwargs) -> dict[str, Any]:
+        assert method == "asgi"
+        rpc_calls.append(params)
+        hdr_map = {str(k).lower(): str(v) for k, v in (params.get("headers") or [])}
+        if params["method"] == "GET" and hdr_map.get("if-none-match") == current_etag:
+            return {
+                "status": 304,
+                "headers": [["etag", current_etag]],
+                "body": b"",
+            }
+        if params["method"] == "POST":
+            return {"status": 200, "headers": [], "body": b'{"ok":true}'}
+        return {
+            "status": 200,
+            "headers": [["content-type", "application/json"], ["etag", current_etag]],
+            "body": current_body,
+        }
+
+    monkeypatch.setattr(host, "_call", fake_call)
+
+    # 1. Cold GET without If-None-Match -> fetches 200 + caches ETag/body in parent.
+    r1 = host.asgi_request(
+        "openspec", str(tmp_path), "plugin_api.py", "GET", "/sources", "cwd=O%3A%5Cworkspaces",
+        [["accept", "application/json"]], b"", authenticated=True, revision="rev1",
+    )
+    assert r1["status"] == 200
+    assert r1["body"] == current_body
+
+    # 2. Second GET without If-None-Match -> parent injects If-None-Match over IPC, receives 0-byte 304,
+    #    and reconstructs full 200 response for the caller without transferring 100 KB over the pipe!
+    r2 = host.asgi_request(
+        "openspec", str(tmp_path), "plugin_api.py", "GET", "/sources", "cwd=O%3A%5Cworkspaces",
+        [["accept", "application/json"]], b"", authenticated=True, revision="rev1",
+    )
+    assert any(str(k).lower() == "if-none-match" for k, _ in rpc_calls[-1]["headers"]), (
+        "Expected PluginHost.asgi_request to inject If-None-Match on warm ETag revalidation"
+    )
+    assert r2["status"] == 200
+    assert r2["body"] == current_body
+
+    # 3. Caller explicitly supplying matching If-None-Match still receives true 304 empty body.
+    r304 = host.asgi_request(
+        "openspec", str(tmp_path), "plugin_api.py", "GET", "/sources", "cwd=O%3A%5Cworkspaces",
+        [["if-none-match", current_etag]], b"", authenticated=True, revision="rev1",
+    )
+    assert r304["status"] == 304
+    assert r304["body"] == b""
+
+    # 4. Child ETag rotation immediately returns fresh 200 payload (zero stale window).
+    current_etag = '"etag-v2"'
+    current_body = b'{"sources": ["updated"]}'
+    r3 = host.asgi_request(
+        "openspec", str(tmp_path), "plugin_api.py", "GET", "/sources", "cwd=O%3A%5Cworkspaces",
+        [["accept", "application/json"]], b"", authenticated=True, revision="rev1",
+    )
+    assert r3["status"] == 200
+    assert r3["body"] == b'{"sources": ["updated"]}'
+
+    # 5. Non-GET mutation invalidates cached ETag for that plugin.
+    host.asgi_request(
+        "openspec", str(tmp_path), "plugin_api.py", "POST", "/sources", "",
+        [], b"{}", authenticated=True, revision="rev1",
+    )
+    host.asgi_request(
+        "openspec", str(tmp_path), "plugin_api.py", "GET", "/sources", "cwd=O%3A%5Cworkspaces",
+        [["accept", "application/json"]], b"", authenticated=True, revision="rev1",
+    )
+    assert not any(str(k).lower() == "if-none-match" for k, _ in rpc_calls[-1]["headers"])
