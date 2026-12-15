@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
+from hermes_cli._subprocess_compat import bounded_probe_run
 from utils.git import run_git
 
 logger = logging.getLogger(__name__)
@@ -86,12 +87,19 @@ def _tree_size_mb(path: Path, timeout: int = 30) -> Optional[int]:
     """Cheap directory size via ``du -sm`` — best-effort, None on failure or timeout. Not
     ``subprocess.run``: its post-kill ``wait()`` never returns for a ``du`` stuck in uninterruptible
     disk I/O, so the caller (a ``hermes -w`` launch, the cron prune thread) would hang with it."""
-    from hermes_cli._subprocess_compat import bounded_probe_run
+    return _trees_size_mb([path], timeout=timeout)
 
+
+def _trees_size_mb(paths: list[Path], timeout: int = 30) -> Optional[int]:
+    """Sum ``du -sm`` across *paths* in one bounded probe; None on failure or timeout."""
+    if not paths:
+        return 0
     try:
-        result = bounded_probe_run(["du", "-sm", str(path)], timeout=timeout)
-        return int(result.stdout.split()[0]) if result and result.returncode == 0 and result.stdout.strip() else None
-    except Exception:
+        result = bounded_probe_run(["du", "-sm", *(str(p) for p in paths)], timeout=timeout)
+        if not (result and result.returncode == 0 and result.stdout.strip()):
+            return None
+        return sum(int(line.split()[0]) for line in result.stdout.splitlines() if line.strip())
+    except (OSError, ValueError):
         return None
 
 
@@ -534,16 +542,28 @@ def reclaim_branches(
 
 
 def worktrees_summary(repo_root: str, *, size_below_count: Optional[int] = None) -> tuple[int, Optional[int]]:
-    """(tree_count, total_size_mb) for the escalation notice; size is best-effort with a timeout,
-    and skipped (None) once the count reaches *size_below_count*: sizing walks every file of every
-    tree, node_modules included."""
+    """(tree_count, total_size_mb) for *repo_root*'s own reclaimable scratch footprint under
+    ``.worktrees/`` (excluding foreign repositories' trees, manifest-allowlisted permanent sync
+    trees, and Kanban-GC-owned ``t_<hex>`` trees). Size is best-effort with a timeout, and skipped
+    (None) once the count reaches *size_below_count*: sizing walks every file of every tree,
+    node_modules included."""
+    from hermes_cli import worktree_ops as _ops
+
     worktrees_dir = Path(repo_root) / ".worktrees"
     if not worktrees_dir.exists():
         return 0, None
     try:
-        count = sum(1 for e in worktrees_dir.iterdir() if e.is_dir())
-    except Exception:
+        allowlist = _ops.load_worktree_allowlist(repo_root=repo_root)
+        entries = [
+            e for e in _ops.owned_worktree_entries(repo_root, worktrees_dir)
+            if not _KANBAN_RE.match(e.name)
+            and not (allowlist and _ops.is_allowlisted_worktree(e, allowlist))
+        ]
+    except (OSError, subprocess.SubprocessError):
         return 0, None
+    count = len(entries)
+    if count == 0:
+        return 0, 0
     if size_below_count is not None and count >= size_below_count:
         return count, None
-    return count, _tree_size_mb(worktrees_dir, timeout=20)
+    return count, _trees_size_mb(entries, timeout=20)
