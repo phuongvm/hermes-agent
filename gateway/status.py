@@ -28,6 +28,7 @@ from gateway.status_launcher import resolve_cli_launcher_names
 from hermes_constants import _get_platform_default_hermes_home, get_hermes_home, get_process_hermes_home, profile_layout_name
 from hermes_cli._subprocess_compat import pid_exists_stdlib, process_start_time_stdlib
 from gateway.status_lock_dir import unusable_lock_dir, unusable_lock_dir_recovered
+from gateway.status_platform_gc import merge_runtime_status_over_on_disk, prepare_runtime_platforms
 from gateway.status_taskkill import taskkill_tree
 from utils import atomic_json_write
 
@@ -161,10 +162,7 @@ _runtime_status_state: Optional[dict[str, Any]] = None
 
 def _merge_over_on_disk(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     """Lay the snapshot over the file; a readable file's ``desired_state`` (operator intent, set out of process) wins."""
-    existing = _read_json_file(path)
-    if not isinstance(existing, dict):
-        return payload
-    return {**existing, **{key: value for key, value in payload.items() if key != "desired_state"}}
+    return merge_runtime_status_over_on_disk(_read_json_file(path), payload, pid_exists=pid_exists_stdlib)
 
 
 _runtime_status_writer: Optional[_RuntimeStatusWriter] = None
@@ -1088,16 +1086,11 @@ def _prepare_runtime_status_update(
         previous_payload = _runtime_status_state
         payload = copy.deepcopy(previous_payload)
         current_record = _build_pid_record()
-        payload.setdefault("platforms", {})
-        if not isinstance(payload["platforms"], dict):
-            payload["platforms"] = {}
-        if clear_profile_platforms or drop_profile_platforms:
-            drop_prefix = f"{drop_profile_platforms}:" if drop_profile_platforms else None
-            payload["platforms"] = {
-                k: v for k, v in payload["platforms"].items()
-                if not isinstance(k, str) or ":" not in k
-                or (drop_prefix is not None and not k.startswith(drop_prefix)) or k in keep_platforms
-            }
+        payload["platforms"] = prepare_runtime_platforms(
+            payload.get("platforms"), gateway_state=gateway_state, current_pid=current_record["pid"],
+            clear_profile_platforms=clear_profile_platforms, drop_profile_platforms=drop_profile_platforms,
+            keep_platforms=keep_platforms, pid_exists=pid_exists_stdlib,
+        )
         payload.update({key: current_record[key] for key in ("kind", "pid", "argv", "start_time")})
         payload["updated_at"] = _utc_now_iso()
         payload.update(_get_code_identity_fields())

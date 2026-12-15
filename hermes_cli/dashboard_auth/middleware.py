@@ -124,6 +124,9 @@ def _unauth_response(request: Request, *, reason: str) -> Response:
     prefix = prefix_from_request(request)
     login_url = f"{prefix}/login?next={next_param}" if next_param else f"{prefix}/login"
     if request.url.path.startswith("/api/"):
+        if request.url.path == "/api/auth/ws-ticket" and reason == "no_cookie":
+            from hermes_cli.dashboard_auth.routes import ws_ticket_no_cookie_unauth_response
+            return ws_ticket_no_cookie_unauth_response(request, login_url=login_url)
         expired = reason == "invalid_or_expired_session"
         # Same reason the client already receives. Never include the bearer.
         audit_log(AuditEvent.SESSION_REJECTED, reason=reason, path=request.url.path,

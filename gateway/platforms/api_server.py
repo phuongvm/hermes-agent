@@ -112,9 +112,9 @@ except ImportError:
 from gateway.config import Platform, PlatformConfig
 from gateway.display_config import resolve_display_setting
 from gateway.platforms import (
-    api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs,
-    api_server_session_handoff as _session_handoff)
-from gateway.platforms import api_server_drain as _api_drain
+    api_server_drain as _api_drain, api_server_late_routes as _api_late_routes,
+    api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants,
+    api_server_runs as _api_runs, api_server_session_handoff as _session_handoff)
 from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
 from gateway.platforms.api_server_memory_sessions import ApiServerMemorySessions
 from gateway.platforms.api_server_bot_chat import reset_local_title_owner
@@ -1049,6 +1049,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self._app: Optional[web.Application] = None
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
+        _api_late_routes.init_state(self)
         from hermes_constants import get_hermes_home
         self._drain_gate = _api_drain.DrainGate()
         self._response_store = ResponseStore(drain_gate=self._drain_gate)  # this home's; a /p/<profile>/ route gets its own
@@ -1514,6 +1515,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             finally:
                 _api_request_profile.reset(token)
         return profile_prefix_middleware
+
+    def register_api_route(self, method: str, path: str, handler: Any) -> None:
+        _api_late_routes.register_api_route(self, method, path, handler)
+
+    def _wire_plugin_handlers(self, native: Any = None) -> None:
+        super()._wire_plugin_handlers(_api_late_routes.wrap_plugin_app(self, native))
 
     def _http_route_table(self) -> list[tuple]:
         """(method, path, handler) rows registered by ``connect()`` (a method so multiplex tests
@@ -3806,24 +3813,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return False
         try:
             from gateway.platforms.api_server_config_guard import config_unavailable_middleware
-            mws = [mw for mw in (  # the config guard outermost: entering a profile scope reads config
-                config_unavailable_middleware, self._make_profile_prefix_middleware(), cors_middleware,
-                body_limit_middleware, security_headers_middleware) if mw is not None]
-            self._app = web.Application(middlewares=mws, client_max_size=MAX_REQUEST_BYTES)
-            assert self._app is not None
-            # Native routes + multiplex /p/<profile>/ mirrors (the prefix middleware validates and
-            # scopes config/credentials when multiplexing is on).
-            for method, path, handler in self._http_route_table():
-                self._app.router.add_route(method, path, handler)
-                self._app.router.add_route(method, f"/p/{{profile}}{path}", handler)
-            # Registered LAST so every native mirror above wins: anything else under /p/<profile>/ is a
-            # secondary profile's inbound-port platform (Twilio, LINE, Teams, ...) served on this listener.
-            self._app.router.add_route("*", "/p/{profile}/{tail:.*}", self._handle_profile_ingress)
-            # After native routes: Relay bootstrap shims feature-detect on this key and must
-            # no-op rather than shadow the native session-control handlers.
-            self._app["api_server_adapter"] = self
-            if self.gateway_runner is not None:
-                self._app["gateway_runner"] = self.gateway_runner
+            self._app = _api_late_routes.build_api_application(
+                self, max_request_bytes=MAX_REQUEST_BYTES,
+                middlewares=(config_unavailable_middleware, self._make_profile_prefix_middleware(),
+                             cors_middleware, body_limit_middleware, security_headers_middleware))
             self._track_background_task(asyncio.create_task(self._sweep_orphaned_runs()))
             # Network-accessible + unsandboxed local terminal backend = host-user RCE surface;
             # warn, don't refuse (the operator may have a firewall / strong key).
@@ -3918,11 +3911,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             if self._site:
                 await self._site.stop()
                 self._site = None
+            await _api_late_routes.cleanup_late_contexts(self)
             if self._runner:
                 await self._runner.cleanup()
                 self._runner = None
         finally:
             _api_runs.retire_api_turn_executor()  # after site.stop(): no late request re-mints the executor
+            _api_late_routes.reset_app_proxy(self)
             self._app = None
             await _api_drain.close_stores_after_drain(self)  # seals memory sessions; waits for admitted work
         logger.info("[%s] API server stopped", self.name)

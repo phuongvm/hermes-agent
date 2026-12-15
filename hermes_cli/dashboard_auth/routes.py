@@ -685,11 +685,72 @@ async def api_auth_me(request: Request):
         "org_id": sess.org_id, "provider": sess.provider, "expires_at": sess.expires_at}
 
 
+_WS_TICKET_UNAUTH_RETRY_AFTER = "30"
+_WS_TICKET_NO_COOKIE_AUDIT_WINDOW_SEC = 60.0
+_WS_TICKET_NO_COOKIE_MAX_BUCKETS = 4096
+_ws_ticket_no_cookie_audit_ts: OrderedDict[str, float] = OrderedDict()
+_ws_ticket_no_cookie_audit_lock = threading.Lock()
+
+
+def _should_audit_ws_ticket_no_cookie(ip: str) -> bool:
+    """True at most once per 60s window per client IP for unauthenticated ``/api/auth/ws-ticket`` polls."""
+    now = time.monotonic()
+    cutoff = now - _WS_TICKET_NO_COOKIE_AUDIT_WINDOW_SEC
+    key = ip or "_unknown_"
+    max_buckets = max(1, int(_WS_TICKET_NO_COOKIE_MAX_BUCKETS))
+    with _ws_ticket_no_cookie_audit_lock:
+        last = _ws_ticket_no_cookie_audit_ts.get(key)
+        if last is not None and last >= cutoff:
+            _ws_ticket_no_cookie_audit_ts.move_to_end(key)
+            return False
+        if key not in _ws_ticket_no_cookie_audit_ts and len(_ws_ticket_no_cookie_audit_ts) >= max_buckets:
+            for bucket_key in list(_ws_ticket_no_cookie_audit_ts.keys()):
+                if _ws_ticket_no_cookie_audit_ts[bucket_key] < cutoff:
+                    _ws_ticket_no_cookie_audit_ts.pop(bucket_key, None)
+            while len(_ws_ticket_no_cookie_audit_ts) >= max_buckets:
+                _ws_ticket_no_cookie_audit_ts.popitem(last=False)
+        _ws_ticket_no_cookie_audit_ts[key] = now
+        _ws_ticket_no_cookie_audit_ts.move_to_end(key)
+        return True
+
+
+def _reset_ws_ticket_no_cookie_audit_rate_limit() -> None:
+    """Test-only: clear unauthenticated ws-ticket audit rate-limit buckets."""
+    with _ws_ticket_no_cookie_audit_lock:
+        _ws_ticket_no_cookie_audit_ts.clear()
+
+
+def ws_ticket_no_cookie_unauth_response(
+    request: Request, *, login_url: str | None = None
+) -> JSONResponse:
+    """401 response for unauthenticated ``/api/auth/ws-ticket`` with ``Retry-After: 30`` and 1/60s per-IP audit."""
+    if _should_audit_ws_ticket_no_cookie(_client_ip(request)):
+        _audit(
+            request,
+            AuditEvent.SESSION_VERIFY_FAILURE,
+            reason="no_cookie",
+            path=request.url.path,
+        )
+    resolved_login_url = login_url if login_url is not None else f"{_prefix(request)}/login"
+    return JSONResponse(
+        {
+            "error": "unauthenticated",
+            "detail": "Unauthorized",
+            "reason": "no_cookie",
+            "login_url": resolved_login_url,
+        },
+        status_code=401,
+        headers={"Retry-After": _WS_TICKET_UNAUTH_RETRY_AFTER},
+    )
+
+
 @router.post("/api/auth/ws-ticket", name="auth_ws_ticket")
 async def api_auth_ws_ticket(request: Request):
     """Mint a 30s single-use ticket for a WS upgrade (browsers cannot set
     ``Authorization`` on the upgrade); one ticket per WS."""
-    sess = _require_session(request)
+    sess = getattr(request.state, "session", None)
+    if sess is None:
+        return ws_ticket_no_cookie_unauth_response(request)
     from hermes_cli.dashboard_auth.ws_tickets import TTL_SECONDS, mint_ticket
     # On the gateway's Webapp the ticket carries the login's sign-in binding, so the socket it opens
     # closes at sign-out (``hermes_cli.webapp_sign_in``).

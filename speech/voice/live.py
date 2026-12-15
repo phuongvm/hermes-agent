@@ -124,7 +124,7 @@ def _chatgpt_sign_in(read_only: bool) -> Optional[LiveCredential]:
         creds = auth_codex.resolve_codex_runtime_credentials(read_only=read_only)
     except (AuthError, httpx.HTTPError, OSError) as exc:
         # A refresh the login server cannot answer must not block a working API key (auto).
-        logger.warning("GPT-Live: the ChatGPT sign-in is unavailable (%s)", type(exc).__name__)
+        logger.debug("GPT-Live: the ChatGPT sign-in is unavailable (%s)", type(exc).__name__)
         return None
     token = str(creds.get("api_key") or "").strip()
     base = str(creds.get("base_url") or "").strip().rstrip("/")
@@ -183,7 +183,7 @@ def _nous_login(read_only: bool) -> _NousLogin:
                 NOUS_GATEWAY_VENDOR, gateway_builder=managed_tool_gateway.build_vendor_passthrough_url)
             origin, token = (gateway.gateway_origin, gateway.nous_user_token) if gateway else ("", None)
     except (ValueError, OSError) as exc:  # a bad TOOL_GATEWAY_SCHEME or an unreadable auth store: no Nous credits
-        logger.warning("GPT-Live: Nous credits are unavailable (%s)", exc)
+        logger.debug("GPT-Live: Nous credits are unavailable (%s)", exc)
         return _NousLogin()
     entitled = refresh or bool(account and account.logged_in and account.tool_gateway_entitled_for(NOUS_GATEWAY_VENDOR))
     if entitled and origin and token:

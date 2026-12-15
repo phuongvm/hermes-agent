@@ -75,7 +75,22 @@ def scope_terminal_cwd() -> str:
     return terminal_env("TERMINAL_CWD", "")
 
 
+def _is_non_local_terminal_backend() -> bool:
+    """True when the active terminal backend executes off-host (ssh, docker, modal, ...),
+    where configured paths address the remote/container filesystem rather than this host."""
+    try:
+        from terminal_backends.terminal_scope import terminal_env
+    except ImportError:
+        backend = os.environ.get("TERMINAL_ENV", "")
+    else:
+        backend = terminal_env("TERMINAL_ENV", "")
+    normalized = str(backend or "").strip().lower()
+    return bool(normalized and normalized != "local")
+
+
 def _existing_dir(raw: str, label: str) -> Path | None:
+    if _is_non_local_terminal_backend():
+        return None
     p = Path(raw).expanduser()
     if p.is_dir():
         return p
