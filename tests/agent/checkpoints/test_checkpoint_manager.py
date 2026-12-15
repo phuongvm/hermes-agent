@@ -517,7 +517,7 @@ class TestSafeRestore:
     ):
         """The file is in no checkpoint, so deleting it is unrecoverable."""
         m = self._capped_mgr(checkpoint_base, monkeypatch)
-        corpus = work_dir / "corpus.jsonl"
+        corpus = work_dir / "corpus.txt"
         corpus.write_bytes(b"original\n" + b"x" * (2 * 1024 * 1024))
         base = self._checkpoint(m, work_dir)
 
@@ -529,7 +529,7 @@ class TestSafeRestore:
         assert result["success"] is True
         assert corpus.exists(), "safe restore deleted a file no checkpoint holds"
         assert corpus.read_bytes().startswith(b"agent appended")
-        assert "corpus.jsonl" in result.get("skipped_oversize", [])
+        assert "corpus.txt" in result.get("skipped_oversize", [])
 
     def test_safe_restore_does_not_report_a_kept_file_as_restored(
         self, work_dir, checkpoint_base, monkeypatch,
@@ -537,7 +537,7 @@ class TestSafeRestore:
         """Misreporting is what made the loss silent — the user was told
         "Restored" for a path that had just been unlinked."""
         m = self._capped_mgr(checkpoint_base, monkeypatch)
-        corpus = work_dir / "corpus.jsonl"
+        corpus = work_dir / "corpus.txt"
         corpus.write_bytes(b"o" * (2 * 1024 * 1024))
         base = self._checkpoint(m, work_dir)
 

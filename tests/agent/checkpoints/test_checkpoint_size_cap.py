@@ -16,7 +16,7 @@ def history(tmp_path, monkeypatch):
     project = min((tmp_path / name for name in ("project-a", "project-b")),
                   key=lambda path: checkpoints._project_hash(str(path)))
     project.mkdir()
-    manager = checkpoints.CheckpointManager(enabled=True, max_total_size_mb=0)
+    manager = checkpoints.CheckpointManager(enabled=True, max_total_size_mb=0, max_file_size_mb=10)
     blob = project / "old.bin"
     blob.write_bytes(os.urandom(1_300_000))
     assert manager.ensure_checkpoint(str(project), "large-oldest")

@@ -134,12 +134,53 @@ def _dir_has_any_entry(directory: Path) -> bool:
     return False
 
 
+def _worktrees_ancestor(workdir: str) -> Optional[Path]:
+    """Return the ``.worktrees`` ancestor directory of *workdir*, or ``None`` if not under one."""
+    if not workdir:
+        return None
+    path = Path(workdir)
+    for ancestor in path.parents:
+        if ancestor.name.lower() == ".worktrees":
+            return ancestor
+    return None
+
+
+def _is_safe_worktree_orphan(
+    workdir: str,
+    *,
+    parent_dev: Optional[int] = None,
+    parent_ino: Optional[int] = None,
+) -> bool:
+    """True iff *workdir* was inside a ``.worktrees`` directory that is mounted and non-empty on disk,
+    and *workdir* itself is observably gone."""
+    wt_dir = _worktrees_ancestor(workdir)
+    if wt_dir is None:
+        return False
+    try:
+        target = Path(workdir)
+        if target.exists():
+            return False
+        if not wt_dir.is_dir() or not _dir_has_any_entry(wt_dir):
+            return False
+        parent = target.parent
+        if not parent.is_dir():
+            return False
+        if parent_dev is not None and parent_ino is not None:
+            st = parent.stat()
+            if (st.st_dev, st.st_ino) != (parent_dev, parent_ino):
+                return False
+        return True
+    except OSError:
+        return False
+
+
 def prune_checkpoints(
     retention_days: int = 7,
     delete_orphans: bool = True,
     checkpoint_base: Optional[Path] = None,
     max_total_size_mb: int = 0,
     orphan_allowlist: Optional[set] = None,
+    delete_worktree_orphans: bool = False,
 ) -> dict[str, int]:
     """Delete stale/orphan checkpoints and reclaim store space.
 
@@ -187,7 +228,15 @@ def prune_checkpoints(
 
     try:
         with store_lock(base):
-            return _prune_checkpoints(base, result, retention_days, delete_orphans, max_total_size_mb, orphan_allowlist)
+            return _prune_checkpoints(
+                base,
+                result,
+                retention_days,
+                delete_orphans,
+                max_total_size_mb,
+                orphan_allowlist,
+                delete_worktree_orphans=delete_worktree_orphans,
+            )
     except (PruneError, OSError) as exc:
         result["errors"] += 1
         logger.warning("Checkpoint maintenance stopped: %s", exc)
@@ -197,6 +246,8 @@ def prune_checkpoints(
 def _prune_checkpoints(
     base: Path, result: dict[str, int], retention_days: int, delete_orphans: bool,
     max_total_size_mb: int, orphan_allowlist: Optional[set],
+    *,
+    delete_worktree_orphans: bool = False,
 ) -> dict[str, int]:
     size_before = _dir_size_bytes(base)
 
@@ -240,15 +291,24 @@ def _prune_checkpoints(
         result["scanned"] += 1
         reason: Optional[str] = None
         if (
-            delete_orphans
-            and not repo["marker_unreadable"]
+            not repo["marker_unreadable"]
             and (
-                repo["workdir"] is None
-                # The frozen pre-v2 layout has no metadata channel to carry a
-                # recorded parent identity, so only the structural checks
-                # (parent present + populated / live mount point) apply here.
-                or _workdir_is_observably_gone(
-                    repo["workdir"], require_parent_identity=False,
+                (
+                    delete_orphans
+                    and (
+                        repo["workdir"] is None
+                        # The frozen pre-v2 layout has no metadata channel to carry a
+                        # recorded parent identity, so only the structural checks
+                        # (parent present + populated / live mount point) apply here.
+                        or _workdir_is_observably_gone(
+                            repo["workdir"], require_parent_identity=False,
+                        )
+                    )
+                )
+                or (
+                    delete_worktree_orphans
+                    and repo["workdir"] is not None
+                    and _is_safe_worktree_orphan(repo["workdir"])
                 )
             )
             and (orphan_allowlist is None or str(child) in orphan_allowlist)
@@ -302,13 +362,26 @@ def _prune_checkpoints(
             if not isinstance(parent_ino, int) or isinstance(parent_ino, bool):
                 parent_ino = None
             if (
-                delete_orphans
-                and (
-                    not workdir
-                    or _workdir_is_observably_gone(
-                        workdir,
-                        parent_dev=parent_dev,
-                        parent_ino=parent_ino,
+                (
+                    (
+                        delete_orphans
+                        and (
+                            not workdir
+                            or _workdir_is_observably_gone(
+                                workdir,
+                                parent_dev=parent_dev,
+                                parent_ino=parent_ino,
+                            )
+                        )
+                    )
+                    or (
+                        delete_worktree_orphans
+                        and bool(workdir)
+                        and _is_safe_worktree_orphan(
+                            workdir,
+                            parent_dev=parent_dev,
+                            parent_ino=parent_ino,
+                        )
                     )
                 )
                 and (orphan_allowlist is None or dir_hash in orphan_allowlist)
@@ -368,6 +441,7 @@ def maybe_auto_prune_checkpoints(
     delete_orphans: bool = True,
     checkpoint_base: Optional[Path] = None,
     max_total_size_mb: int = 0,
+    delete_worktree_orphans: bool = True,
 ) -> dict[str, object]:
     """Idempotent wrapper around ``prune_checkpoints`` for startup hooks.
 
@@ -402,8 +476,13 @@ def maybe_auto_prune_checkpoints(
             marker.write_text(str(now), encoding="utf-8")
         except OSError as exc:
             logger.debug("Could not write checkpoint prune marker: %s", exc)
-        result = out["result"] = prune_checkpoints(retention_days=retention_days, delete_orphans=delete_orphans,
-                                                   checkpoint_base=base, max_total_size_mb=max_total_size_mb)
+        result = out["result"] = prune_checkpoints(
+            retention_days=retention_days,
+            delete_orphans=delete_orphans,
+            checkpoint_base=base,
+            max_total_size_mb=max_total_size_mb,
+            delete_worktree_orphans=delete_worktree_orphans,
+        )
 
         total = result["deleted_orphan"] + result["deleted_stale"]
         if total > 0:
@@ -422,21 +501,25 @@ def maybe_auto_prune_checkpoints(
     return out
 
 
-def auto_prune_from_config() -> dict[str, object]:
+def auto_prune_from_config(delete_worktree_orphans: bool = True) -> dict[str, object]:
     """``maybe_auto_prune_checkpoints`` driven by the ``checkpoints:`` config section — the one
-    startup/housekeeping entry point for the CLI and the gateway. ``delete_orphans`` is never
-    honoured unattended: a missing workdir is ambiguous (deleted vs. unmounted share); orphan
-    cleanup is only via explicit ``hermes checkpoints prune``. Never raises."""
+    startup/housekeeping entry point for the CLI and the gateway. General ``delete_orphans`` is never
+    honoured unattended (a missing regular workdir may be an unmounted share), whereas deleted
+    ``.worktrees/*`` entries whose ``.worktrees`` parent exists and is non-empty on disk are safely
+    pruned when *delete_worktree_orphans* is True. Never raises."""
     try:
         from hermes_cli.config import load_config
         cfg = load_config().get("checkpoints") or {}
         if not cfg.get("auto_prune", False):
             return {"skipped": True}
+        wt_orphans = bool(cfg.get("delete_worktree_orphans", delete_worktree_orphans))
         return maybe_auto_prune_checkpoints(
             retention_days=int(cfg.get("retention_days", 7)),
             min_interval_hours=int(cfg.get("min_interval_hours", 24)),
             delete_orphans=False,
-            max_total_size_mb=int(cfg.get("max_total_size_mb", 500)))
+            max_total_size_mb=int(cfg.get("max_total_size_mb", 500)),
+            delete_worktree_orphans=wt_orphans,
+        )
     except Exception as exc:
         logger.debug("checkpoint auto-maintenance skipped: %s", exc)
         return {"skipped": True, "error": str(exc)}

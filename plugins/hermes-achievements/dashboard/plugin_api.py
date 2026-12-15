@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import APIRouter
+from starlette.concurrency import run_in_threadpool
 
 from hermes_constants import get_hermes_home, mkdir_under_hermes_home
 
@@ -854,7 +855,7 @@ def evaluate_all(force: bool = False) -> dict[str, Any]:
 
 @router.get("/achievements")
 async def achievements():
-    data = evaluate_all()
+    data = await run_in_threadpool(evaluate_all)
     payload = {k: data[k] for k in ["achievements", "unlocked_count", "discovered_count", "secret_count", "total_count", "error", "generated_at"] if k in data}
     payload["is_stale"] = _is_snapshot_stale(data)
     payload["scan_meta"] = {**(data.get("scan_meta") or {}), "status": _scan_status_payload()}
@@ -868,13 +869,13 @@ async def scan_status():
 
 @router.get("/recent-unlocks")
 async def recent_unlocks():
-    data = evaluate_all()
+    data = await run_in_threadpool(evaluate_all)
     return sorted([a for a in data["achievements"] if a["unlocked"]], key=lambda a: a.get("unlocked_at") or 0, reverse=True)[:20]
 
 
 @router.get("/sessions/{session_id}/badges")
 async def session_badges(session_id: str):
-    data = evaluate_all()
+    data = await run_in_threadpool(evaluate_all)
     session = next((s for s in data["sessions"] if s["session_id"] == session_id), None)
     if not session:
         return {"session_id": session_id, "badges": []}
@@ -883,13 +884,13 @@ async def session_badges(session_id: str):
     return {"session_id": session_id, "badges": [display_achievement({**d, **r}) for d, r in results if r["unlocked"]]}
 
 
-@router.post("/rescan")
+@router.post("/rescan", status_code=202)
 async def rescan():
-    return {"ok": True, **evaluate_all(force=True)}
+    await run_in_threadpool(_start_background_scan)
+    return {"ok": True, "accepted": True, "scan_meta": {"status": _scan_status_payload()}}
 
 
-@router.post("/reset-state")
-async def reset_state():
+def _reset_state_sync() -> dict[str, Any]:
     global _SNAPSHOT_CACHE, _SNAPSHOT_CACHE_AT
     save_state({"unlocks": {}})
     _SNAPSHOT_CACHE = None
@@ -901,3 +902,8 @@ async def reset_state():
         except Exception:
             pass
     return {"ok": True}
+
+
+@router.post("/reset-state")
+async def reset_state():
+    return await run_in_threadpool(_reset_state_sync)

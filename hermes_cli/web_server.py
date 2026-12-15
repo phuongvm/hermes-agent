@@ -666,6 +666,109 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
         return _is_trusted_local_origin(origin)
 
 
+_PLUGIN_BUDGET_PREFIX = "/api/plugins/"
+_PLUGIN_BUDGET_MAX_ELAPSED_MS = 250.0
+_PLUGIN_BUDGET_MAX_READ_BYTES = 5 * 1024 * 1024
+
+
+def _process_read_bytes() -> int:
+    """Best-effort current-process cumulative disk read bytes (Windows GetProcessIoCounters / POSIX fallback)."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_ulonglong),
+                    ("WriteOperationCount", ctypes.c_ulonglong),
+                    ("OtherOperationCount", ctypes.c_ulonglong),
+                    ("ReadTransferCount", ctypes.c_ulonglong),
+                    ("WriteTransferCount", ctypes.c_ulonglong),
+                    ("OtherTransferCount", ctypes.c_ulonglong),
+                ]
+
+            counters = _IoCounters()
+            kernel32 = ctypes.windll.kernel32
+            if kernel32.GetProcessIoCounters(kernel32.GetCurrentProcess(), ctypes.byref(counters)):
+                return int(counters.ReadTransferCount)
+            return 0
+        proc_io = Path("/proc/self/io")
+        if proc_io.is_file():
+            for line in proc_io.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("read_bytes:"):
+                    return int(line.split(":", 1)[1].strip())
+        import resource  # type: ignore[import-not-found]
+
+        return int(getattr(resource.getrusage(resource.RUSAGE_SELF), "ru_inblock", 0)) * 512
+    except Exception:
+        return 0
+
+
+class PluginApiBudgetMiddleware:
+    """Pure-ASGI telemetry middleware emitting [PLUGIN_BUDGET_EXCEEDED] on /api/plugins/* breaches."""
+
+    def __init__(
+        self,
+        asgi_app,
+        *,
+        max_elapsed_ms: float = _PLUGIN_BUDGET_MAX_ELAPSED_MS,
+        max_read_bytes: int = _PLUGIN_BUDGET_MAX_READ_BYTES,
+        clock=time.perf_counter,
+        read_bytes_reader=_process_read_bytes,
+        logger=None,
+    ) -> None:
+        self.app = asgi_app
+        self.max_elapsed_ms = float(max_elapsed_ms)
+        self.max_read_bytes = int(max_read_bytes)
+        self._clock = clock
+        self._read_bytes_reader = read_bytes_reader
+        self._logger = logger
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        if not path.startswith(_PLUGIN_BUDGET_PREFIX):
+            await self.app(scope, receive, send)
+            return
+
+        parts = path.split("/")
+        plugin_name = parts[3] if len(parts) > 3 and parts[3] else "unknown"
+        method = str(scope.get("method") or "GET")
+        status_code = 500
+
+        async def _tracking_send(message) -> None:
+            nonlocal status_code
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 200))
+            await send(message)
+
+        t0 = self._clock()
+        bytes_before = int(self._read_bytes_reader())
+        try:
+            await self.app(scope, receive, _tracking_send)
+        finally:
+            elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
+            read_bytes_delta = max(0, int(self._read_bytes_reader()) - bytes_before)
+            if elapsed_ms > self.max_elapsed_ms or read_bytes_delta > self.max_read_bytes:
+                (self._logger or _log).warning(
+                    "[PLUGIN_BUDGET_EXCEEDED] plugin=%s method=%s path=%s "
+                    "elapsed_ms=%.2f read_bytes_delta=%d read_bytes=%d status=%d",
+                    plugin_name,
+                    method,
+                    path,
+                    elapsed_ms,
+                    read_bytes_delta,
+                    read_bytes_delta,
+                    status_code,
+                )
+
+
+# Registered inside _LocalOriginCORSMiddleware and RadarIpPolicyMiddleware so CORS preflights
+# and IP-policy denies remain outermost (Starlette runs last-added middleware first).
+app.add_middleware(PluginApiBudgetMiddleware)
+
 # CORS: the trusted loopback origins only (web_server_boundary.is_trusted_local_origin, the same
 # rule the WebSocket Origin gate applies). allow_origins=["*"] on 0.0.0.0 would let any website
 # read/modify config and secrets; any local port would let a page on another port read

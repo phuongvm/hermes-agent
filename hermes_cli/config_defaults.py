@@ -493,7 +493,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # is dropped round-robin until under the cap. 0 disables.
         "max_total_size_mb": 500,
         # Skip files larger than this (MB) when staging (datasets, model weights). 0 = no filter.
-        "max_file_size_mb": 10,
+        "max_file_size_mb": 1,
         # Background sweep (CLI helper thread / gateway housekeeping tick, at most once per
         # min_interval_hours; never on the startup path — its git gc can block for tens of seconds):
         # deletes projects whose last_touch is older than retention_days, GCs the shared store when

@@ -800,9 +800,15 @@ class PluginLoaderMixin:
                                manifest.name, lang_id, locales_dir, lang_id)
 
     def _runs_in_plugin_host(self, manifest: PluginManifest) -> bool:
-        """``plugins.isolation: host`` sends every non-bundled Python plugin to the profile's host."""
-        from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
-        return manifest.source != "bundled" and isolation_mode() == ISOLATION_HOST
+        """``plugins.isolation: host`` (or ``auto_host`` for ``host_ready`` user plugins) sends Python plugins to the profile's host."""
+        from hermes_cli.plugin_isolation import ISOLATION_HOST, resolve_plugin_isolation
+        plugin_dir = Path(manifest.path) if getattr(manifest, "path", None) else None
+        mode, _reason = resolve_plugin_isolation(
+            manifest.name,
+            source=str(manifest.source or "user"),
+            plugin_dir=plugin_dir,
+        )
+        return mode == ISOLATION_HOST
 
     def _plugin_host(self) -> Any:
         """This manager's plugin host (one process per profile home), created on first use. Creation

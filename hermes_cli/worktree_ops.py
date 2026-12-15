@@ -993,14 +993,104 @@ def _worktree_lock_is_live(repo_root: str, worktree_path: str, timeout: int = 10
     return "dead" if pid is not None else "live"  # a session lock without its store: unverifiable
 
 
-# Trees Hermes names itself (``hermes -w`` sessions, subagent isolation) age on the base tier.
+# Trees Hermes names itself (``hermes -w`` sessions, subagent isolation) age on the base tier;
+# ``wt-*`` dedicated worktrees use a 48h merged/untouched threshold (2x the 24h base tier).
 _AUTO_TREE_PREFIXES = ("hermes-", "subagent-")
+_WT_TREE_PREFIXES = ("wt-",)
+_WT_DEFAULT_MAX_AGE_HOURS = 48.0
 
 
 def prune_tier_hours(name: str, max_age_hours: float) -> float:
     """Idle hours before a tree may be reclaimed: *max_age_hours* for Hermes-made trees
-    (``hermes-*``, ``subagent-*``), 3x for deliberately named ones."""
-    return max_age_hours if name.startswith(_AUTO_TREE_PREFIXES) else max_age_hours * 3
+    (``hermes-*``, ``subagent-*``), 2x (48h at the default 24h base) for ``wt-*`` worktrees,
+    and 3x for other deliberately named ones."""
+    if name.startswith(_AUTO_TREE_PREFIXES):
+        return float(max_age_hours)
+    if name.startswith(_WT_TREE_PREFIXES):
+        return float(max_age_hours * 2 if max_age_hours < _WT_DEFAULT_MAX_AGE_HOURS else max_age_hours)
+    return float(max_age_hours * 3)
+
+
+def _norm_wt_key(path: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(path))).replace("\\", "/").rstrip("/")
+
+
+def _discover_default_manifest(repo_root: Optional[str | Path]) -> Optional[Path]:
+    if not repo_root:
+        return None
+    root = Path(repo_root)
+    for base in (root, *root.parents):
+        candidate = base / "ai_agents" / "hermes-agent" / "scripts" / "cron-permanence-manifest.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_worktree_allowlist(
+    manifest_path: Optional[Path | str] = None,
+    *,
+    repo_root: Optional[str | Path] = None,
+) -> set[str]:
+    """Return normalized protected worktree paths from ``cron-permanence-manifest.json``."""
+    target = Path(manifest_path) if manifest_path is not None else _discover_default_manifest(repo_root)
+    if target is None or not target.is_file():
+        return set()
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        logger.warning("Could not parse worktree manifest %s (%s)", target, exc)
+        return set()
+    if not isinstance(payload, dict):
+        return set()
+
+    protected: set[str] = set()
+    raw_paths: list[str] = []
+    for key in ("canonical_sync_worktrees", "planned_scratch_dirs"):
+        items = payload.get(key)
+        if isinstance(items, list):
+            raw_paths.extend(str(x) for x in items if x)
+    jobs = payload.get("jobs")
+    if isinstance(jobs, list):
+        for job in jobs:
+            if isinstance(job, dict) and job.get("workdir"):
+                wd = str(job["workdir"])
+                if ".worktrees" in wd.lower():
+                    raw_paths.append(wd)
+
+    for raw in raw_paths:
+        protected.add(_norm_wt_key(raw))
+        try:
+            protected.add(_norm_wt_key(os.path.realpath(raw)))
+        except OSError:
+            pass
+    return protected
+
+
+def is_allowlisted_worktree(
+    entry: Path | str,
+    allowlist: Optional[set[str]] = None,
+    *,
+    manifest_path: Optional[Path | str] = None,
+    repo_root: Optional[str | Path] = None,
+) -> bool:
+    """True when *entry* matches or encloses/resides inside a manifest-allowlisted path."""
+    effective = (
+        allowlist
+        if allowlist is not None
+        else load_worktree_allowlist(manifest_path, repo_root=repo_root)
+    )
+    if not effective:
+        return False
+    keys = {_norm_wt_key(entry)}
+    try:
+        keys.add(_norm_wt_key(os.path.realpath(entry)))
+    except OSError:
+        pass
+    for k in keys:
+        for allowed in effective:
+            if k == allowed or k.startswith(allowed + "/") or allowed.startswith(k + "/"):
+                return True
+    return False
 
 
 def _same_path(a: Path, b: Path) -> bool:
@@ -1094,20 +1184,34 @@ def resumable_pins() -> dict:
         return {}
 
 
-def _prune_candidates(worktrees_dir: Path, max_age_hours: int, now: float, pins: Optional[dict] = None) -> list:
+def _prune_candidates(
+    worktrees_dir: Path,
+    max_age_hours: int,
+    now: float,
+    pins: Optional[dict] = None,
+    allowlist: Optional[set[str]] = None,
+) -> list:
     """Phase 1, stat-only age filter -> ``[(entry, mtime, force)]`` for trees past their soft cutoff.
 
     Kanban trees (``t_<hex>``) belong to the kanban gc. Hermes-made trees age on *max_age_hours*,
-    deliberately named trees at 3x (``prune_tier_hours``); *force* marks the hard (3x) tier. A tree a
-    resumable subagent pins (*pins*, default ``resumable_pins()``) is never a candidate while the pin lasts.
+    ``wt-*`` trees on 48h, and deliberately named trees at 3x (``prune_tier_hours``); *force* marks
+    the hard (3x) tier. Trees allowlisted in ``cron-permanence-manifest.json`` or pinned by a
+    resumable subagent (*pins*, default ``resumable_pins()``) are never candidates.
     Trees of other repositories sharing the directory are not candidates (``owned_worktree_entries``).
     """
     from agent.subagents.resumable import pin_reason
     kanban_re = re.compile(r"^t_[0-9a-f]+$")
     pins = resumable_pins() if pins is None else pins
+    repo_parent = str(worktrees_dir.parent)
+    effective_allowlist = (
+        allowlist if allowlist is not None else load_worktree_allowlist(repo_root=repo_parent)
+    )
     candidates: list = []
-    for entry in owned_worktree_entries(str(worktrees_dir.parent), worktrees_dir):
+    for entry in owned_worktree_entries(repo_parent, worktrees_dir):
         if kanban_re.match(entry.name):
+            continue
+        if effective_allowlist and is_allowlisted_worktree(entry, effective_allowlist):
+            logger.debug("Keeping allowlisted worktree %s", entry.name)
             continue
         if pins and (why := pin_reason(str(entry), pins)):
             logger.info("Keeping worktree %s: %s", entry.name, why)
@@ -1121,6 +1225,134 @@ def _prune_candidates(worktrees_dir: Path, max_age_hours: int, now: float, pins:
             continue
         candidates.append((entry, mtime, mtime <= now - (tier_hours * 3 * 3600)))
     return candidates
+
+
+def _resolve_entry_owner_repo(entry: Path, fallback_repo_root: str) -> str:
+    """Resolve the owning primary repository checkout for a worktree *entry* (including submodules)."""
+    common = _tree_common_dir(entry)
+    if common is not None:
+        porcelain = _git_out(["worktree", "list", "--porcelain"], str(entry), timeout=5) or ""
+        first_block = porcelain.split("\n\n", 1)[0]
+        for line in first_block.splitlines():
+            if line.startswith("worktree "):
+                main_wt = _normalize_git_bash_path(line[len("worktree "):].strip())
+                if main_wt:
+                    return main_wt
+    return fallback_repo_root
+
+
+def classify_stale_worktrees(
+    repo_root: str,
+    *,
+    worktrees_dir: Optional[Path | str] = None,
+    max_age_hours: float = 24.0,
+    wt_max_age_hours: float = _WT_DEFAULT_MAX_AGE_HOURS,
+    allowlist: Optional[set[str]] = None,
+    manifest_path: Optional[Path | str] = None,
+    active_paths: Optional[set[str]] = None,
+    include_foreign: bool = True,
+    now: Optional[float] = None,
+) -> list[dict]:
+    """Read-only allowlist-aware stale classification supporting ``wt-*``, ``hermes-*``, and ``subagent-*`` trees."""
+    from agent.subagents.resumable import pin_reason
+
+    now_ts = float(now if now is not None else time.time())
+    wt_root = Path(worktrees_dir) if worktrees_dir is not None else Path(repo_root) / ".worktrees"
+    if not wt_root.is_dir():
+        return []
+
+    effective_allowlist = (
+        allowlist
+        if allowlist is not None
+        else load_worktree_allowlist(manifest_path, repo_root=repo_root)
+    )
+    normalized_active: set[str] = set()
+    for p in active_paths or ():
+        if p:
+            normalized_active.add(_norm_wt_key(p))
+            try:
+                normalized_active.add(_norm_wt_key(os.path.realpath(p)))
+            except OSError:
+                pass
+
+    pins = resumable_pins()
+    kanban_re = re.compile(r"^t_[0-9a-f]+$")
+    if include_foreign:
+        try:
+            entries = sorted(e for e in wt_root.iterdir() if e.is_dir())
+        except OSError:
+            return []
+    else:
+        entries = owned_worktree_entries(repo_root, wt_root)
+
+    merge_cache = _load_worktree_merge_cache()
+    decisions: list[dict] = []
+
+    for entry in entries:
+        name = entry.name
+        is_wt = name.startswith(_WT_TREE_PREFIXES)
+        tier_hours = float(wt_max_age_hours) if is_wt else prune_tier_hours(name, max_age_hours)
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        age_hours = max(0.0, (now_ts - mtime) / 3600.0)
+
+        def _rec(action: str, reason: str, lock_state: Optional[str] = None) -> dict:
+            return {
+                "name": name,
+                "path": str(entry),
+                "action": action,
+                "reason": reason,
+                "age_hours": round(age_hours, 2),
+                "tier_hours": tier_hours,
+                "is_wt_prefix": is_wt,
+                "lock_state": lock_state,
+            }
+
+        if kanban_re.match(name):
+            decisions.append(_rec("skip-kanban", "owned by kanban gc"))
+            continue
+        if is_allowlisted_worktree(entry, effective_allowlist):
+            decisions.append(_rec("skip-allowlisted", "protected by cron-permanence-manifest allowlist"))
+            continue
+        if normalized_active and is_allowlisted_worktree(entry, normalized_active):
+            decisions.append(_rec("skip-active", "active process handle or container bind mount"))
+            continue
+        if pins and (why := pin_reason(str(entry), pins)):
+            decisions.append(_rec("skip-pinned", str(why)))
+            continue
+        if age_hours < tier_hours:
+            decisions.append(_rec("skip-young", f"age {age_hours:.1f}h < {tier_hours:.1f}h threshold"))
+            continue
+
+        owner_repo = _resolve_entry_owner_repo(entry, repo_root)
+        if _worktree_is_dirty(str(entry), owner_repo, timeout=5):
+            decisions.append(_rec("skip-dirty", "uncommitted or untracked changes"))
+            continue
+
+        keep_branch = False
+        if _worktree_has_unpushed_commits(str(entry), timeout=5):
+            merged = _worktree_commits_all_merged_upstream(str(entry), timeout=15, cache=merge_cache)
+            if not merged:
+                decisions.append(_rec("skip-unmerged", "unpushed or unmerged commits"))
+                continue
+
+        lock_state = _worktree_lock_is_live(owner_repo, str(entry), timeout=5)
+        if lock_state == "live":
+            decisions.append(_rec("skip-locked", "live hermes worktree lock", lock_state))
+            continue
+
+        blocked = removal_blocked(str(entry))
+        if blocked:
+            decisions.append(_rec("skip-blocked", blocked[1], lock_state))
+            continue
+
+        decisions.append(
+            _rec("reap-keep-branch" if keep_branch else "reap", "clean and merged/untouched", lock_state)
+        )
+
+    return decisions
 
 
 def _classify_prune_candidates(repo_root: str, candidates: list) -> list:

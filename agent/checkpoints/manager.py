@@ -157,6 +157,18 @@ DEFAULT_EXCLUDES = [
     # hundreds of MB of cache that are never project state.
     "chrome_cdp_profile/",
     "agent-browser-chrome-*/",
+    # Generated AST/archify outputs, images, git packs, SQLite DBs, JSONL logs, and quarantine dirs
+    "graphify-out/",
+    "*.png",
+    "*.gif",
+    "*.jpg",
+    "*.webp",
+    "*.pack",
+    "*.db",
+    "*.db-*",
+    "*.jsonl",
+    ".archify/",
+    "quarantine/",
 ]
 
 # Git subprocess timeout (seconds).
@@ -908,7 +920,7 @@ class CheckpointManager:
         enabled: bool = False,
         max_snapshots: int = 20,
         max_total_size_mb: int = 500,
-        max_file_size_mb: int = 10,
+        max_file_size_mb: int = 1,
     ):
         self.enabled = enabled
         self.max_snapshots = max(1, int(max_snapshots))

@@ -115,7 +115,14 @@ def _hosted_update_loads(plugin: dict) -> bool:
     updated dashboard API (it then serves it; a failure leaves it on the version it had). True without
     asking when the plugin runs in this process. Call after the trust gates passed: it runs the code."""
     from hermes_cli import plugin_isolation
-    if plugin.get("source") in ("bundled", "project") or plugin_isolation.isolation_mode() != plugin_isolation.ISOLATION_HOST:
+    if plugin.get("source") in ("bundled", "project"):
+        return True
+    resolved_mode, _reason = plugin_isolation.resolve_plugin_isolation(
+        str(plugin.get("name") or ""),
+        source=str(plugin.get("source") or "user"),
+        plugin_dir=Path(plugin["_dir"]).parent,
+    )
+    if resolved_mode != plugin_isolation.ISOLATION_HOST:
         return True
     name, dashboard_dir = plugin["name"], str(plugin["_dir"])
     try:

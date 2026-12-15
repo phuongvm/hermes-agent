@@ -27,6 +27,7 @@ import importlib.util
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional
@@ -35,7 +36,8 @@ logger = logging.getLogger("hermes_cli.plugins")
 
 ISOLATION_IN_PROCESS = "in_process"
 ISOLATION_HOST = "host"
-_ISOLATION_MODES = frozenset({ISOLATION_IN_PROCESS, ISOLATION_HOST})
+ISOLATION_AUTO_HOST = "auto_host"
+_ISOLATION_MODES = frozenset({ISOLATION_IN_PROCESS, ISOLATION_HOST, ISOLATION_AUTO_HOST})
 
 # ctx methods that hand a plugin (or receive from it) live objects no process boundary can carry:
 # raw platform SDK clients, argparse parsers, adapter classes bound to the gateway's event loop, the
@@ -115,6 +117,119 @@ def isolation_mode(config: Optional[Mapping[str, Any]] = None) -> str:
                        raw, ", ".join(sorted(_ISOLATION_MODES)))
         return ISOLATION_IN_PROCESS
     return mode
+
+
+_AUDIT_CACHE_MAX = 256
+_AUDIT_CACHE_LOCK = threading.Lock()
+_AUDIT_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], Any] = {}
+
+
+def _clear_audit_cache() -> None:
+    with _AUDIT_CACHE_LOCK:
+        _AUDIT_CACHE.clear()
+
+
+def _plugin_dir_audit_signature(plugin_dir: Path) -> tuple[tuple[str, int, int], ...]:
+    """Stat-only mtime/size signature over manifest and Python files in *plugin_dir*."""
+    from hermes_cli.plugin_isolation_audit import _python_files
+
+    candidates: list[Path] = [
+        plugin_dir / "plugin.yaml",
+        plugin_dir / "plugin.yml",
+        plugin_dir / "dashboard" / "manifest.json",
+    ]
+    if plugin_dir.is_dir():
+        candidates.extend(_python_files(plugin_dir))
+    entries: list[tuple[str, int, int]] = []
+    for path in candidates:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        try:
+            rel = str(path.relative_to(plugin_dir))
+        except ValueError:
+            rel = str(path)
+        entries.append((rel, int(st.st_mtime_ns), int(st.st_size)))
+    return tuple(entries)
+
+
+def _cached_audit_plugin_dir(plugin_dir: Path) -> Any:
+    from hermes_cli import plugin_isolation_audit
+
+    norm_key = os.path.normcase(os.path.abspath(str(plugin_dir)))
+    sig = _plugin_dir_audit_signature(plugin_dir)
+    cache_key = (norm_key, sig)
+    with _AUDIT_CACHE_LOCK:
+        cached = _AUDIT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    report = plugin_isolation_audit.audit_plugin_dir(plugin_dir)
+    with _AUDIT_CACHE_LOCK:
+        if len(_AUDIT_CACHE) >= _AUDIT_CACHE_MAX:
+            _AUDIT_CACHE.pop(next(iter(_AUDIT_CACHE)), None)
+        _AUDIT_CACHE[cache_key] = report
+    return report
+
+
+def resolve_plugin_isolation(
+    name: str,
+    *,
+    source: str = "user",
+    plugin_dir: Optional[Path] = None,
+    config: Optional[Mapping[str, Any]] = None,
+) -> tuple[str, str]:
+    """Shared decision seam returning ``(effective_mode, reason)`` for one plugin.
+
+    * ``bundled`` and ``project`` plugins always stay ``in_process`` here (project dashboard APIs
+      remain blocked by ``web_server_dashboard``'s ``GHSA-5qr3-c538-wm9j`` gate).
+    * ``plugins.isolation: host`` stays strictly fail-closed (no in-process fallback).
+    * ``plugins.isolation: auto_host`` honors ``plugins.isolation_overrides.<name>`` first, then
+      consults memoized ``audit_plugin_dir(plugin_dir).host_ready`` so host-ready user plugins run
+      out-of-process while ``host_ready=False`` plugins (``camofox``, ``deskrpg``) remain in-process.
+    """
+    if os.environ.get(HOST_PROCESS_ENV) == "1":
+        return ISOLATION_IN_PROCESS, "inside plugin_host_child"
+    if source in ("bundled", "project"):
+        return ISOLATION_IN_PROCESS, f"source={source} stays in-process"
+
+    mode = isolation_mode(config)
+    if mode == ISOLATION_IN_PROCESS:
+        return ISOLATION_IN_PROCESS, "plugins.isolation=in_process"
+    if mode == ISOLATION_HOST:
+        return ISOLATION_HOST, "plugins.isolation=host (strict fail-closed)"
+
+    # mode == ISOLATION_AUTO_HOST
+    overrides = _plugins_config(config).get("isolation_overrides")
+    if isinstance(overrides, Mapping) and name in overrides and overrides[name] is not None:
+        ov = str(overrides[name]).strip().lower().replace("-", "_")
+        if ov in (ISOLATION_HOST, ISOLATION_IN_PROCESS):
+            return ov, f"plugins.isolation_overrides.{name}={ov}"
+        logger.warning(
+            "plugins.isolation_overrides.%s=%r is not 'host' or 'in_process'; falling back to static audit",
+            name,
+            overrides[name],
+        )
+
+    if plugin_dir is None:
+        reason = "auto_host fallback (host_ready=False): no plugin_dir on disk to audit"
+        logger.info("Plugin '%s': auto_host keeping in-process (%s)", name, reason)
+        return ISOLATION_IN_PROCESS, reason
+
+    pdir = Path(plugin_dir)
+    if not pdir.is_dir():
+        reason = f"auto_host fallback (host_ready=False): plugin_dir {pdir} not found"
+        logger.info("Plugin '%s': auto_host keeping in-process (%s)", name, reason)
+        return ISOLATION_IN_PROCESS, reason
+
+    report = _cached_audit_plugin_dir(pdir)
+    if report.host_ready:
+        return ISOLATION_HOST, f"auto_host: host_ready=True (verdict={report.verdict})"
+
+    reasons_txt = "; ".join(report.reasons) or f"verdict={report.verdict}"
+    reason = f"auto_host fallback (host_ready=False): {reasons_txt}"
+    logger.info("Plugin '%s': auto_host keeping in-process (%s)", name, reason)
+    return ISOLATION_IN_PROCESS, reason
 
 
 def host_launcher(config: Optional[Mapping[str, Any]] = None, *, home: Any = None) -> list[str]:

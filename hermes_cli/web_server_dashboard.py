@@ -1528,8 +1528,13 @@ def _mount_one_plugin_api(app, plugin: dict[str, Any], enabled_set: set, disable
         _log.debug("Plugin %s: skipping API mount (%s)", plugin.get("name", ""), skip)
         return False
     if plugin.get("source") not in ("bundled", "project"):
-        from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
-        if isolation_mode() == ISOLATION_HOST:
+        from hermes_cli.plugin_isolation import ISOLATION_HOST, resolve_plugin_isolation
+        resolved_mode, _reason = resolve_plugin_isolation(
+            str(plugin.get("name") or ""),
+            source=str(plugin.get("source") or "user"),
+            plugin_dir=Path(plugin["_dir"]).parent,
+        )
+        if resolved_mode == ISOLATION_HOST:
             _mount_hosted_plugin_api(app, plugin, api_file_name)
             return True
     if plugin.get("source") == "project":

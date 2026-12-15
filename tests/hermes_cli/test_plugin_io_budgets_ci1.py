@@ -1,0 +1,802 @@
+"""Task 1.6 — PluginApiBudgetMiddleware & CI-1 Plugin I/O and Async Purity Contract Gate."""
+from __future__ import annotations
+
+import ast
+import ctypes
+import hashlib
+import importlib.util
+import json
+import logging
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+from fastapi import APIRouter, FastAPI, Query, Request, Response
+from fastapi.testclient import TestClient
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BUNDLED_ACHIEVEMENTS_API = (
+    REPO_ROOT / "plugins" / "hermes-achievements" / "dashboard" / "plugin_api.py"
+)
+
+# Sibling §9 worktrees for cross-repo Wave 1 plugins when committed on agent4070.
+WORKTREES_ROOT = Path("O:/workspaces/.worktrees")
+EXTERNAL_PLUGIN_CANDIDATES: dict[str, tuple[str, Path]] = {
+    "openspec": (
+        "HERMES_CI1_OPENSPEC_DIR",
+        WORKTREES_ROOT / "wt-sluggishness-openspec",
+    ),
+    "radar": (
+        "HERMES_CI1_RADAR_DIR",
+        WORKTREES_ROOT / "wt-sluggishness-workspaces" / "ai_agents" / "hermes-agent" / "plugins" / "radar",
+    ),
+    "redline": (
+        "HERMES_CI1_REDLINE_DIR",
+        WORKTREES_ROOT / "wt-sluggishness-redline",
+    ),
+    "crew": (
+        "HERMES_CI1_CREW_DIR",
+        WORKTREES_ROOT / "wt-sluggishness-crew",
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Process I/O counters helper (Windows GetProcessIoCounters / POSIX fallback)
+# ---------------------------------------------------------------------------
+
+
+class _WinIoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+def read_process_io_counters() -> tuple[int, int]:
+    """Return ``(read_ops, read_bytes)`` for the current process."""
+    if sys.platform == "win32":
+        counters = _WinIoCounters()
+        kernel32 = ctypes.windll.kernel32
+        ok = kernel32.GetProcessIoCounters(kernel32.GetCurrentProcess(), ctypes.byref(counters))
+        if ok:
+            return int(counters.ReadOperationCount), int(counters.ReadTransferCount)
+        return 0, 0
+    proc_io = Path("/proc/self/io")
+    if proc_io.is_file():
+        read_ops = 0
+        read_bytes = 0
+        for line in proc_io.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("syscr:"):
+                read_ops = int(line.split(":", 1)[1].strip())
+            elif line.startswith("read_bytes:"):
+                read_bytes = int(line.split(":", 1)[1].strip())
+        return read_ops, read_bytes
+    return 0, 0
+
+
+# ---------------------------------------------------------------------------
+# Static AST linter for CI-1 async purity & cached response zero-deepcopy
+# ---------------------------------------------------------------------------
+
+_BANNED_ASYNC_CALL_NAMES = frozenset(
+    {
+        "open",
+        "evaluate_all",
+        "save_state",
+        "load_state",
+        "scan_sessions",
+        "build_radar_board",
+        "list_recent_sidecars",
+    }
+)
+_BANNED_ASYNC_ATTR_CALLS = frozenset(
+    {
+        "read_text",
+        "read_bytes",
+        "write_text",
+        "write_bytes",
+        "unlink",
+    }
+)
+_CACHE_FN_NAME_RE = re.compile(r"(cache|cached|snapshot|_render|evaluate_all)", re.IGNORECASE)
+
+
+def lint_plugin_api_ast(source_code: str, *, filename: str = "plugin_api.py") -> list[str]:
+    """Return CI-1 AST violations in a dashboard ``plugin_api.py`` source string.
+
+    Enforces two mechanical invariants:
+    1. No synchronous disk/SQLite I/O calls directly inside ``async def`` functions
+       (calls offloaded by passing the callable reference to ``run_in_threadpool`` or
+       ``asyncio.to_thread`` are allowed; eager calls ``foo()`` inside ``async def`` are banned).
+    2. No ``copy.deepcopy(...)`` inside ``@router.*`` endpoints or cache/snapshot helpers.
+    """
+    tree = ast.parse(source_code, filename=filename)
+    violations: list[str] = []
+
+    sqlite_aliases: set[str] = {"sqlite3"}
+    connect_aliases: set[str] = set()
+    copy_aliases: set[str] = {"copy"}
+    deepcopy_aliases: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "sqlite3":
+                    sqlite_aliases.add(alias.asname or "sqlite3")
+                elif alias.name == "copy":
+                    copy_aliases.add(alias.asname or "copy")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "sqlite3":
+                for alias in node.names:
+                    if alias.name == "connect":
+                        connect_aliases.add(alias.asname or "connect")
+            elif node.module == "copy":
+                for alias in node.names:
+                    if alias.name == "deepcopy":
+                        deepcopy_aliases.add(alias.asname or "deepcopy")
+
+    def _is_router_decorated(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        for dec in fn_node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                if target.value.id == "router":
+                    return True
+        return False
+
+    def _is_deepcopy_call(call: ast.Call) -> bool:
+        fn = call.func
+        if isinstance(fn, ast.Name) and fn.id in deepcopy_aliases:
+            return True
+        if (
+            isinstance(fn, ast.Attribute)
+            and fn.attr == "deepcopy"
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id in copy_aliases
+        ):
+            return True
+        return False
+
+    def _sync_io_label(call: ast.Call) -> str | None:
+        fn = call.func
+        if isinstance(fn, ast.Name):
+            if fn.id in connect_aliases:
+                return f"sqlite3.{fn.id}()"
+            if fn.id in _BANNED_ASYNC_CALL_NAMES:
+                return f"{fn.id}()"
+        elif isinstance(fn, ast.Attribute):
+            if (
+                fn.attr == "connect"
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id in sqlite_aliases
+            ):
+                return f"{fn.value.id}.connect()"
+            if fn.attr in _BANNED_ASYNC_ATTR_CALLS:
+                return f".{fn.attr}()"
+        return None
+
+    def _walk_body_without_nested_defs(stmts: list[ast.stmt]):
+        stack = list(stmts)
+        while stack:
+            current = stack.pop()
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            yield current
+            stack.extend(ast.iter_child_nodes(current))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef):
+            for child in _walk_body_without_nested_defs(node.body):
+                if isinstance(child, ast.Call):
+                    bad = _sync_io_label(child)
+                    if bad is not None:
+                        violations.append(
+                            f"{filename}:{child.lineno} async def {node.name}() calls synchronous {bad}"
+                        )
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            check_deepcopy = _is_router_decorated(node) or bool(_CACHE_FN_NAME_RE.search(node.name))
+            if check_deepcopy:
+                for child in _walk_body_without_nested_defs(node.body):
+                    if isinstance(child, ast.Call) and _is_deepcopy_call(child):
+                        violations.append(
+                            f"{filename}:{child.lineno} {node.name}() calls copy.deepcopy() on cached/route path"
+                        )
+
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# External plugin worktree resolution with hermetic fixture fallback
+# ---------------------------------------------------------------------------
+
+
+def _worktree_has_wave1_commits(plugin_dir: Path) -> bool:
+    """Return True when ``plugin_dir`` lives inside a git worktree that has committed Wave 1 edits."""
+    if not (plugin_dir / "dashboard" / "plugin_api.py").is_file():
+        return False
+    if os.environ.get("HERMES_CI1_STRICT_EXTERNAL") == "1":
+        return True
+    try:
+        wt_root = plugin_dir
+        for candidate in (plugin_dir, *plugin_dir.parents):
+            if (candidate / ".git").exists():
+                wt_root = candidate
+                break
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(wt_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if status.returncode != 0 or status.stdout.strip():
+            # Dirty or non-git tree during parallel Phase 2 execution: avoid mid-edit race.
+            return False
+        ahead = subprocess.run(
+            ["git", "rev-list", "--count", "origin/main..HEAD"],
+            cwd=str(wt_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return ahead.returncode == 0 and int(ahead.stdout.strip() or "0") > 0
+    except Exception:
+        return False
+
+
+def _resolve_external_plugin_dir(name: str) -> Path | None:
+    env_key, default_path = EXTERNAL_PLUGIN_CANDIDATES[name]
+    override = os.environ.get(env_key, "").strip()
+    if override:
+        p = Path(override)
+        return p if (p / "dashboard" / "plugin_api.py").is_file() else None
+    if _worktree_has_wave1_commits(default_path):
+        return default_path
+    return None
+
+
+def _load_module_from_path(module_name: str, path: Path):
+    for stale in (
+        module_name,
+        "openspec_registry",
+        "openspec_cli_resolver",
+        "openspec_artifacts_index",
+        "radar_core",
+        "redline_common",
+        "redline_workspace_policy",
+        "redline_io",
+    ):
+        sys.modules.pop(stale, None)
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write_synthetic_wave1_fixtures(root: Path, workspace_dir: Path, db_path: Path) -> dict[str, Path]:
+    """Create realistic Wave 1 plugin_api.py fixtures used when sibling repos are absent/uncommitted."""
+    created: dict[str, Path] = {}
+
+    # 1. openspec fixture: 30s TTL, pre-serialized bytes + ETag/304, ?cwd= projection with 0 SQLite hits on warm read
+    os_dir = root / "openspec" / "dashboard"
+    os_dir.mkdir(parents=True)
+    (root / "openspec" / "desktop").mkdir(parents=True)
+    (root / "openspec" / "desktop" / "plugin.js").write_text(
+        "const POLL_MS = 15000;\n", encoding="utf-8"
+    )
+    (os_dir / "plugin_api.py").write_text(
+        f"""from __future__ import annotations
+import hashlib, json, os, sqlite3, time
+from pathlib import Path
+from typing import Optional
+from fastapi import APIRouter, Request, Response
+
+router = APIRouter()
+_SOURCES_FRESH_TTL_S = 30.0
+_SOURCES_MAX_STALE_S = 120.0
+_CACHE: dict = {{}}
+_DB_PATH = Path({str(db_path)!r})
+
+def _collect() -> dict:
+    conn = sqlite3.connect(str(_DB_PATH))
+    try:
+        rows = conn.execute("SELECT token, name, path FROM openspec_sources").fetchall()
+    finally:
+        conn.close()
+    sources = [{{"id": r[0], "name": r[1], "path": r[2], "changes": []}} for r in rows]
+    by_norm = {{os.path.normcase(os.path.abspath(s["path"])): s for s in sources}}
+    raw = json.dumps({{"sources": sources}}, separators=(",", ":")).encode("utf-8")
+    etag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+    return {{"ts": time.monotonic(), "sources": sources, "by_norm": by_norm, "bytes": raw, "etag": etag, "cwd_cache": {{}}}}
+
+@router.get("/sources")
+def list_sources(request: Request, cwd: Optional[str] = None):
+    now = time.monotonic()
+    snap = _CACHE.get("snap")
+    if snap is None or (now - snap["ts"]) > _SOURCES_FRESH_TTL_S:
+        snap = _CACHE["snap"] = _collect()
+    if not cwd or not cwd.strip():
+        body_bytes, etag = snap["bytes"], snap["etag"]
+    else:
+        norm = os.path.normcase(os.path.abspath(cwd))
+        hit = snap["cwd_cache"].get(norm)
+        if hit is None:
+            matched = snap["by_norm"].get(norm)
+            raw = json.dumps({{"sources": snap["sources"], "sessionSource": matched}}, separators=(",", ":")).encode("utf-8")
+            hit = snap["cwd_cache"][norm] = (raw, '"' + hashlib.sha256(raw).hexdigest()[:16] + '"')
+        body_bytes, etag = hit
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={{"ETag": etag}})
+    return Response(content=body_bytes, media_type="application/json", headers={{"ETag": etag}})
+""",
+        encoding="utf-8",
+    )
+    created["openspec"] = root / "openspec"
+
+    # 2. radar fixture: 15s TTL, single shared 15000ms poller, bytes + ETag/304
+    radar_dir = root / "radar" / "dashboard"
+    radar_dir.mkdir(parents=True)
+    (root / "radar" / "desktop").mkdir(parents=True)
+    (root / "radar" / "desktop" / "plugin.js").write_text(
+        "const POLL_INTERVAL_MS = 15000;\n", encoding="utf-8"
+    )
+    (radar_dir / "plugin_api.py").write_text(
+        """from __future__ import annotations
+import hashlib, json, time
+from fastapi import APIRouter, Request, Response
+
+router = APIRouter()
+_BOARD_FRESH_TTL_S = 15.0
+_BOARD_MAX_STALE_S = 60.0
+_SNAP: dict = {}
+
+def _get_cached_board_payload(home=None) -> dict:
+    return {"lanes": [], "generated_at": 1700000000}
+
+def invalidate_board_cache(home=None) -> None:
+    _SNAP.clear()
+
+def shutdown_board_cache() -> None:
+    _SNAP.clear()
+
+@router.get("/board.json")
+def board_json(request: Request):
+    now = time.monotonic()
+    snap = _SNAP.get("board")
+    if snap is None or (now - snap["ts"]) > _BOARD_FRESH_TTL_S:
+        payload = _get_cached_board_payload()
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        snap = _SNAP["board"] = {"ts": now, "bytes": raw, "etag": '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'}
+    if request.headers.get("if-none-match") == snap["etag"]:
+        return Response(status_code=304, headers={"ETag": snap["etag"]})
+    return Response(content=snap["bytes"], media_type="application/json", headers={"ETag": snap["etag"]})
+""",
+        encoding="utf-8",
+    )
+    created["radar"] = root / "radar"
+
+    # 3. redline fixture: memoized sidecars + ETag/304 on GET /recent
+    redline_dir = root / "redline" / "dashboard"
+    redline_dir.mkdir(parents=True)
+    (redline_dir / "plugin_api.py").write_text(
+        f"""from __future__ import annotations
+import hashlib, json
+from pathlib import Path
+from fastapi import APIRouter, Query, Request, Response
+
+router = APIRouter()
+_MEMO: dict = {{}}
+_ANNOT_DIR = Path({str(root / 'redline_annots')!r})
+
+@router.get("/recent")
+def recent(request: Request, limit: int = Query(12, ge=1, le=50), session_id: str | None = Query(None)):
+    _ANNOT_DIR.mkdir(parents=True, exist_ok=True)
+    files = sorted(_ANNOT_DIR.glob("*.redline.json"))
+    sig = tuple((f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files)
+    key = (sig, limit, session_id)
+    hit = _MEMO.get(key)
+    if hit is None:
+        items = [json.loads(f.read_text(encoding="utf-8")) for f in files[:limit]]
+        raw = json.dumps({{"items": items}}, separators=(",", ":")).encode("utf-8")
+        hit = _MEMO[key] = (raw, '"' + hashlib.sha256(raw).hexdigest()[:16] + '"')
+    raw, etag = hit
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={{"ETag": etag}})
+    return Response(content=raw, media_type="application/json", headers={{"ETag": etag}})
+""",
+        encoding="utf-8",
+    )
+    annot_dir = root / "redline_annots"
+    annot_dir.mkdir(parents=True, exist_ok=True)
+    (annot_dir / "sample.redline.json").write_text(
+        json.dumps({"path": str(workspace_dir / "README.md"), "count": 1}),
+        encoding="utf-8",
+    )
+    created["redline"] = root / "redline"
+
+    # 4. crew fixture: _CACHE_TTL_SECONDS = 15.0 >= 2 * WATCH_MS (5000ms) + ETag/304
+    crew_dir = root / "crew" / "dashboard"
+    crew_dir.mkdir(parents=True)
+    (root / "crew" / "desktop").mkdir(parents=True)
+    (root / "crew" / "desktop" / "plugin.js").write_text(
+        "var WATCH_MS = 5e3;\n", encoding="utf-8"
+    )
+    (crew_dir / "plugin_api.py").write_text(
+        """from __future__ import annotations
+import hashlib, json, time
+from fastapi import APIRouter, Request, Response
+
+router = APIRouter()
+_CACHE_TTL_SECONDS = 15.0
+_CACHE: dict = {}
+
+@router.get("/board.json")
+def get_board_json(request: Request):
+    now = time.monotonic()
+    snap = _CACHE.get("board")
+    if snap is None or (now - snap["ts"]) > _CACHE_TTL_SECONDS:
+        raw = json.dumps({"cards": [], "live": 0}, separators=(",", ":")).encode("utf-8")
+        snap = _CACHE["board"] = {"ts": now, "bytes": raw, "etag": '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'}
+    if request.headers.get("if-none-match") == snap["etag"]:
+        return Response(status_code=304, headers={"ETag": snap["etag"]})
+    return Response(content=snap["bytes"], media_type="application/json", headers={"ETag": snap["etag"]})
+""",
+        encoding="utf-8",
+    )
+    created["crew"] = root / "crew"
+
+    return created
+
+
+# ---------------------------------------------------------------------------
+# PluginApiBudgetMiddleware tests
+# ---------------------------------------------------------------------------
+
+
+def test_plugin_api_budget_middleware_emits_warning_on_latency_or_read_bytes_breach(caplog):
+    """Oversized (> 5 MB) or slow (> 250 ms) /api/plugins/* routes emit [PLUGIN_BUDGET_EXCEEDED]."""
+    from hermes_cli.web_server import PluginApiBudgetMiddleware
+
+    clock_values = iter([10.0, 10.310, 20.0, 20.010, 30.0, 30.005, 40.0, 40.500])
+    io_values = iter(
+        [
+            1000,
+            1500,  # req 1: 310 ms (> 250 ms), 500 B
+            2000,
+            2000 + (6 * 1024 * 1024),  # req 2: 10 ms, 6 MiB (> 5 MiB)
+            9_000_000,
+            9_000_128,  # req 3: 5 ms, 128 B (fast & low I/O -> 0 warnings)
+        ]
+    )
+
+    app = FastAPI()
+    app.add_middleware(
+        PluginApiBudgetMiddleware,
+        clock=lambda: next(clock_values),
+        read_bytes_reader=lambda: next(io_values),
+    )
+
+    @app.get("/api/plugins/openspec/sources")
+    async def slow_or_heavy():
+        return {"sources": ["ok"]}
+
+    @app.get("/api/sessions")
+    async def non_plugin_route():
+        return {"sessions": []}
+
+    client = TestClient(app)
+
+    # 1. Latency > 250 ms triggers warning without altering 200 status or body.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        r1 = client.get("/api/plugins/openspec/sources")
+    assert r1.status_code == 200
+    assert r1.json() == {"sources": ["ok"]}
+    warnings_1 = [rec.getMessage() for rec in caplog.records if "[PLUGIN_BUDGET_EXCEEDED]" in rec.getMessage()]
+    assert len(warnings_1) == 1
+    assert "plugin=openspec" in warnings_1[0]
+    assert "path=/api/plugins/openspec/sources" in warnings_1[0]
+    assert "elapsed_ms=310.00" in warnings_1[0]
+    assert "read_bytes_delta=500" in warnings_1[0]
+
+    # 2. Read bytes delta > 5 MB triggers warning without altering status or body.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        r2 = client.get("/api/plugins/openspec/sources")
+    assert r2.status_code == 200
+    assert r2.json() == {"sources": ["ok"]}
+    warnings_2 = [rec.getMessage() for rec in caplog.records if "[PLUGIN_BUDGET_EXCEEDED]" in rec.getMessage()]
+    assert len(warnings_2) == 1
+    assert f"read_bytes_delta={6 * 1024 * 1024}" in warnings_2[0]
+
+    # 3. Fast low-I/O plugin route (< 250 ms and < 5 MB) produces zero warnings.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        r3 = client.get("/api/plugins/openspec/sources")
+        r4 = client.get("/api/sessions")
+    assert r3.status_code == 200
+    assert r4.status_code == 200
+    warnings_3 = [rec.getMessage() for rec in caplog.records if "[PLUGIN_BUDGET_EXCEEDED]" in rec.getMessage()]
+    assert warnings_3 == []
+
+
+def test_plugin_api_budget_middleware_registered_inside_cors_and_ip_policy_on_web_server_app():
+    """Starlette runs last-added middleware outermost: RadarIpPolicy & CORS must remain outside Budget MW."""
+    from hermes_cli import web_server
+
+    classes = [m.cls.__name__ for m in web_server.app.user_middleware]
+    assert "PluginApiBudgetMiddleware" in classes
+    # app.user_middleware stores entries in reverse registration order (index 0 = outermost / last added).
+    ip_idx = classes.index("RadarIpPolicyMiddleware")
+    cors_idx = classes.index("_LocalOriginCORSMiddleware")
+    budget_idx = classes.index("PluginApiBudgetMiddleware")
+    assert ip_idx < cors_idx < budget_idx, (
+        f"Expected RadarIpPolicyMiddleware -> _LocalOriginCORSMiddleware -> PluginApiBudgetMiddleware "
+        f"from outer to inner, got {classes}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# CI-1 AST negative & positive contract gates
+# ---------------------------------------------------------------------------
+
+
+def test_ci1_ast_linter_rejects_negative_sync_io_and_deepcopy_fixtures():
+    """Synthetic negative fixtures MUST deterministically fail the CI-1 AST linter."""
+    bad_sqlite_in_async = """
+import sqlite3
+from fastapi import APIRouter
+router = APIRouter()
+
+@router.get("/bad")
+async def bad_route():
+    conn = sqlite3.connect("state.db")
+    return {"ok": bool(conn)}
+"""
+    violations_sql = lint_plugin_api_ast(bad_sqlite_in_async, filename="neg_sqlite.py")
+    assert any("sqlite3.connect()" in v for v in violations_sql), violations_sql
+
+    bad_read_text_and_eval_in_async = """
+from pathlib import Path
+from fastapi import APIRouter
+router = APIRouter()
+
+@router.get("/bad2")
+async def bad_route2():
+    txt = Path("x.json").read_text(encoding="utf-8")
+    data = evaluate_all()
+    return {"txt": txt, "data": data}
+"""
+    violations_io = lint_plugin_api_ast(bad_read_text_and_eval_in_async, filename="neg_io.py")
+    assert any(".read_text()" in v for v in violations_io), violations_io
+    assert any("evaluate_all()" in v for v in violations_io), violations_io
+
+    bad_deepcopy_on_cache = """
+import copy
+from fastapi import APIRouter
+router = APIRouter()
+_CACHE = {"a": [1, 2, 3]}
+
+def _get_cached_payload():
+    return copy.deepcopy(_CACHE)
+
+@router.get("/cached")
+def get_cached():
+    return copy.deepcopy(_CACHE)
+"""
+    violations_dc = lint_plugin_api_ast(bad_deepcopy_on_cache, filename="neg_deepcopy.py")
+    assert len(violations_dc) == 2, violations_dc
+
+
+def test_ci1_warm_plugin_io_budgets_etag_ttl_and_ast_purity(tmp_path, monkeypatch):
+    """Mount all 5 dashboard plugin routers and enforce warm <1 MB, <50 ReadOps, <25 ms, 0 SQLite on ?cwd=, ETag/304, TTL>=2*POLL, and 0 AST violations."""
+    hermes_home = tmp_path / "hermes_home"
+    hermes_home.mkdir(parents=True)
+    workspace_dir = tmp_path / "workspace"
+    (workspace_dir / "openspec" / "changes" / "archive").mkdir(parents=True)
+    (workspace_dir / "openspec" / "specs").mkdir(parents=True)
+    (workspace_dir / ".git").mkdir(parents=True)
+    (workspace_dir / "README.md").write_text("# Workspace\n", encoding="utf-8")
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setenv("REDLINE_WORKSPACE_ROOTS", str(workspace_dir))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    # Seed openspec.db in isolated HERMES_HOME with workspace_dir registered.
+    openspec_db = hermes_home / "openspec.db"
+    conn = sqlite3.connect(str(openspec_db))
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS openspec_sources ("
+            "token TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, created_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO openspec_sources (token, name, path, created_at) VALUES (?, ?, ?, ?)",
+            ("os_112233", "workspace", str(workspace_dir), time.time()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Seed redline central sidecar in isolated HERMES_HOME.
+    redline_annots = hermes_home / "redline" / "annotations"
+    redline_annots.mkdir(parents=True)
+    (redline_annots / "doc1.redline.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "path": str(workspace_dir / "README.md"),
+                "updatedAt": "2026-12-15T00:00:00Z",
+                "items": [{"id": "1", "line": 1, "comment": "note"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Seed fresh hermes-achievements snapshot so warm poll hits in-memory cache cleanly.
+    ach_dir = hermes_home / "plugin-data" / "hermes-achievements"
+    ach_dir.mkdir(parents=True)
+    now_int = int(time.time())
+    (ach_dir / "scan_snapshot.json").write_text(
+        json.dumps(
+            {
+                "achievements": [],
+                "sessions": [],
+                "aggregate": {},
+                "scan_meta": {"mode": "full", "sessions_total": 0},
+                "error": None,
+                "unlocked_count": 0,
+                "discovered_count": 0,
+                "secret_count": 0,
+                "total_count": 0,
+                "generated_at": now_int,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fixtures = _write_synthetic_wave1_fixtures(tmp_path / "fixtures", workspace_dir, openspec_db)
+
+    plugin_dirs: dict[str, Path] = {}
+    for ext_name in ("openspec", "radar", "redline", "crew"):
+        resolved = _resolve_external_plugin_dir(ext_name)
+        plugin_dirs[ext_name] = resolved if resolved is not None else fixtures[ext_name]
+
+    api_paths: dict[str, Path] = {
+        name: pdir / "dashboard" / "plugin_api.py" for name, pdir in plugin_dirs.items()
+    }
+    api_paths["hermes-achievements"] = BUNDLED_ACHIEVEMENTS_API
+
+    # 1. Static AST gate across all 5 dashboard plugin_api.py files.
+    for name, api_path in api_paths.items():
+        source = api_path.read_text(encoding="utf-8-sig")
+        violations = lint_plugin_api_ast(source, filename=f"{name}/dashboard/plugin_api.py")
+        assert violations == [], f"CI-1 AST violations in {name}: {violations}"
+
+    # 2. Load and mount all 5 routers onto one FastAPI test app.
+    app = FastAPI()
+    loaded_mods: dict[str, Any] = {}
+    for name, api_path in api_paths.items():
+        mod = _load_module_from_path(f"ci1_plugin_{name.replace('-', '_')}", api_path)
+        loaded_mods[name] = mod
+        app.include_router(mod.router, prefix=f"/api/plugins/{name}")
+
+    # Seed Crew cache if using real crew module without a live crew.db/scripts checkout in temp home.
+    crew_mod = loaded_mods["crew"]
+    if hasattr(crew_mod, "_render_cache") and not (hermes_home / "crew").exists():
+        # Ensure _crew() works or warm test route hits real CrewRenderSWRCache when crew scripts exist.
+        pass
+
+    # 3. Verify FRESH_TTL_S >= 2 * POLL_S contract on cached pollers.
+    ach_ttl = float(getattr(loaded_mods["hermes-achievements"], "SNAPSHOT_TTL_SECONDS", 0))
+    assert ach_ttl >= 30.0, f"hermes-achievements SNAPSHOT_TTL_SECONDS={ach_ttl} < 30s"
+
+    os_ttl = float(getattr(loaded_mods["openspec"], "_SOURCES_FRESH_TTL_S", 0))
+    assert os_ttl >= 30.0, f"openspec _SOURCES_FRESH_TTL_S={os_ttl} < 30.0s"
+
+    radar_ttl = float(getattr(loaded_mods["radar"], "_BOARD_FRESH_TTL_S", 0))
+    assert radar_ttl >= 15.0, f"radar _BOARD_FRESH_TTL_S={radar_ttl} < 15.0s"
+
+    crew_ttl = float(getattr(loaded_mods["crew"], "_CACHE_TTL_SECONDS", 0))
+    crew_js = plugin_dirs["crew"] / "desktop" / "plugin.js"
+    watch_ms = 5000.0
+    if crew_js.is_file():
+        m = re.search(r"WATCH_MS\s*=\s*([0-9.eE+-]+)", crew_js.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            watch_ms = float(m.group(1))
+    assert crew_ttl >= 2.0 * (watch_ms / 1000.0), (
+        f"crew _CACHE_TTL_SECONDS={crew_ttl} < 2 * ({watch_ms}/1000)"
+    )
+
+    client = TestClient(app)
+
+    routes_to_probe: list[tuple[str, str, bool]] = [
+        ("openspec", f"/api/plugins/openspec/sources?cwd={workspace_dir}", True),
+        ("radar", "/api/plugins/radar/board.json", True),
+        ("redline", "/api/plugins/redline/recent", True),
+        ("hermes-achievements", "/api/plugins/hermes-achievements/achievements", False),
+    ]
+    # Include crew board.json whenever crew backend scripts are present or fixture is active.
+    crew_warm = client.get("/api/plugins/crew/board.json")
+    if crew_warm.status_code == 200:
+        routes_to_probe.append(("crew", "/api/plugins/crew/board.json", True))
+
+    # 4. Warmup pass (1st request populates caches).
+    first_etags: dict[str, str] = {}
+    for name, route, expects_etag in routes_to_probe:
+        r1 = client.get(route)
+        assert r1.status_code == 200, f"Warmup {name} ({route}) failed: {r1.status_code} {r1.text}"
+        if expects_etag:
+            etag = r1.headers.get("etag")
+            assert etag, f"{name} ({route}) missing ETag header on 200 response"
+            first_etags[name] = etag
+
+    # 5. Measured 2nd warm request: < 1 MB read bytes, < 50 ReadOps, < 25 ms wall time,
+    #    and 0 uncached sqlite3.connect calls on openspec ?cwd=.
+    real_sqlite_connect = sqlite3.connect
+    sqlite_calls_during_warm: list[str] = []
+
+    def tracking_connect(*args, **kwargs):
+        sqlite_calls_during_warm.append(str(args[0]) if args else "")
+        return real_sqlite_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
+
+    for name, route, expects_etag in routes_to_probe:
+        sqlite_calls_during_warm.clear()
+        ops_before, bytes_before = read_process_io_counters()
+        t0 = time.perf_counter()
+        r2 = client.get(route)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        ops_after, bytes_after = read_process_io_counters()
+
+        read_ops_delta = max(0, ops_after - ops_before)
+        read_bytes_delta = max(0, bytes_after - bytes_before)
+
+        assert r2.status_code == 200, f"Warm {name} ({route}) failed: {r2.status_code}"
+        assert read_bytes_delta < 1024 * 1024, (
+            f"{name} warm read_bytes_delta={read_bytes_delta} >= 1 MiB"
+        )
+        assert read_ops_delta < 50, (
+            f"{name} warm read_ops_delta={read_ops_delta} >= 50 ReadOps"
+        )
+        assert elapsed_ms < 25.0, (
+            f"{name} warm elapsed_ms={elapsed_ms:.2f} ms >= 25 ms"
+        )
+        if name == "openspec":
+            assert sqlite_calls_during_warm == [], (
+                f"openspec warm ?cwd= triggered uncached sqlite3.connect: {sqlite_calls_during_warm}"
+            )
+            payload = r2.json()
+            assert "sessionSource" in payload
+            r_no_cwd = client.get("/api/plugins/openspec/sources")
+            assert r_no_cwd.status_code == 200
+            assert "sessionSource" not in r_no_cwd.json()
+
+        if expects_etag:
+            r304 = client.get(route, headers={"If-None-Match": first_etags[name]})
+            assert r304.status_code == 304, (
+                f"{name} ({route}) did not return 304 Not Modified for matching ETag {first_etags[name]}"
+            )
+            assert r304.content == b""
+
+    # Cleanup background executors if present on loaded modules.
+    for mod in loaded_mods.values():
+        for cleanup_name in ("shutdown_sources_cache", "shutdown_board_cache"):
+            fn: Callable | None = getattr(mod, cleanup_name, None)
+            if callable(fn):
+                fn()

@@ -146,6 +146,42 @@ class _ApiRevision:
     revision: str
     app: Any
     modules: dict
+    clients: dict[bool, Any] = field(default_factory=dict)
+    _client_lock: Optional[asyncio.Lock] = field(default=None, repr=False)
+
+    async def get_client(self, authenticated: Any) -> Any:
+        import httpx
+        from hermes_cli.plugin_host_http_auth import with_hosted_admission
+
+        auth_key = authenticated is True
+        existing = self.clients.get(auth_key)
+        if existing is not None and not getattr(existing, "is_closed", False):
+            return existing
+        if self._client_lock is None:
+            self._client_lock = asyncio.Lock()
+        async with self._client_lock:
+            existing = self.clients.get(auth_key)
+            if existing is not None and not getattr(existing, "is_closed", False):
+                return existing
+            transport = httpx.ASGITransport(app=with_hosted_admission(self.app, auth_key))
+            client = httpx.AsyncClient(transport=transport, base_url="http://plugin-host")
+            self.clients[auth_key] = client
+            return client
+
+    async def close_clients(self) -> None:
+        if self._client_lock is not None:
+            async with self._client_lock:
+                pending = list(self.clients.values())
+                self.clients.clear()
+        else:
+            pending = list(self.clients.values())
+            self.clients.clear()
+        for client in pending:
+            try:
+                if not getattr(client, "is_closed", False):
+                    await client.aclose()
+            except Exception:
+                logger.debug("Failed closing superseded ASGI AsyncClient", exc_info=True)
 
 
 @dataclass
@@ -386,7 +422,19 @@ class HostRuntime:
         args, kwargs = self._decode_args(params)
         return encode(self._run(target(*args, **kwargs)))
 
-    def _asgi_app(self, params: dict[str, Any], *, strict: bool = False) -> Any:
+    def _close_revisions(self, revisions: list[_ApiRevision]) -> None:
+        """Close superseded ``_ApiRevision.clients`` on the host loop outside ``_ApiCache.lock``."""
+        seen: set[int] = set()
+        for rev in revisions:
+            if rev is None or id(rev) in seen or not rev.clients:
+                continue
+            seen.add(id(rev))
+            try:
+                self._run(rev.close_clients())
+            except Exception:
+                logger.debug("ASGI revision client teardown failed", exc_info=True)
+
+    def _asgi_revision(self, params: dict[str, Any], *, strict: bool = False) -> _ApiRevision:
         """Stage validated updates separately until a request carries the new revision.
         Delayed requests can still use the previous app without republishing it."""
         key = str(Path(str(params["dashboard_dir"])) / str(params["api_file"]))
@@ -394,29 +442,45 @@ class HostRuntime:
         cache = self.asgi_apps.get(key) or self.asgi_apps.setdefault(key, _ApiCache())
         active = cache.active
         if active and (not revision or revision == active.revision):
-            return active.app
+            return active
+        to_close: list[_ApiRevision] = []
+        chosen: Optional[_ApiRevision] = None
         with cache.lock:
             active = cache.active
             if active and (not revision or revision == active.revision):
-                return active.app
-            candidate = cache.candidate
+                return active
+            old_candidate = cache.candidate
+            candidate = old_candidate
             if not candidate or candidate.revision != revision:
                 if not strict and cache.previous and cache.previous.revision == revision:
-                    return cache.previous.app
+                    return cache.previous
                 try:
                     candidate = self._stage_asgi_app(params, revision)
                 except Exception:
                     if not active or strict:
                         raise
                     logger.warning("Updated dashboard api %s failed to load; keeping previous app", key, exc_info=True)
-                    return active.app
+                    return active
             if strict:
+                if old_candidate is not None and old_candidate is not candidate:
+                    to_close.append(old_candidate)
                 cache.candidate = candidate
+                chosen = candidate
             else:
                 _take_api_modules(params)
                 sys.modules.update(candidate.modules)
+                for superseded in (cache.previous, active, old_candidate):
+                    if superseded is not None and superseded is not candidate:
+                        to_close.append(superseded)
                 cache.previous, cache.active, cache.candidate = active, candidate, None
-            return candidate.app
+                chosen = candidate
+        if to_close:
+            self._close_revisions(to_close)
+        assert chosen is not None
+        return chosen
+
+    def _asgi_app(self, params: dict[str, Any], *, strict: bool = False) -> Any:
+        return self._asgi_revision(params, strict=strict).app
 
     def _stage_asgi_app(self, params: dict, revision: str) -> _ApiRevision:
         """Keep candidate modules off the active import path until promotion."""
@@ -454,17 +518,14 @@ class HostRuntime:
 
     def op_asgi(self, params: dict[str, Any]) -> Any:
         """Serve one dashboard API request with the plugin's FastAPI ``router``."""
-        app = self._asgi_app(params)
+        rev = self._asgi_revision(params)
 
         async def request() -> dict[str, Any]:
-            import httpx
-            from hermes_cli.plugin_host_http_auth import with_hosted_admission
-            transport = httpx.ASGITransport(app=with_hosted_admission(app, params.get("authenticated")))
-            async with httpx.AsyncClient(transport=transport, base_url="http://plugin-host") as client:
-                response = await client.request(
-                    str(params["method"]), str(params["path"]), params=str(params.get("query") or ""),
-                    headers=[tuple(h) for h in params.get("headers") or []],
-                    content=decode(params.get("body")) or b"")
+            client = await rev.get_client(params.get("authenticated"))
+            response = await client.request(
+                str(params["method"]), str(params["path"]), params=str(params.get("query") or ""),
+                headers=[tuple(h) for h in params.get("headers") or []],
+                content=decode(params.get("body")) or b"")
             return {"status": response.status_code, "headers": list(response.headers.multi_items()),
                     "body": response.content}
 
@@ -543,9 +604,20 @@ class HostRuntime:
             _evict_module_tree(module_name)
         return {"errors": errors}
 
+    def close_asgi_clients(self) -> None:
+        revisions: list[_ApiRevision] = []
+        for cache in list(self.asgi_apps.values()):
+            with cache.lock:
+                for rev in (cache.active, cache.previous, cache.candidate):
+                    if rev is not None:
+                        revisions.append(rev)
+        if revisions:
+            self._close_revisions(revisions)
+
     def op_shutdown(self, _params: dict[str, Any]) -> None:
         for plugin_key in list(self.unload_callbacks):
             self.op_unload({"plugin_key": plugin_key})
+        self.close_asgi_clients()
         self.stopped.set()
 
 
@@ -756,6 +828,7 @@ def main() -> int:
     plugin_events._session_event_forwarder = runtime.session_event
     runtime.channel.start()
     runtime.stopped.wait()
+    runtime.close_asgi_clients()
     runtime.channel.close("host shutdown")
     return 0
 
