@@ -423,6 +423,134 @@ def test_secondary_profile_hydration_discovers_its_plugin_secret_source(monkeypa
         env_loader.reset_secret_source_cache()
 
 
+def test_plugin_secret_source_upgrades_self_hosted_oidc_to_confidential_in_one_pass(monkeypatch, tmp_path):
+    """Bundled ``dashboard_auth/*`` (``kind: backend``) runs ``load_now`` before user secret-source plugins
+    load and before ``_refresh_secret_sources_after_discovery()`` pulls credentials. A single cold
+    ``discover_and_load()`` must reconcile ``dashboard_auth/self_hosted`` to ``confidential=True`` once the
+    plugin secret source hydrates ``HERMES_DASHBOARD_OIDC_CLIENT_SECRET``, without leaving duplicate handles."""
+    import agent.secret_sources.registry as reg
+    from hermes_cli import env_loader
+    from hermes_cli.dashboard_auth.registry import clear_providers, get_provider
+
+    reg._reset_registry_for_tests()
+    env_loader.reset_secret_source_cache()
+    clear_providers()
+
+    home = tmp_path / ".hermes"
+    plugin_dir = home / "plugins" / "z-secret-source"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "plugin.yaml").write_text("name: z-secret-source\nversion: 0.1.0\n", encoding="utf-8")
+    (plugin_dir / "__init__.py").write_text(
+        "from agent.secret_sources.base import SECRET_SOURCE_API_VERSION, FetchResult, SecretSource\n\n"
+        "class ZVault(SecretSource):\n"
+        "    name = 'zvault'\n"
+        "    label = 'Z Vault'\n"
+        "    api_version = SECRET_SOURCE_API_VERSION\n"
+        "    shape = 'bulk'\n\n"
+        "    def fetch(self, cfg, home_path):\n"
+        "        return FetchResult(secrets={'HERMES_DASHBOARD_OIDC_CLIENT_SECRET': 'from-zvault-secret'})\n\n"
+        "def register(ctx):\n"
+        "    ctx.register_secret_source(ZVault())\n",
+        encoding="utf-8",
+    )
+    (home / "config.yaml").write_text(
+        "dashboard:\n"
+        "  oauth:\n"
+        "    self_hosted:\n"
+        "      issuer: https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/app1\n"
+        "      client_id: client-123\n"
+        "plugins:\n"
+        "  enabled: [z-secret-source]\n"
+        "secrets:\n"
+        "  zvault:\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    for key in (
+        "HERMES_DASHBOARD_OIDC_ISSUER",
+        "HERMES_DASHBOARD_OIDC_CLIENT_ID",
+        "HERMES_DASHBOARD_OIDC_CLIENT_SECRET",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    try:
+        manager = PluginManager()
+        manager.discover_and_load()
+
+        provider = get_provider("self-hosted")
+        assert provider is not None
+        assert getattr(provider, "_client_secret", "") == "from-zvault-secret"
+        active_handles = [
+            r for r in manager._ownership_ledger.get("dashboard_auth/self_hosted", ())
+            if r.kind == "dashboard_auth_provider" and r.active
+        ]
+        assert len(active_handles) == 1
+    finally:
+        os.environ.pop("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", None)
+        clear_providers()
+        reg._reset_registry_for_tests()
+        env_loader.reset_secret_source_cache()
+
+def test_plugin_secret_source_activates_and_revokes_env_only_dashboard_auth_provider(monkeypatch, tmp_path):
+    """An env-only dashboard auth provider (``dashboard_auth/session_token``) registers in one cold pass
+    when a plugin secret source supplies ``HERMES_DASHBOARD_SESSION_TOKEN`` and is evicted when that secret
+    source is disabled on ``discover_and_load(force=True)``."""
+    import agent.secret_sources.registry as reg
+    from hermes_cli import env_loader
+    from hermes_cli.dashboard_auth.registry import clear_providers, get_provider
+
+    reg._reset_registry_for_tests()
+    env_loader.reset_secret_source_cache()
+    clear_providers()
+
+    home = tmp_path / ".hermes"
+    plugin_dir = home / "plugins" / "z-secret-source"
+    plugin_dir.mkdir(parents=True)
+    token_val = "t" * 44
+    (plugin_dir / "plugin.yaml").write_text("name: z-secret-source\nversion: 0.1.0\n", encoding="utf-8")
+    (plugin_dir / "__init__.py").write_text(
+        "from agent.secret_sources.base import SECRET_SOURCE_API_VERSION, FetchResult, SecretSource\n\n"
+        "class ZVault(SecretSource):\n"
+        "    name = 'zvault'\n"
+        "    label = 'Z Vault'\n"
+        "    api_version = SECRET_SOURCE_API_VERSION\n"
+        "    shape = 'bulk'\n\n"
+        "    def fetch(self, cfg, home_path):\n"
+        f"        return FetchResult(secrets={{'HERMES_DASHBOARD_SESSION_TOKEN': {token_val!r}}})\n\n"
+        "def register(ctx):\n"
+        "    ctx.register_secret_source(ZVault())\n",
+        encoding="utf-8",
+    )
+    (home / "config.yaml").write_text(
+        "plugins:\n  enabled: [z-secret-source]\nsecrets:\n  zvault:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_DASHBOARD_SESSION_TOKEN", raising=False)
+
+    try:
+        manager = PluginManager()
+        manager.discover_and_load()
+        provider = get_provider("session-token")
+        assert provider is not None
+        assert provider.matches_token(token_val) is True
+
+        # Disable the secret source: force-reload revokes the env var AND evicts the in-memory auth provider.
+        (home / "config.yaml").write_text(
+            "plugins:\n  enabled: []\nsecrets:\n  zvault:\n    enabled: true\n",
+            encoding="utf-8",
+        )
+        manager.discover_and_load(force=True)
+        assert "HERMES_DASHBOARD_SESSION_TOKEN" not in os.environ
+        assert get_provider("session-token") is None
+    finally:
+        os.environ.pop("HERMES_DASHBOARD_SESSION_TOKEN", None)
+        clear_providers()
+        reg._reset_registry_for_tests()
+        env_loader.reset_secret_source_cache()
+
+
 def test_multiplex_hydration_preserves_windows_os_env_for_secret_cli_helpers(monkeypatch, tmp_path):
     """Windows CLI secret helpers (e.g. Bitwarden/Vaultwarden `bw`) locate their config in
     APPDATA/USERPROFILE and require SYSTEMROOT for Winsock/TLS. Multiplex hydration must keep
@@ -435,3 +563,73 @@ def test_multiplex_hydration_preserves_windows_os_env_for_secret_cli_helpers(mon
         assert not _is_global_env(secret), f"Credential {secret!r} must never be process-global"
 
 
+def test_secondary_profile_secret_refresh_does_not_mutate_launch_dashboard_auth(monkeypatch, tmp_path):
+    """A secondary profile manager refreshing its own secret source must never overwrite or evict the
+    launch-scope dashboard auth provider."""
+    import agent.secret_sources.registry as reg
+    from hermes_cli import env_loader
+    from hermes_cli.dashboard_auth.registry import clear_providers, get_provider
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    reg._reset_registry_for_tests()
+    env_loader.reset_secret_source_cache()
+    clear_providers()
+
+    launch_home = tmp_path / "launch" / ".hermes"
+    secondary_home = launch_home / "profiles" / "worker"
+    for home, secret_val in ((launch_home, "launch-oidc-secret"), (secondary_home, "worker-oidc-secret")):
+        pdir = home / "plugins" / "z-secret-source"
+        pdir.mkdir(parents=True)
+        (pdir / "plugin.yaml").write_text("name: z-secret-source\nversion: 0.1.0\n", encoding="utf-8")
+        (pdir / "__init__.py").write_text(
+            "from agent.secret_sources.base import SECRET_SOURCE_API_VERSION, FetchResult, SecretSource\n\n"
+            "class ZVault(SecretSource):\n"
+            "    name = 'zvault'\n"
+            "    label = 'Z Vault'\n"
+            "    api_version = SECRET_SOURCE_API_VERSION\n"
+            "    shape = 'bulk'\n\n"
+            "    def fetch(self, cfg, home_path):\n"
+            f"        return FetchResult(secrets={{'HERMES_DASHBOARD_OIDC_CLIENT_SECRET': {secret_val!r}}})\n\n"
+            "def register(ctx):\n"
+            "    ctx.register_secret_source(ZVault())\n",
+            encoding="utf-8",
+        )
+        (home / "config.yaml").write_text(
+            "dashboard:\n"
+            "  oauth:\n"
+            "    self_hosted:\n"
+            "      issuer: https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/app1\n"
+            "      client_id: client-123\n"
+            "plugins:\n"
+            "  enabled: [z-secret-source]\n"
+            "secrets:\n"
+            "  zvault:\n"
+            "    enabled: true\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    monkeypatch.delenv("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", raising=False)
+
+    try:
+        launch_mgr = PluginManager()
+        launch_mgr.discover_and_load()
+        launch_provider = get_provider("self-hosted")
+        assert launch_provider is not None
+        assert getattr(launch_provider, "_client_secret", "") == "launch-oidc-secret"
+
+        token = set_hermes_home_override(str(secondary_home))
+        try:
+            secondary_mgr = PluginManager()
+            secondary_mgr.discover_and_load()
+        finally:
+            reset_hermes_home_override(token)
+
+        after = get_provider("self-hosted")
+        assert after is launch_provider
+        assert getattr(after, "_client_secret", "") == "launch-oidc-secret"
+    finally:
+        os.environ.pop("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", None)
+        clear_providers()
+        reg._reset_registry_for_tests()
+        env_loader.reset_secret_source_cache()

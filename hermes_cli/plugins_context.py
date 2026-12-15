@@ -660,7 +660,8 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         active = snapshot_registration(registry_name)
         if active is not None:
             is_scoped = False
-            if _facade().get_hermes_home_override() is not None:
+            override = _facade().get_hermes_home_override()
+            if override is not None and _facade().hermes_home_key(override) != launch_scope:
                 is_scoped = True
             elif getattr(self._manager, "scope_key", None) is not None:
                 if self._manager.scope_key != launch_scope:

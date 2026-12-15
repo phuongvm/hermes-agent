@@ -524,7 +524,13 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
                 # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
                 # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
-                self._refresh_secret_sources_after_discovery()
+                if self._refresh_secret_sources_after_discovery():
+                    # Bundled ``dashboard_auth/*`` (``kind: backend``) executes ``load_now`` before user
+                    # secret-source plugins load and before ``_refresh_secret_sources_after_discovery()``
+                    # hydrates or revokes ``HERMES_DASHBOARD_*``. Re-run loaded dashboard-auth plugins on
+                    # the launch-scope manager so cold boots pick up plugin-sourced credentials in one pass
+                    # and force-reloads evict providers whose plugin secret source was just disabled.
+                    self._reconcile_dashboard_auth_after_secret_refresh()
                 if force:
                     # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
                     # config-owned; unload() wiped them and cannot restore them.
@@ -561,7 +567,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             except Exception as exc:
                 logger.debug("force-reload %s re-register skipped: %s", label, exc)
 
-    def _refresh_secret_sources_after_discovery(self) -> None:
+    def _refresh_secret_sources_after_discovery(self) -> bool:
         """If any plugin secret source is enabled (per its own ``is_enabled(cfg)``, honoring custom
         activation), reset the cache and re-apply. Fail-open: never raises into discover_and_load."""
         try:
@@ -569,7 +575,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             from hermes_cli.env_loader import load_hermes_dotenv, reset_secret_source_cache
             plugin_sources = list_plugin_sources()
         except Exception:
-            return
+            return False
         enabled_names: list[str] = []
         if plugin_sources:
             try:
@@ -592,7 +598,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # registration first, so this is exactly the "last plugin source removed" path) — reconcile
             # once so they drop out. A home that never had one stays a no-op: no re-pull, no re-load.
             if not self._plugin_secret_sources_reconciled:
-                return
+                return False
             # The marker is cleared only AFTER the cleanup below succeeds: reset/reload/refresh are
             # fallible, and clearing first left the stale credential active with no retry on the next
             # discovery (review on f5f88d5058).
@@ -616,8 +622,46 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 self._plugin_secret_sources_reconciled = False  # cleanup succeeded; nothing left to drop
             logger.debug("Re-applied secret sources after plugin discovery for: %s",
                          ", ".join(sorted(enabled_names)) or "<none — reconciled removed plugin sources>")
+            return True
         except Exception as exc:
             logger.debug("secret source re-apply after discovery failed: %s", exc)
+            return False
+
+    def _reconcile_dashboard_auth_after_secret_refresh(self) -> None:
+        """Re-run loaded dashboard-auth plugins on the launch-scope manager after plugin secret sources
+        hydrate or revoke ``os.environ`` during :meth:`discover_and_load`."""
+        from hermes_cli.plugins_loader import run_with_load_deadline
+
+        if self.scope_key != hermes_home_key(get_process_hermes_home()):
+            return
+        for plugin_key, loaded in list(self._plugins.items()):
+            if loaded.error or loaded.deferred or not loaded.enabled or loaded.module is None:
+                continue
+            prior_handles = list(self._ownership_ledger.get(plugin_key, ()))
+            is_auth_plugin = (
+                plugin_key.startswith("dashboard_auth/")
+                or any(str(env).startswith("HERMES_DASHBOARD_") for env in (loaded.manifest.requires_env or ()))
+                or any(r.kind == "dashboard_auth_provider" for r in prior_handles)
+            )
+            if not is_auth_plugin:
+                continue
+            register_fn = getattr(loaded.module, "register", None)
+            if not callable(register_fn):
+                continue
+            registration_start = len(self._registration_order)
+            ctx = PluginContext(loaded.manifest, self)
+            try:
+                run_with_load_deadline(plugin_key, ctx, lambda fn=register_fn, c=ctx: fn(c))
+                self._attribute_registrations(loaded, plugin_key, registration_start)
+                self._publish_staged_registrations(ctx)
+                self._dispose_registrations(prior_handles)
+            except (Exception, SystemExit) as exc:
+                fresh = [r for r in list(self._ownership_ledger.get(plugin_key, ())) if r not in prior_handles]
+                self._dispose_registrations(fresh)
+                logger.warning(
+                    "Failed to reconcile dashboard-auth plugin '%s' after secret-source refresh: %s",
+                    loaded.manifest.name, exc, exc_info=_PLUGINS_DEBUG,
+                )
 
     def _discover_and_load_inner(self) -> None:
         """The actual discovery sweep — see :meth:`discover_and_load`."""
