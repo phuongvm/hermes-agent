@@ -261,3 +261,39 @@ def test_a_finished_record_is_still_closed_by_hand():
     """A refused ``--restore`` of a finished move prints these steps too: unchanged."""
     steps = engine._manual_rollback_steps(_failed_manifest(state="done"))
     assert steps[-1].endswith("aside to close the migration record") and "--restore" not in steps[-1]
+
+
+def test_manual_rollback_steps_tolerate_partial_manifest_without_keyerror():
+    """A partial or externally-synthesized ``backend_migration.json`` lacking ``gateway.installed`` /
+    ``gateway.active`` / ``files_after_apply`` must render manual rollback guidance without raising
+    ``KeyError`` and must not advise ``gateway uninstall`` when ``gateway.installed`` was merely omitted."""
+    partial = {
+        "version": 1,
+        "kind": "apply",
+        "state": "done",
+        "home": "/h",
+        "old_address": "127.0.0.1:9119",
+        "new_address": "127.0.0.1:9119",
+        "steps": [{"name": "stop_old_backend", "state": "done"}],
+        "old_backend": {
+            "supervisor": "systemd",
+            "scope": "user",
+            "unit": "hermes-dashboard.service",
+            "mode": "dashboard",
+        },
+        "gateway": {
+            "supervisor": "systemd",
+            "scope": "user",
+            "unit": "hermes-gateway.service",
+        },
+        "backups": {"config": None, "env": None},
+        "dial": {"host": "127.0.0.1", "old_port": 9119, "new_port": 9119},
+    }
+    steps = engine._manual_rollback_steps(partial)
+    assert any("gateway stop" in s for s in steps)
+    assert not any("gateway uninstall" in s for s in steps)
+    assert steps[-1].endswith("aside to close the migration record")
+
+    minimal_steps = engine._manual_rollback_steps({"state": "done"})
+    assert any("gateway stop" in s for s in minimal_steps)
+    assert not any("gateway uninstall" in s for s in minimal_steps)

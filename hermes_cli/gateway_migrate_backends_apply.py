@@ -1206,7 +1206,7 @@ def _manual_close_step(m: dict, hermes: str, raw_home: Optional[str]) -> str:
     """Final manual-recovery step telling the operator how to verify recovery and close the manifest."""
     record = str(manifest_path(Path(raw_home))) if raw_home else MANIFEST_NAME
     addr = m.get("old_address") or "its address"
-    rec = m["old_backend"]
+    rec = m.get("old_backend") if isinstance(m.get("old_backend"), dict) else {}
     when = (f"once the old backend is answering on {addr} again"
             if not _old_never_stopped(m) and rec.get("was_active", True)
             else "once those steps are done")
@@ -1224,30 +1224,33 @@ def _manual_rollback_steps(m: dict, *, home: Optional[Path] = None) -> list[str]
     """The numbered-by-the-caller steps that finish a rollback by hand, from the recorded state. Every
     ``hermes`` command names this run's profile (``hermes -p NAME``), so it acts on this home."""
     from hermes_cli.gateway_migrate_backends_plan import hermes_command
-    rec = m["old_backend"]
+    rec = m.get("old_backend") if isinstance(m.get("old_backend"), dict) else {}
+    gw = m.get("gateway") if isinstance(m.get("gateway"), dict) else {}
     raw_home = m.get("home") or (str(home) if home is not None else None)
     home_text = raw_home or "the Hermes home"
     hermes = hermes_command(raw_home, powershell=os.name == 'nt')
     steps = [f"{hermes} gateway stop", *(_file_step(m, home_text, key, name) for key, name in _RESTORED_FILES)]
-    if not m["gateway"]["installed"]:
+    if gw.get("installed") is False:
         steps.append(f"{hermes} gateway uninstall")
-    elif m["gateway"]["active"]:
+    elif gw.get("active"):
         steps.append(f"{hermes} gateway start")
     steps += _legacy_manual_steps(m)
     if m.get("old_unit_dropin"):
         steps.append(f"rm -f {m['old_unit_dropin']} && systemctl --user daemon-reload")
     if not _old_never_stopped(m):  # otherwise it ran all along: nothing of it to enable, start or bootstrap again
-        if rec["supervisor"] == "systemd":
-            systemctl = "systemctl --user" if rec["scope"] == "user" else "systemctl"
-            enable = {"enabled": f"{systemctl} enable {rec['unit']}",
-                      "enabled-runtime": f"{systemctl} enable --runtime {rec['unit']}"}.get(rec.get("unit_file_state") or "")
-            steps += [line for line in (enable, f"{systemctl} start {rec['unit']}" if rec.get("was_active") else None)
+        supervisor = rec.get("supervisor")
+        if supervisor == "systemd":
+            systemctl = "systemctl --user" if rec.get("scope", "user") == "user" else "systemctl"
+            unit = rec.get("unit") or "hermes-dashboard.service"
+            enable = {"enabled": f"{systemctl} enable {unit}",
+                      "enabled-runtime": f"{systemctl} enable --runtime {unit}"}.get(rec.get("unit_file_state") or "")
+            steps += [line for line in (enable, f"{systemctl} start {unit}" if rec.get("was_active") else None)
                       if line]
-        elif rec["supervisor"] == "launchd":
+        elif supervisor == "launchd":
             steps.append(launchd_manual_rollback_step(m, rec))
-        elif os.name == "nt" or rec["supervisor"] in ("scheduled-task", "startup-folder"):
+        elif os.name == "nt" or supervisor in ("scheduled-task", "startup-folder"):
             from hermes_cli.gateway_migrate_backends_windows import rollback_steps
-            steps += rollback_steps({**m, "home": raw_home})
+            steps += rollback_steps({**m, "old_backend": rec, "home": raw_home})
         else:  # its command line may carry a credential (env NAME=value, a token argument): never printed
             pid = f" (it was pid {rec['pid']})" if rec.get("pid") else ""
             steps.append(f"start the old backend again the way you started it before{pid}, so it serves "
@@ -1259,7 +1262,8 @@ def _manual_rollback_steps(m: dict, *, home: Optional[Path] = None) -> list[str]
 def _file_step(m: dict, home: str, key: str, name: str) -> str:
     """The manual step for one restored file: nothing destructive over a file a rollback put back or kept
     for its edits, and no copy of a backup that is gone."""
-    b, target = m["backups"], (f"{home}\\{name}" if os.name == "nt" else f"{home}/{name}")
+    b = m.get("backups") if isinstance(m.get("backups"), dict) else {}
+    target = f"{home}\\{name}" if os.name == "nt" else f"{home}/{name}"
     backup, done = b.get(key), (m.get("files_put_back") or {}).get(name)
     if done == "restored":
         return f"{target} was restored from its backup (nothing to do for it)"
