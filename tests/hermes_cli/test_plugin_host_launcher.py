@@ -778,3 +778,213 @@ def test_a_managed_launcher_that_expands_to_nothing_is_not_replaced_by_a_profile
         host.shutdown()
         reset_hermes_home_override(token)
         plugins_mod._reset_plugin_managers_for_tests()
+
+
+@pytest.mark.parametrize("mode", ["rpc", "extract_profiles"])
+def test_plugin_host_child_rpc_and_extract_profiles_succeed_under_venv_python_on_self_checkout(
+    tmp_path, monkeypatch, mode
+):
+    """When spawned under a venv interpreter (``sys.executable != resolve_store_python(root)``) on an
+    ``updateMechanism="self"`` checkout, ``plugin_host_child`` must not re-exec onto Store Python after
+    ``_take_protocol_streams()`` redirected ``fd 0 -> devnull`` and ``fd 1 -> stderr``, while
+    ``hermes_bootstrap`` still activates PM's selected dependency environment in-process.
+    """
+    import shutil
+    import subprocess
+    import venv
+    from pathlib import Path
+
+    from hermes_cli._launchers import resolve_store_python
+    from hermes_cli.plugin_host_wire import Channel, PROTOCOL_VERSION, decode
+    from hermes_cli.plugin_isolation import HOST_PROCESS_ENV
+    from pm.environments import install_state_dir, site_packages
+    from tests.hermes_cli.test_source_launcher_publication import BOOT_FILES, ROOT
+
+    repo = tmp_path / "self_checkout"
+    for relative in (*BOOT_FILES, "hermes_cli/plugin_host_child.py"):
+        destination = repo / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, destination)
+
+    # Extend package search paths to ROOT for uncopied sibling modules while keeping repo's own
+    # hermes_bootstrap.py, venv_sync.py, _launchers.py, steward.py, pm/paths.py, pm/environments.py,
+    # and hermes_cli/plugin_host_child.py authoritative for _root and sys.argv[0].
+    with (repo / "hermes_cli" / "__init__.py").open("a", encoding="utf-8") as fh:
+        fh.write(f"\n__path__.append({str(ROOT / 'hermes_cli')!r})\n")
+    (repo / "pm" / "__init__.py").write_text(
+        f"__path__.append({str(ROOT / 'pm')!r})\n"
+        "def venv_is_current(**_kwargs):\n"
+        "    return True\n",
+        encoding="utf-8",
+    )
+    (repo / "acp_adapter").mkdir(parents=True, exist_ok=True)
+    (repo / "acp_adapter" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "acp_adapter" / "entry.py").write_text("def main(): return 0\n", encoding="utf-8")
+    (repo / "hermes_cli" / "main.py").write_text("def main(): return 0\n", encoding="utf-8")
+    (repo / ".git").mkdir(parents=True, exist_ok=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "self-host-test"\nversion = "1.0"\n', encoding="utf-8")
+    (repo / "install-stamp.json").write_text(json.dumps({"updateMechanism": "self"}), encoding="utf-8")
+
+    os_home = tmp_path / "os_home"
+    os_home.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        monkeypatch.setenv("LOCALAPPDATA", str(os_home))
+        monkeypatch.setenv("USERPROFILE", str(os_home))
+    home = os_home / ("hermes" if os.name == "nt" else ".hermes")
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(os_home))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+    monkeypatch.delenv("HERMES_INSTALL_STATE_DIR", raising=False)
+
+    # Record Store Python (base executable) in <HERMES_HOME>/tools/facts.json.
+    store = home / "tools"
+    store.mkdir(parents=True, exist_ok=True)
+    base_interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
+    (store / "facts.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "packages": {
+                    "python": {
+                        "version": "fixture",
+                        "entry": str(base_interpreter.parent if os.name == "nt" else base_interpreter.parents[1]),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    resolved_store_py = resolve_store_python(repo)
+    assert resolved_store_py is not None
+
+    # Create a distinct venv interpreter so sys.executable != resolve_store_python(repo).
+    caller_venv = tmp_path / "caller_venv"
+    venv.EnvBuilder(with_pip=False, clear=True).create(str(caller_venv))
+    caller_python = caller_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    assert os.path.normcase(os.path.abspath(caller_python)) != os.path.normcase(os.path.abspath(resolved_store_py))
+
+    # Commit a selected PM dependency environment carrying a synthetic module absent from caller_venv,
+    # proving hermes_bootstrap still runs activate_dependencies(repo) in-process.
+    selected = install_state_dir(repo) / "environments" / "gen1" / "venv"
+    selected_site = site_packages(selected)
+    selected_site.mkdir(parents=True, exist_ok=True)
+    (selected / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
+    host_sites = [p for p in sys.path if "site-packages" in p.lower() and Path(p).is_dir()]
+    (selected_site / "bridge_host_deps.pth").write_text(
+        "\n".join([str(ROOT), *host_sites]) + "\n",
+        encoding="utf-8",
+    )
+    (selected_site / "pm_selected_only_dep.py").write_text(
+        "TOKEN = 'activated-in-process'\n",
+        encoding="utf-8",
+    )
+    (install_state_dir(repo) / "facts.json").write_text(
+        json.dumps({"packages": {"venv": {"environment": str(selected)}}}),
+        encoding="utf-8",
+    )
+
+    child_env = {
+        key: os.environ[key]
+        for key in ("PATH", "LANG", "LC_ALL", "TZ", "SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP")
+        if key in os.environ
+    }
+    child_env.update(
+        HOME=str(os_home),
+        USERPROFILE=str(os_home),
+        LOCALAPPDATA=str(os_home),
+        HERMES_HOME=str(home),
+        PYTHONPATH=str(repo),
+        **{HOST_PROCESS_ENV: "1"},
+    )
+
+    if mode == "extract_profiles":
+        # 1. --extract-profiles one-shot subprocess under caller_python (venv != store_python)
+        model_plugin_dir = home / "plugins" / "model-providers" / "hostmodel"
+        model_plugin_dir.mkdir(parents=True, exist_ok=True)
+        (model_plugin_dir / "plugin.yaml").write_text("name: hostmodel\nkind: model-provider\n", encoding="utf-8")
+        (model_plugin_dir / "__init__.py").write_text(
+            "import pm_selected_only_dep\n"
+            "from providers import register_provider\n"
+            "from providers.base import ProviderProfile\n"
+            "register_provider(ProviderProfile(\n"
+            "    name='hostmodel',\n"
+            "    base_url=f'https://{pm_selected_only_dep.TOKEN}.example/v1',\n"
+            "    env_vars=('HOSTMODEL_KEY',),\n"
+            "))\n",
+            encoding="utf-8",
+        )
+        extracted = subprocess.run(
+            [
+                str(caller_python),
+                "-P",
+                "-m",
+                "hermes_cli.plugin_host_child",
+                "--extract-profiles",
+                str(model_plugin_dir.resolve()),
+                "hermes_plugins.hostmodel",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=child_env,
+            cwd=str(home),
+            timeout=30,
+            check=False,
+        )
+        assert extracted.returncode == 0, extracted.stderr.decode("utf-8", "replace")
+        payload = json.loads(extracted.stdout.decode("utf-8"))
+        assert "error" not in payload, payload
+        assert [p["name"] for p in payload["profiles"]] == ["hostmodel"]
+        assert decode(payload["profiles"][0]["fields"]["base_url"]) == "https://activated-in-process.example/v1"
+        assert not (repo / ".hermes" / "bin").exists()
+        return
+
+    # 2. Full RPC Channel("hello") handshake + in-process dependency check under caller_python
+    schema_file = tmp_path / "mem_plugin" / "config_schema.py"
+    schema_file.parent.mkdir(parents=True, exist_ok=True)
+    schema_file.write_text(
+        "import sys\n"
+        "import pm_selected_only_dep\n"
+        "CONFIG_SCHEMA = {\n"
+        "    'activated_token': pm_selected_only_dep.TOKEN,\n"
+        "    'relaunched': getattr(sys, '_hermes_relaunched', False),\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        [str(caller_python), "-P", "-m", "hermes_cli.plugin_host_child"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=child_env,
+        cwd=str(home),
+        bufsize=0,
+    )
+    channel = None
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        channel = Channel(
+            proc.stdout,
+            proc.stdin,
+            lambda method, _params, _origin: (_ for _ in ()).throw(ValueError(f"unexpected call {method}")),
+            name="test-plugin-host-reexec",
+        ).start()
+        hello = channel.call("hello", {}, timeout=15)
+        assert hello["protocol"] == PROTOCOL_VERSION
+        assert isinstance(hello["pid"], int) and hello["pid"] > 0 and hello["pid"] != os.getpid()
+        schema = decode(channel.call("config_schema", {"path": str(schema_file)}, timeout=15))
+        assert schema == {"activated_token": "activated-in-process", "relaunched": False}
+        assert not (repo / ".hermes" / "bin").exists()
+        channel.call("shutdown", {}, timeout=10)
+        channel.close("shutdown")
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if channel is not None:
+            channel.close("test cleanup")
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()

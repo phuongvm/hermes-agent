@@ -426,7 +426,11 @@ def refuse_foreign_owned_venv(project_root: Path) -> None:
 #: The completion tails import the CLI (so prepare_launch) while the pending marker is armed.
 #: The lock-ancestry check covers that only under a live claim; an unwritable, expired or
 #: absent one (an installer run) would start a tail inside the tail, recursively.
-_TAIL_SCRIPTS = frozenset({"source_completion.py", "update_completion.py"})
+#: plugin_host_child.py redirects fd 0 -> devnull / fd 1 -> stderr before ``import hermes_bootstrap``
+#: (re-execing onto Store Python would lose its JSON-RPC / extraction stdio pipes) and is an
+#: internal RPC/extraction child whose sys.argv[0] is never inherited by grandchild ``hermes`` CLI
+#: calls, while ``activate_dependencies`` still runs in-process after prepare_launch returns None.
+_TAIL_SCRIPTS = frozenset({"source_completion.py", "update_completion.py", "plugin_host_child.py"})
 
 
 def _is_tail_script(root: Path, argv0: str) -> bool:

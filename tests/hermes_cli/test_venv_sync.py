@@ -180,3 +180,86 @@ class TestCliContract:
 
         assert proc.returncode == 1
         assert json.loads(proc.stdout)["state"] == "failed"
+
+
+class TestPluginHostChildSkipPrepareLaunch:
+    """plugin_host_child.py redirects fd 0 -> devnull and fd 1 -> stderr before importing
+    hermes_bootstrap, so prepare_launch must skip it by script identity without letting
+    HERMES_PLUGIN_HOST_PROCESS=1 suppress grandchild hermes CLI launches.
+    """
+
+    @staticmethod
+    def _self_managed_checkout(tmp_path: Path, monkeypatch, *, current: bool = True) -> tuple[Path, Path, list[Path], list[Path]]:
+        import pm
+        import pm.environments as pe
+        from hermes_cli import _launchers
+
+        root = _checkout(tmp_path, "self_co")
+        (root / "hermes_cli").mkdir(parents=True, exist_ok=True)
+        (root / "install-stamp.json").write_text(json.dumps({"updateMechanism": "self"}), encoding="utf-8")
+        home = tmp_path / "hermes_home"
+        home.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+        monkeypatch.delenv("HERMES_INSTALL_STATE_DIR", raising=False)
+
+        store_python = tmp_path / "store" / "python-managed" / "python.exe"
+        store_python.parent.mkdir(parents=True, exist_ok=True)
+        store_python.write_text("", encoding="utf-8")
+
+        published: list[Path] = []
+        finished: list[Path] = []
+        monkeypatch.setattr(pe, "owning_home_root", lambda _root: None)
+        monkeypatch.setattr(pm, "venv_is_current", lambda *, project_root=None, **_kw: current)
+        monkeypatch.setattr(_launchers, "resolve_store_python", lambda _root, **_kw: store_python)
+        monkeypatch.setattr(venv_sync, "publish_launchers", lambda target, **_kw: published.append(Path(target)))
+        monkeypatch.setattr(venv_sync, "_finish_source_update", lambda target, **_kw: finished.append(Path(target)))
+        return root, store_python, published, finished
+
+    @pytest.mark.parametrize(
+        "extra_argv",
+        [
+            [],
+            ["--extract-profiles", "/tmp/plugin", "hermes_plugins.sample"],
+        ],
+        ids=["rpc", "extract_profiles"],
+    )
+    @pytest.mark.parametrize("current", [True, False], ids=["current_venv", "stale_venv"])
+    def test_prepare_launch_returns_none_for_plugin_host_child(
+        self, tmp_path: Path, monkeypatch, extra_argv: list[str], current: bool
+    ):
+        root, _store_python, published, finished = self._self_managed_checkout(
+            tmp_path, monkeypatch, current=current
+        )
+        script = root / "hermes_cli" / "plugin_host_child.py"
+        script.write_text("# stub\n", encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", [str(script), *extra_argv])
+
+        assert venv_sync.prepare_launch(root, extra_argv) is None
+        assert published == []
+        assert finished == []
+
+    def test_prepare_launch_still_runs_for_main_cli_even_with_plugin_host_process_env(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from hermes_cli.plugin_isolation import HOST_PROCESS_ENV
+
+        root, store_python, published, _finished = self._self_managed_checkout(
+            tmp_path, monkeypatch, current=True
+        )
+        main_script = root / "hermes_cli" / "main.py"
+        main_script.write_text("# stub\n", encoding="utf-8")
+        monkeypatch.setenv(HOST_PROCESS_ENV, "1")
+        monkeypatch.setattr(sys, "argv", [str(main_script), "status"])
+
+        assert venv_sync.prepare_launch(root, ["status"]) == store_python
+        assert published == [root.resolve()]
+
+        # A script merely named plugin_host_child.py outside root/hermes_cli is not our tail script.
+        outside_script = tmp_path / "elsewhere" / "plugin_host_child.py"
+        outside_script.parent.mkdir(parents=True, exist_ok=True)
+        outside_script.write_text("# foreign\n", encoding="utf-8")
+        published.clear()
+        monkeypatch.setattr(sys, "argv", [str(outside_script), "status"])
+        assert venv_sync.prepare_launch(root, ["status"]) == store_python
+        assert published == [root.resolve()]
