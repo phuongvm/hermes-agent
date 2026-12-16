@@ -799,44 +799,19 @@ def reconcile(
     return _mission_to_view(result_mission, int(final_doc.get("revision") or 0))
 
 
-_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
-_HEADING_PREFIX_RE = (
-    r"(?:(?:#{1,6}|[-*])[ \t]+)*\*{0,2}"
-    r"(?:(?:(?:Part|Section)[ \t]+)?(?:\([0-9]+\)|\[[0-9]+\]|[0-9]+[.)]?)[ \t]*(?:[:—–-][ \t]*|[ \t]+))?"
-    r"\*{0,2}"
+_TASK_OUTCOME_TOKENS: tuple[tuple[str, str], ...] = (
+    ("complete", "COMPLETE"),
+    ("partial", "PARTIAL"),
+    ("blocked", "BLOCKED"),
 )
-_VALUE_SEP_RE = (
-    r"(?:"
-    r"[ \t]*[:—–-][ \t]*"
-    r"|"
-    r"[ \t]*[:—–-]?[ \t]*\r?\n(?:[ \t]*\r?\n)?[ \t]*(?:[-*][ \t]+)?"
-    r")"
-    r"[`*]*"
+_FORMAL_VERDICT_SIMPLE_TOKENS: tuple[tuple[str, str], ...] = (
+    ("changes_requested", "CHANGES_REQUESTED"),
+    ("not_requested", "NOT_REQUESTED"),
+    ("not_eligible", "NOT_ELIGIBLE"),
+    ("approved", "APPROVED"),
+    ("rejected", "REJECTED"),
 )
-_VALUE_TAIL_RE = (
-    r"[`*]*[ \t]*(?:\([^)\r\n]*\))?[ \t]*(?:[.;!]|[:—–-](?:[ \t][^\r\n]*)?)?[ \t]*(?=\r?\n|$)"
-)
-
-_TASK_OUTCOME_RE = re.compile(
-    r"(?im)^[ \t]*"
-    + _HEADING_PREFIX_RE
-    + r"Task[ \t]+Outcome\*{0,2}"
-    + _VALUE_SEP_RE
-    + r"(COMPLETE|PARTIAL|BLOCKED)"
-    + _VALUE_TAIL_RE
-)
-_FORMAL_VERDICT_LABEL_RE = re.compile(
-    r"(?im)^[ \t]*"
-    + _HEADING_PREFIX_RE
-    + r"(?:Formal[ \t]+Eligibility(?:[ \t]*(?:/|&|\band\b)[ \t]*(?:Formal[ \t]+)?Verdict)?|Formal[ \t]+Verdict|Verdict)\*{0,2}"
-    + _VALUE_SEP_RE
-    + r"(REJECTED[`*]*[ \t]*[:—–-][ \t]*[`*]*SCOPE_DRIFT|CHANGES_REQUESTED|NOT_REQUESTED|NOT_ELIGIBLE|APPROVED|REJECTED)"
-    + _VALUE_TAIL_RE
-)
-_STANDALONE_SCOPE_DRIFT_RE = re.compile(
-    r"(?im)^[ \t]*(?:[-*][ \t]+)?[`*]*REJECTED[`*]*[ \t]*[:—–-][ \t]*[`*]*SCOPE_DRIFT"
-    + _VALUE_TAIL_RE
-)
+_LABEL_SEPARATORS = ":—–-"
 
 
 @dataclass(frozen=True)
@@ -934,55 +909,356 @@ class ReplyRecord:
     snapshot: MissionSnapshot
 
 
+def _fence_transition(lstripped: str, fence_char: str, fence_len: int) -> tuple[bool, str, int]:
+    """Advance CommonMark code-fence state in O(1) without regex backtracking."""
+    if not fence_char:
+        if len(lstripped) >= 3 and lstripped[0] in ("`", "~"):
+            ch = lstripped[0]
+            if lstripped[1] == ch and lstripped[2] == ch:
+                n = len(lstripped) - len(lstripped.lstrip(ch))
+                rest = lstripped[n:]
+                # CommonMark §4.5: backtick fence info strings cannot contain backticks.
+                if not (ch == "`" and "`" in rest):
+                    return True, ch, n
+        return False, "", 0
+    trimmed = lstripped.rstrip(" \t")
+    if len(trimmed) >= fence_len and trimmed == fence_char * len(trimmed):
+        return True, "", 0
+    return True, fence_char, fence_len
+
+
 def _strip_fenced_code_blocks(text: str) -> str:
     """Strip CommonMark fenced code blocks (` ``` ` / ` ~~~ `) so quoted fixtures never spoof outcomes."""
     out: list[str] = []
     fence_char = ""
     fence_len = 0
     for line in text.splitlines(keepends=True):
-        if not fence_char:
-            m = _FENCE_OPEN_RE.match(line)
-            if m:
-                token = m.group(1)
-                rest = line[m.end() :].rstrip("\r\n")
-                if token[0] == "`" and "`" in rest:
-                    continue
-                fence_char = token[0]
-                fence_len = len(token)
-                continue
+        lstripped = line.rstrip("\r\n").lstrip(" \t")
+        in_fence, fence_char, fence_len = _fence_transition(lstripped, fence_char, fence_len)
+        if not in_fence:
             out.append(line)
-        else:
-            stripped = line.lstrip(" \t").rstrip("\r\n")
-            if len(stripped) >= fence_len and stripped == fence_char * len(stripped):
-                fence_char = ""
-                fence_len = 0
     return "".join(out)
+
+
+def _has_indented_code_prefix(line: str) -> bool:
+    """Return True when `line` has >= 4 columns of leading indentation (CommonMark §4.4)."""
+    cols = 0
+    for ch in line:
+        if ch == " ":
+            cols += 1
+        elif ch == "\t":
+            cols += 4 - (cols % 4)
+        else:
+            break
+        if cols >= 4:
+            return True
+    return False
+
+
+def _strip_heading_prefix(lstripped: str) -> str:
+    """Strip markdown heading/bullet/emphasis and optional section/part numbering prefixes in O(1)."""
+    s = lstripped
+    if s.startswith("#"):
+        nh = len(s) - len(s.lstrip("#"))
+        if 1 <= nh <= 6 and len(s) > nh and s[nh] in " \t":
+            s = s[nh:].lstrip(" \t")
+    if len(s) >= 2 and s[0] in "-*" and s[1] in " \t":
+        s = s[2:].lstrip(" \t")
+    s = s.lstrip("*_").lstrip(" \t")
+
+    saved = s
+    low = s[:8].lower()
+    has_part_kw = False
+    if low.startswith("part") and len(s) > 4 and s[4] in " \t":
+        s = s[4:].lstrip(" \t").lstrip("*_").lstrip(" \t")
+        has_part_kw = True
+    elif low.startswith("section") and len(s) > 7 and s[7] in " \t":
+        s = s[7:].lstrip(" \t").lstrip("*_").lstrip(" \t")
+        has_part_kw = True
+
+    after_num: str | None = None
+    if s.startswith("("):
+        i = 1
+        while i < len(s) and s[i].isdigit():
+            i += 1
+        if i > 1 and i < len(s) and s[i] == ")":
+            after_num = s[i + 1 :]
+    elif s.startswith("["):
+        i = 1
+        while i < len(s) and s[i].isdigit():
+            i += 1
+        if i > 1 and i < len(s) and s[i] == "]":
+            after_num = s[i + 1 :]
+    elif s and s[0].isdigit():
+        i = 0
+        while i < len(s) and s[i].isdigit():
+            i += 1
+        if i < len(s) and s[i] in ".)":
+            i += 1
+        after_num = s[i:]
+
+    if after_num and after_num[0] in " \t:—–-*_":
+        t = after_num.lstrip("*_").lstrip(" \t")
+        if t and t[0] in _LABEL_SEPARATORS:
+            t = t[1:].lstrip(" \t")
+        s = t.lstrip("*_").lstrip(" \t")
+    elif has_part_kw:
+        s = saved
+    return s
+
+
+def _consume_word_ci(s: str, word_lower: str) -> str | None:
+    n = len(word_lower)
+    if len(s) < n or s[:n].lower() != word_lower:
+        return None
+    if len(s) > n and (s[n].isalnum() or s[n] == "_"):
+        return None
+    return s[n:]
+
+
+def _match_task_outcome_label(lstripped: str) -> str | None:
+    s = _strip_heading_prefix(lstripped)
+    after_task = _consume_word_ci(s, "task")
+    if after_task is None or not after_task or after_task[0] not in " \t":
+        return None
+    return _consume_word_ci(after_task.lstrip(" \t"), "outcome")
+
+
+def _match_verdict_label(lstripped: str) -> str | None:
+    s = _strip_heading_prefix(lstripped)
+    direct = _consume_word_ci(s, "verdict")
+    if direct is not None:
+        return direct
+    after_formal = _consume_word_ci(s, "formal")
+    if after_formal is None or not after_formal or after_formal[0] not in " \t":
+        return None
+    rest = after_formal.lstrip(" \t")
+    formal_verdict = _consume_word_ci(rest, "verdict")
+    if formal_verdict is not None:
+        return formal_verdict
+    after_elig = _consume_word_ci(rest, "eligibility")
+    if after_elig is None:
+        return None
+    t = after_elig.lstrip(" \t")
+    t_next: str | None = None
+    if t and t[0] in "/&":
+        t_next = t[1:].lstrip(" \t")
+    elif after_elig and after_elig[0] in " \t":
+        after_and = _consume_word_ci(t, "and")
+        if after_and is not None and after_and and after_and[0] in " \t":
+            t_next = after_and.lstrip(" \t")
+    if t_next is not None:
+        opt_formal = _consume_word_ci(t_next, "formal")
+        if opt_formal is not None and opt_formal and opt_formal[0] in " \t":
+            t_next = opt_formal.lstrip(" \t")
+        combined_verdict = _consume_word_ci(t_next, "verdict")
+        if combined_verdict is not None:
+            return combined_verdict
+    return after_elig
+
+
+def _split_after_label(rest: str) -> tuple[str, str]:
+    """Classify post-label remainder into `('inline', value)`, `('next_line', '')`, or `('invalid', '')`."""
+    t = rest.lstrip("*_").lstrip(" \t")
+    if not t:
+        return "next_line", ""
+    if t[0] not in _LABEL_SEPARATORS:
+        return "invalid", ""
+    t = t[1:].lstrip("*_").lstrip(" \t")
+    if not t:
+        return "next_line", ""
+    return "inline", t
+
+
+def _check_token_tail(
+    raw_token: str,
+    canonical: str,
+    after: str,
+    *,
+    strict_standalone_tail: bool = False,
+) -> bool:
+    if after:
+        c = after[0]
+        if c.isalnum() or c in "_/|":
+            return False
+        if c == "-" and len(after) > 1 and after[1].isalnum():
+            return False
+    tail = after.lstrip("`*").strip(" \t")
+    punct_stripped = tail.rstrip("`* \t")
+    is_standalone = (not punct_stripped) or (
+        len(punct_stripped) == 1 and punct_stripped in ".;!"
+    )
+    if is_standalone:
+        return True
+    # When trailing words follow on the same line, require exact uppercase enum token
+    # so Titlecase/lowercase English prose (`Complete analysis is still pending`) fails closed.
+    if raw_token != canonical:
+        return False
+    if not strict_standalone_tail:
+        return True
+    if punct_stripped[0] in _LABEL_SEPARATORS:
+        return True
+    if punct_stripped.startswith("("):
+        close_idx = punct_stripped.find(")")
+        if close_idx != -1:
+            rem = punct_stripped[close_idx + 1 :].strip(" \t")
+            if not rem or (len(rem) == 1 and rem in ".;!") or rem[0] in _LABEL_SEPARATORS:
+                return True
+    return False
+
+
+def _parse_outcome_value(val: str, *, allow_bullet: bool) -> str | None:
+    s = val.lstrip(" \t")
+    if allow_bullet and len(s) >= 2 and s[0] in "-*" and s[1] in " \t":
+        s = s[2:].lstrip(" \t")
+    s = s.lstrip("`*")
+    if not s:
+        return None
+    low = s[:8].lower()
+    for token_low, canonical in _TASK_OUTCOME_TOKENS:
+        n = len(token_low)
+        if low.startswith(token_low):
+            if _check_token_tail(s[:n], canonical, s[n:]):
+                return canonical
+            return None
+    return None
+
+
+def _parse_verdict_value(
+    val: str,
+    *,
+    allow_bullet: bool,
+    strict_standalone_tail: bool = False,
+) -> str | None:
+    s = val.lstrip(" \t")
+    if allow_bullet and len(s) >= 2 and s[0] in "-*" and s[1] in " \t":
+        s = s[2:].lstrip(" \t")
+    s = s.lstrip("`*")
+    if not s:
+        return None
+    low = s[:18].lower()
+    if low.startswith("rejected"):
+        raw_rej = s[:8]
+        after_rej = s[8:]
+        t = after_rej.lstrip("`*").lstrip(" \t")
+        if t and t[0] in _LABEL_SEPARATORS:
+            t2 = t[1:].lstrip(" \t").lstrip("`*")
+            if len(t2) >= 11 and t2[:11].lower() == "scope_drift":
+                raw_sd = t2[:11]
+                after_sd = t2[11:]
+                both_upper = raw_rej == "REJECTED" and raw_sd == "SCOPE_DRIFT"
+                raw_combined = "REJECTED: SCOPE_DRIFT" if both_upper else "Rejected: Scope_Drift"
+                if _check_token_tail(
+                    raw_combined,
+                    "REJECTED: SCOPE_DRIFT",
+                    after_sd,
+                    strict_standalone_tail=strict_standalone_tail,
+                ):
+                    return "REJECTED: SCOPE_DRIFT"
+                return None
+        if not strict_standalone_tail and _check_token_tail(raw_rej, "REJECTED", after_rej):
+            return "REJECTED"
+        return None
+
+    if strict_standalone_tail:
+        return None
+
+    for token_low, canonical in _FORMAL_VERDICT_SIMPLE_TOKENS:
+        if token_low == "rejected":
+            continue
+        n = len(token_low)
+        if low.startswith(token_low):
+            if _check_token_tail(s[:n], canonical, s[n:]):
+                return canonical
+            return None
+    return None
+
+
+def _scan_labeled_field(
+    body: str,
+    match_label: Callable[[str], str | None],
+    parse_value: Callable[..., str | None],
+) -> tuple[str | None, list[str]]:
+    """Single-pass O(N) non-backtracking scanner over unquoted, unfenced lines."""
+    fence_char = ""
+    fence_len = 0
+    pending = False
+    blanks = 0
+    unquoted_lines: list[str] = []
+
+    for raw_line in body.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        lstripped = line.lstrip(" \t")
+        if not fence_char:
+            if not lstripped:
+                if pending:
+                    blanks += 1
+                    if blanks > 1:
+                        pending = False
+                continue
+            if lstripped.startswith(">"):
+                pending = False
+                blanks = 0
+                continue
+        in_fence, fence_char, fence_len = _fence_transition(lstripped, fence_char, fence_len)
+        if in_fence:
+            pending = False
+            blanks = 0
+            continue
+        if _has_indented_code_prefix(line):
+            pending = False
+            blanks = 0
+            continue
+
+        unquoted_lines.append(lstripped)
+        after_label = match_label(lstripped)
+        if after_label is not None:
+            mode, inline_val = _split_after_label(after_label)
+            if mode == "inline":
+                parsed = parse_value(inline_val, allow_bullet=False)
+                if parsed is not None:
+                    return parsed, unquoted_lines
+                pending = False
+                blanks = 0
+                continue
+            if mode == "next_line":
+                pending = True
+                blanks = 0
+                continue
+
+        if pending:
+            parsed = parse_value(lstripped, allow_bullet=True)
+            if parsed is not None:
+                return parsed, unquoted_lines
+            pending = False
+            blanks = 0
+
+    return None, unquoted_lines
 
 
 def parse_task_outcome(body: str | None) -> str:
     """Parse structured 3-part REPLY Task outcome (`COMPLETE|PARTIAL|BLOCKED`, else `UNPARSED`)."""
     if not body:
         return "UNPARSED"
-    cleaned = _strip_fenced_code_blocks(body)
-    match = _TASK_OUTCOME_RE.search(cleaned)
-    if not match:
-        return "UNPARSED"
-    return match.group(1).upper()
+    parsed, _ = _scan_labeled_field(body, _match_task_outcome_label, _parse_outcome_value)
+    return parsed if parsed is not None else "UNPARSED"
 
 
 def parse_formal_verdict(body: str | None) -> str | None:
     """Parse structured 3-part REPLY formal eligibility/verdict token, if present."""
     if not body:
         return None
-    cleaned = _strip_fenced_code_blocks(body)
-    match = _FORMAL_VERDICT_LABEL_RE.search(cleaned)
-    if match:
-        token = re.sub(r"[`*\s]+", " ", match.group(1)).strip().upper()
-        if token.startswith("REJECTED") and "SCOPE_DRIFT" in token:
-            return "REJECTED: SCOPE_DRIFT"
-        return token
-    if _STANDALONE_SCOPE_DRIFT_RE.search(cleaned):
-        return "REJECTED: SCOPE_DRIFT"
+    parsed, unquoted_lines = _scan_labeled_field(body, _match_verdict_label, _parse_verdict_value)
+    if parsed is not None:
+        return parsed
+    for lstripped in unquoted_lines:
+        drift = _parse_verdict_value(
+            lstripped,
+            allow_bullet=True,
+            strict_standalone_tail=True,
+        )
+        if drift is not None:
+            return drift
     return None
 
 

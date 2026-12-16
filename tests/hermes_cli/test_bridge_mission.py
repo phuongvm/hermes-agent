@@ -972,15 +972,198 @@ class TestBridgeCorrelationsMissionPassthrough:
         assert bm.parse_task_outcome(fenced_spoof_body) == "PARTIAL"
         assert bm.parse_formal_verdict(fenced_spoof_body) == "CHANGES_REQUESTED"
 
-        # 6. Anti-false-positive: mid-sentence prose starting with an outcome/verdict word fails closed
+        # 6. Anti-false-positive: mid-sentence Titlecase/lowercase prose starting with an outcome/verdict word fails closed,
+        # while standalone value lines accept case-insensitively.
         prose_trap_body = (
             "## (1) Task outcome\n"
-            "COMPLETE analysis is not yet possible because fixtures are missing.\n\n"
+            "Complete analysis is still pending because fixtures are missing.\n\n"
             "## (3) Formal eligibility/verdict\n"
-            "APPROVED status cannot be granted while tests are red.\n"
+            "Approved status cannot be granted while tests are red.\n"
         )
         assert bm.parse_task_outcome(prose_trap_body) == "UNPARSED"
         assert bm.parse_formal_verdict(prose_trap_body) is None
+        lowercase_prose_body = (
+            "## (1) Task outcome\n"
+            "complete analysis is still pending.\n\n"
+            "## (3) Formal eligibility/verdict\n"
+            "approved subject to passing integration suite.\n"
+        )
+        assert bm.parse_task_outcome(lowercase_prose_body) == "UNPARSED"
+        assert bm.parse_formal_verdict(lowercase_prose_body) is None
+
+        standalone_case_insensitive_body = (
+            "## (1) Task outcome\n"
+            "Complete.\n\n"
+            "## (3) Formal eligibility/verdict\n"
+            "approved\n"
+        )
+        assert bm.parse_task_outcome(standalone_case_insensitive_body) == "COMPLETE"
+        assert bm.parse_formal_verdict(standalone_case_insensitive_body) == "APPROVED"
+
+    def test_verdict_and_outcome_parser_handles_trailing_prose_bold_colons_fences_blockquotes_and_linear_time(
+        self, tmp_path: Path
+    ) -> None:
+        import time
+        from hermes_cli import bridge_mission as bm
+
+        # 1. Fail-closed E2E via record_reply on BUGFIX_TRACK_B: trailing prose and bold colons NEVER degrade verdict to None
+        fail_closed_cases = [
+            (
+                "trailing-for-staged-tree",
+                "## (1) Task outcome\nCOMPLETE\n\n## (3) Formal Eligibility / Verdict\nVerdict: CHANGES_REQUESTED for staged tree X",
+                "CHANGES_REQUESTED",
+                "active",
+            ),
+            (
+                "msg-741229-parenthetical-and-trailing-clause",
+                "## (1) Task outcome\nCOMPLETE\n\n## (3) Formal Eligibility / Verdict\n"
+                "VERDICT: CHANGES_REQUESTED (1 empirically reproduced blocker) for the offline transport gate",
+                "CHANGES_REQUESTED",
+                "active",
+            ),
+            (
+                "bold-colon-inside",
+                "Task Outcome: COMPLETE\n**Verdict:** CHANGES_REQUESTED",
+                "CHANGES_REQUESTED",
+                "active",
+            ),
+            (
+                "bold-colon-outside-and-comma-tail",
+                "**Task outcome**: COMPLETE\n**Verdict**: CHANGES_REQUESTED, see findings",
+                "CHANGES_REQUESTED",
+                "active",
+            ),
+            (
+                "bold-whole-line",
+                "**Task outcome: COMPLETE**\n**Verdict: CHANGES_REQUESTED**",
+                "CHANGES_REQUESTED",
+                "active",
+            ),
+            (
+                "closing-fence-with-trailing-spaces-before-verdict",
+                "## (1) Task outcome\nCOMPLETE\n\n## (2) Findings\n```python\nx = 1\n```   \n\n## (3) Verdict\nVerdict: CHANGES_REQUESTED\n",
+                "CHANGES_REQUESTED",
+                "active",
+            ),
+            (
+                "scope-drift-with-trailing-because",
+                "Task Outcome: COMPLETE\nVerdict: REJECTED: SCOPE_DRIFT because the diff touches out-of-scope infra",
+                "REJECTED: SCOPE_DRIFT",
+                "awaiting_principal",
+            ),
+        ]
+        for idx, (label, body, expected_verdict, expected_status) in enumerate(fail_closed_cases, start=1):
+            sid = f"sid-verdict-reg-{idx}"
+            bm.anchor_mission(
+                sid,
+                origin_message_db_id=idx,
+                verbatim_content="Fix parser regression",
+                phases_total=1,
+                approved_scope_tier="BUGFIX_TRACK_B",
+                hermes_home=tmp_path,
+                now=100.0,
+            )
+            bm.bind_request(sid, f"corr-{idx}", phase_index=1, hermes_home=tmp_path, now=101.0)
+            rec = bm.record_reply(
+                sid,
+                f"corr-{idx}",
+                body=body,
+                idempotency_key=f"idem-{idx}",
+                hermes_home=tmp_path,
+                now=102.0,
+            )
+            assert rec is not None, label
+            assert rec.outcome == "COMPLETE", label
+            assert rec.verdict == expected_verdict, f"{label}: got {rec.verdict!r}"
+            assert rec.phase_closed is False, f"{label}: unexpectedly closed phase"
+            assert rec.snapshot.status == expected_status, f"{label}: got {rec.snapshot.status!r}"
+
+        # 2. Real corpus shapes (#701674/#701546, #749958/#749896, #666260, #741290, #756004, #745613)
+        corpus_positive_cases = [
+            (
+                "**1. Task outcome:** `COMPLETE`\n\n**3. Formal eligibility/verdict:** `NOT_REQUESTED`\n",
+                "COMPLETE",
+                "NOT_REQUESTED",
+            ),
+            (
+                "## (1) Task Outcome\n"
+                "**COMPLETE** (read-only code review & independent verification on staged tree `9804455362eb`)\n\n"
+                "## (3) Formal Eligibility / Verdict\n"
+                "- **Verdict**: **`APPROVED`** for staged merge tree `9804455362eb` in `O:/workspaces/.worktrees/wt-hermes`\n",
+                "COMPLETE",
+                "APPROVED",
+            ),
+            (
+                "# Independent Read-Only Review Verdict\n\n"
+                "**Verdict:** **`APPROVED`** *(exploration document + scoped remediation approved separately)*\n",
+                "UNPARSED",
+                "APPROVED",
+            ),
+            (
+                "VERDICT: APPROVED for the Option A Step 2 offline transport evidence gate only.\n",
+                "UNPARSED",
+                "APPROVED",
+            ),
+            (
+                "Task Outcome: COMPLETE\nVerdict: APPROVED, see findings\n",
+                "COMPLETE",
+                "APPROVED",
+            ),
+            (
+                "### 1. Task outcome\nCOMPLETE\n\n### 3. Formal eligibility/verdict\n"
+                "**APPROVED** *(Plan Review Verdict: proposed closure sequence is APPROVED subject to corrections)*\n",
+                "COMPLETE",
+                "APPROVED",
+            ),
+            (
+                "Task Outcome: COMPLETE\nVerdict: REJECTED (no SCOPE_DRIFT — unit test failed)\n",
+                "COMPLETE",
+                "REJECTED",
+            ),
+        ]
+        for body, want_outcome, want_verdict in corpus_positive_cases:
+            assert bm.parse_task_outcome(body) == want_outcome, body
+            assert bm.parse_formal_verdict(body) == want_verdict, body
+
+        # 3. Anti-spoofing: blockquotes, nested/unterminated fences, inline code literals, 4-space code blocks, compound tokens
+        spoof_cases = [
+            "> Task Outcome: COMPLETE\n> Verdict: APPROVED\n",
+            "  > ## (1) Task outcome\n  > COMPLETE\n  > Verdict: APPROVED\n",
+            "## (1) Task outcome\n> COMPLETE\n\n## (3) Verdict\n> APPROVED\n",
+            "````\n```\nTask Outcome: COMPLETE\n```\nVerdict: APPROVED\n````\n",
+            "Intro\n```\nTask Outcome: COMPLETE\nVerdict: APPROVED\n",
+            "I believe the Task Outcome: COMPLETE and Verdict: APPROVED by me.\n",
+            "The field `Task Outcome: COMPLETE` is required.\n",
+            "  - `Verdict: APPROVED`\n  - `Task Outcome: COMPLETE`\n",
+            "Example:\n\n    Task Outcome: COMPLETE\n    Verdict: APPROVED\n",
+            "Task Outcome: COMPLETEX\nVerdict: APPROVED_WITH_CONDITIONS\n",
+            "Task Outcome: INCOMPLETE\nVerdict: NOT APPROVED\n",
+            "Task Outcome: NOT COMPLETE\nVerdict: APPROVED/REJECTED\n",
+            "Verdict: Rejected: Scope_Drift because lowercase drift prose must fail\n",
+        ]
+        for body in spoof_cases:
+            assert bm.parse_task_outcome(body) == "UNPARSED", body
+            assert bm.parse_formal_verdict(body) is None, body
+
+        # Inline triple-backtick span on a single line is preserved by _strip_fenced_code_blocks (CommonMark §4.5)
+        assert "```inline```" in bm._strip_fenced_code_blocks("before\n```inline```\nafter\n")
+
+        # 4. O(N) non-backtracking performance bound (< 10ms on 40k spaces AND 10k newlines)
+        adversarial_inputs = [
+            ("40k_spaces", "Task Outcome" + (" " * 40_000) + "x\n"),
+            ("40k_dashes", "Task Outcome" + ("-" * 40_000) + "x\n"),
+            ("10k_newlines", "Verdict" + (" \n" * 10_000) + "x"),
+        ]
+        # Warm-up call
+        bm.parse_task_outcome("Task Outcome: COMPLETE")
+        bm.parse_formal_verdict("Verdict: APPROVED")
+        for name, payload in adversarial_inputs:
+            t0 = time.perf_counter()
+            o = bm.parse_task_outcome(payload)
+            v = bm.parse_formal_verdict(payload)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert o == "UNPARSED" and v is None, name
+            assert elapsed_ms < 10.0, f"{name} took {elapsed_ms:.2f}ms (limit 10ms)"
 
 
 class TestMissionReplyExecutionPosture:
