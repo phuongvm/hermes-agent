@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import sys
 from pathlib import Path
 
 from hermes_constants import get_default_hermes_root, project_venv_dir
@@ -328,7 +329,41 @@ def _unstamped_store(project_root: Path) -> Path:
     return (owning_home_root(project_root) or get_default_hermes_root()) / "tools"
 
 
-def flush_before_selecting() -> None:
+def _try_linux_syncfs(target: Path) -> bool:
+    """Flush only the filesystem holding *target* on Linux.
+
+    Global ``os.sync()`` flushes every superblock in the kernel, which stalls in
+    ``request_wait_answer`` on WSL2 hosts when unrelated 9p/FUSE mounts block.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    probe = target
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    if not probe.exists():
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        syncfs = getattr(libc, "syncfs", None)
+        if syncfs is None:
+            return False
+        syncfs.argtypes = [ctypes.c_int]
+        syncfs.restype = ctypes.c_int
+    except OSError:
+        return False
+    try:
+        fd = os.open(probe, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        return syncfs(fd) == 0
+    finally:
+        os.close(fd)
+
+
+def flush_before_selecting(target: Path | str | None = None) -> None:
     """Make a finished generation tree durable before a selection record names it.
 
     The selection record (the install's facts.json, a side environment's
@@ -339,12 +374,17 @@ def flush_before_selecting() -> None:
     One filesystem-wide sync instead of an fsync per file: a venv holds tens of
     thousands of files, and per-file flushes cost minutes on slow disks.
 
-    Windows has no whole-filesystem flush reachable from Python (os.sync does
-    not exist there), and FlushFileBuffers per file is the slow path rejected
-    above. There the record's atomic write is the only guarantee: it is never
-    torn, but NTFS journals metadata, not file contents, so power loss right
-    after a publish can still leave the selected tree with incomplete files.
+    On Linux, prefer ``syncfs(2)`` on the filesystem containing *target* so
+    unrelated hung mounts (such as WSL2 9p/FUSE mounts) do not stall global
+    ``os.sync()``. Windows has no whole-filesystem flush reachable from Python
+    (os.sync does not exist there), and FlushFileBuffers per file is the slow
+    path rejected above. There the record's atomic write is the only guarantee:
+    it is never torn, but NTFS journals metadata, not file contents, so power
+    loss right after a publish can still leave the selected tree with
+    incomplete files.
     """
+    if target is not None and _try_linux_syncfs(Path(target)):
+        return
     sync = getattr(os, "sync", None)
     if sync is not None:
         sync()

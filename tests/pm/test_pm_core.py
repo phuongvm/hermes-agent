@@ -1062,3 +1062,63 @@ def test_store_path_dirs_include_node_npm_when_installed(tmp_path, monkeypatch):
     facts.record("uv", "1", uv_entry, {"PATH": ["{store}/" + uv_entry]}, store_root=store)
     dirs = _store_path_dirs()
     assert not any(d.endswith("uv-1") for d in dirs), dirs
+
+
+def test_flush_before_selecting_prefers_linux_syncfs_over_global_sync(tmp_path, monkeypatch):
+    """On Linux, flush only the target filesystem via syncfs(2) instead of global os.sync()."""
+    import ctypes
+    from pm import environments
+
+    target = tmp_path / "env"
+    target.mkdir()
+    opened: list[tuple[object, int]] = []
+    closed: list[int] = []
+    syncfs_calls: list[int] = []
+    global_sync_calls: list[bool] = []
+
+    class _FakeSyncfs:
+        def __call__(self, fd: int) -> int:
+            syncfs_calls.append(fd)
+            return 0
+
+    class _FakeLibc:
+        syncfs = _FakeSyncfs()
+
+    monkeypatch.setattr(environments.sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **kw: _FakeLibc())
+    monkeypatch.setattr(environments.os, "open", lambda path, flags: (opened.append((path, flags)) or 42))
+    monkeypatch.setattr(environments.os, "close", lambda fd: closed.append(fd))
+    monkeypatch.setattr(environments.os, "sync", lambda: global_sync_calls.append(True), raising=False)
+
+    environments.flush_before_selecting(target)
+
+    assert syncfs_calls == [42]
+    assert closed == [42]
+    assert global_sync_calls == []
+
+
+def test_flush_before_selecting_falls_back_to_os_sync_when_syncfs_unavailable(tmp_path, monkeypatch):
+    import ctypes
+    from pm import environments
+
+    target = tmp_path / "env"
+    target.mkdir()
+    global_sync_calls: list[bool] = []
+
+    class _FailingSyncfs:
+        def __call__(self, fd: int) -> int:
+            return -1
+
+    class _FakeLibc:
+        syncfs = _FailingSyncfs()
+
+    monkeypatch.setattr(environments.sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **kw: _FakeLibc())
+    monkeypatch.setattr(environments.os, "open", lambda path, flags: 99)
+    monkeypatch.setattr(environments.os, "close", lambda fd: None)
+    monkeypatch.setattr(environments.os, "sync", lambda: global_sync_calls.append(True), raising=False)
+
+    environments.flush_before_selecting(target)
+    environments.flush_before_selecting(None)
+
+    assert global_sync_calls == [True, True]
