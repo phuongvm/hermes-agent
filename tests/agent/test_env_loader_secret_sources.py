@@ -759,3 +759,201 @@ def test_home_scoped_reset_preserves_sibling_snapshot(tmp_path, monkeypatch, _fr
     assert env_loader.get_secret_source_values(home) == {}
     assert env_loader.get_secret_source_values(sibling) == {"GLM_API_KEY": "vault-b"}
     assert hermes_home_key(sibling) in env_loader._APPLIED_HOMES
+
+
+def test_failed_cron_repull_preserves_applied_snapshot_and_restores_over_dotenv_placeholder(
+    tmp_path, monkeypatch, _fresh_registry
+):
+    from agent import secret_scope
+    from agent.secret_sources import registry as reg_module
+    from agent.secret_sources.base import ErrorKind, FetchResult, SecretSource
+    from tui_gateway import launch_profile_policy as policy
+
+    monkeypatch.setattr(policy, "_snapshot", None)
+    monkeypatch.setattr(policy, "_snapshot_dotenv_record", {})
+    monkeypatch.setattr(policy, "_snapshot_dotenv_names", frozenset())
+    monkeypatch.setattr(policy, "_source_writes", {})
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / ".env").write_text("GLM_API_KEY=__VAULTWARDEN_MANAGED__\n", encoding="utf-8")
+    (home / "config.yaml").write_text(
+        "secrets:\n  fakevw:\n    enabled: true\n    override_existing: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("GLM_API_KEY", raising=False)
+    monkeypatch.delenv("VAULT_ONLY", raising=False)
+
+    state = {"mode": "pass1"}
+
+    class _FakeVw(SecretSource):
+        name = "fakevw"
+        label = "Fake Vaultwarden"
+        shape = "mapped"
+        override_existing_default = True
+
+        def fetch(self, cfg, home_path):
+            if state["mode"] == "pass1":
+                return FetchResult(secrets={"GLM_API_KEY": "sk-vault", "VAULT_ONLY": "v-only"})
+            if state["mode"] == "locked":
+                return FetchResult().fail("Vault is locked", ErrorKind.AUTH_FAILED)
+            return FetchResult(secrets={"GLM_API_KEY": "sk-vault-v2"})
+
+    reg_module.register_source(_FakeVw(), replace=True)
+
+    was_active = secret_scope.is_multiplex_active()
+    try:
+        # Pass 1: Initial hydration succeeds, then multiplex hosting activates.
+        env_loader.load_hermes_dotenv(hermes_home=home)
+        policy.activate_multi_profile_hosting()
+        assert os.environ["GLM_API_KEY"] == "sk-vault"
+        assert os.environ["VAULT_ONLY"] == "v-only"
+        assert policy.launch_secret_scope(home)["GLM_API_KEY"] == "sk-vault"
+        assert policy.launch_secret_scope(home)["VAULT_ONLY"] == "v-only"
+
+        # Pass 2: Cron fire while vault is locked (`reset_secret_source_cache` + `load_hermes_dotenv`).
+        state["mode"] = "locked"
+        env_loader.reset_secret_source_cache(home)
+        assert env_loader.get_secret_source_values(home) == {}  # Invariant A preserved before reload
+        env_loader.load_hermes_dotenv(hermes_home=home)
+
+        assert os.environ["GLM_API_KEY"] == "sk-vault"
+        assert os.environ["VAULT_ONLY"] == "v-only"
+        assert env_loader.get_secret_source_values(home) == {
+            "GLM_API_KEY": "sk-vault",
+            "VAULT_ONLY": "v-only",
+        }
+        assert policy.launch_secret_scope(home)["GLM_API_KEY"] == "sk-vault"
+        assert policy.launch_secret_scope(home)["VAULT_ONLY"] == "v-only"
+
+        # Pass 3: Subsequent `load_hermes_dotenv` without cache reset must keep restore map active.
+        env_loader.load_hermes_dotenv(hermes_home=home)
+        assert os.environ["GLM_API_KEY"] == "sk-vault"
+
+        # Pass 4: Vault recovers and revokes VAULT_ONLY while rotating GLM_API_KEY.
+        state["mode"] = "recovered"
+        env_loader.reset_secret_source_cache(home)
+        env_loader.load_hermes_dotenv(hermes_home=home)
+
+        assert os.environ["GLM_API_KEY"] == "sk-vault-v2"
+        assert "VAULT_ONLY" not in os.environ
+        assert env_loader.get_secret_source_values(home) == {"GLM_API_KEY": "sk-vault-v2"}
+        scope_after = policy.launch_secret_scope(home)
+        assert scope_after["GLM_API_KEY"] == "sk-vault-v2"
+        assert "VAULT_ONLY" not in scope_after
+    finally:
+        secret_scope.set_multiplex_active(was_active)
+        os.environ.pop("GLM_API_KEY", None)
+        os.environ.pop("VAULT_ONLY", None)
+
+
+def test_failed_routed_profile_rehydration_preserves_snapshot_until_true_revocation(
+    tmp_path, monkeypatch, _fresh_registry
+):
+    from agent.secret_scope import build_profile_secret_scope
+    from agent.secret_sources import registry as reg_module
+    from agent.secret_sources.base import ErrorKind, FetchResult, SecretSource
+
+    profile_home = tmp_path / ".hermes" / "profiles" / "coder"
+    profile_home.mkdir(parents=True)
+    (profile_home / ".env").write_text("API_KEY=__VAULTWARDEN_MANAGED__\n", encoding="utf-8")
+    (profile_home / "config.yaml").write_text(
+        "secrets:\n  fakevw:\n    enabled: true\n    override_existing: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("API_KEY", raising=False)
+
+    locked = {"flag": False}
+
+    class _RoutedVw(SecretSource):
+        name = "fakevw"
+        label = "Fake Vaultwarden"
+        shape = "mapped"
+        override_existing_default = True
+
+        def fetch(self, cfg, home_path):
+            if locked["flag"]:
+                return FetchResult().fail("Vault is locked", ErrorKind.AUTH_FAILED)
+            return FetchResult(secrets={"API_KEY": "routed-secret"})
+
+    reg_module.register_source(_RoutedVw(), replace=True)
+
+    assert env_loader.hydrate_profile_secret_sources(profile_home) == {"API_KEY": "routed-secret"}
+    assert build_profile_secret_scope(profile_home)["API_KEY"] == "routed-secret"
+
+    # Simulate /reload while vault is locked: snapshot must survive and remain retryable.
+    locked["flag"] = True
+    env_loader.reset_secret_source_cache(profile_home)
+    assert env_loader.hydrate_profile_secret_sources(profile_home) == {"API_KEY": "routed-secret"}
+    assert build_profile_secret_scope(profile_home)["API_KEY"] == "routed-secret"
+    assert hermes_home_key(profile_home) not in env_loader._APPLIED_HOMES
+
+    # True revocation (source disabled in config.yaml) must clear the snapshot immediately.
+    (profile_home / "config.yaml").write_text(
+        "secrets:\n  fakevw:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    env_loader.reset_secret_source_cache(profile_home)
+    assert env_loader.hydrate_profile_secret_sources(profile_home) == {}
+    assert env_loader.get_secret_source_values(profile_home) == {}
+    assert build_profile_secret_scope(profile_home)["API_KEY"] == "__VAULTWARDEN_MANAGED__"
+
+
+def test_mixed_sources_partial_failure_preserves_failed_source_and_updates_healthy_source(
+    tmp_path, monkeypatch, _fresh_registry
+):
+    from agent.secret_sources import registry as reg_module
+    from agent.secret_sources.base import ErrorKind, FetchResult, SecretSource
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        "secrets:\n"
+        "  healthy:\n    enabled: true\n"
+        "  flaky:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("H", raising=False)
+    monkeypatch.delenv("F", raising=False)
+
+    pass_no = {"n": 1}
+
+    class _Healthy(SecretSource):
+        name = "healthy"
+        label = "Healthy"
+        shape = "mapped"
+        override_existing_default = True
+
+        def fetch(self, cfg, home_path):
+            return FetchResult(secrets={"H": f"h{pass_no['n']}"})
+
+    class _Flaky(SecretSource):
+        name = "flaky"
+        label = "Flaky"
+        shape = "mapped"
+        override_existing_default = True
+
+        def fetch(self, cfg, home_path):
+            if pass_no["n"] == 1:
+                return FetchResult(secrets={"F": "f1"})
+            return FetchResult().fail("Vault is locked", ErrorKind.AUTH_FAILED)
+
+    reg_module.register_source(_Healthy(), replace=True)
+    reg_module.register_source(_Flaky(), replace=True)
+
+    try:
+        env_loader.load_hermes_dotenv(hermes_home=home)
+        assert env_loader.get_secret_source_values(home) == {"H": "h1", "F": "f1"}
+
+        pass_no["n"] = 2
+        env_loader.reset_secret_source_cache(home)
+        env_loader.load_hermes_dotenv(hermes_home=home)
+
+        assert env_loader.get_secret_source_values(home) == {"H": "h2", "F": "f1"}
+        assert os.environ["H"] == "h2"
+        assert os.environ["F"] == "f1"
+    finally:
+        os.environ.pop("H", None)
+        os.environ.pop("F", None)
