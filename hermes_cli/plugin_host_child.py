@@ -44,6 +44,11 @@ _ENTRY_POINTS_GROUP = "hermes_agent.plugins"
 _EXECUTING_PLUGIN: contextvars.ContextVar[tuple[str, Optional[int]]] = contextvars.ContextVar(
     "plugin_host_executing", default=("", None))
 
+# Process-wide import lock serializing ``importlib.invalidate_caches()`` + ``sys.modules`` swaps across
+# distinct plugins' cold ASGI loads so one plugin's cache invalidation never wipes ``sys.path_importer_cache``
+# mid-``exec_module`` of a sibling plugin (CPython 3.14 ``KeyError: '__editable__...__path_hook__'``).
+_ASGI_IMPORT_LOCK = threading.RLock()
+
 
 class RemoteRegistration:
     """Child-side twin of ``PluginRegistration``: ``dispose()`` releases the Hermes-side entry."""
@@ -467,8 +472,9 @@ class HostRuntime:
                 cache.candidate = candidate
                 chosen = candidate
             else:
-                _take_api_modules(params)
-                sys.modules.update(candidate.modules)
+                with _ASGI_IMPORT_LOCK:
+                    _take_api_modules(params)
+                    sys.modules.update(candidate.modules)
                 for superseded in (cache.previous, active, old_candidate):
                     if superseded is not None and superseded is not candidate:
                         to_close.append(superseded)
@@ -484,12 +490,13 @@ class HostRuntime:
 
     def _stage_asgi_app(self, params: dict, revision: str) -> _ApiRevision:
         """Keep candidate modules off the active import path until promotion."""
-        previous = _take_api_modules(params)
-        try:
-            app = self._import_asgi_app(params)
-        finally:
-            modules = _take_api_modules(params)
-            sys.modules.update(previous)
+        with _ASGI_IMPORT_LOCK:
+            previous = _take_api_modules(params)
+            try:
+                app = self._import_asgi_app(params)
+            finally:
+                modules = _take_api_modules(params)
+                sys.modules.update(previous)
         return _ApiRevision(revision, app, modules)
 
     def _import_asgi_app(self, params: dict[str, Any]) -> Any:
@@ -577,11 +584,12 @@ class HostRuntime:
     def op_config_schema(self, params: dict[str, Any]) -> Any:
         """A memory provider's ``config_schema.py`` ``CONFIG_SCHEMA`` (user code: it runs here)."""
         path = Path(str(params["path"]))
-        spec = importlib.util.spec_from_file_location(f"_hermes_memory_config_schema.{path.parent.name}", path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"cannot load {path}")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        with _ASGI_IMPORT_LOCK:
+            spec = importlib.util.spec_from_file_location(f"_hermes_memory_config_schema.{path.parent.name}", path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"cannot load {path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
         return encode(getattr(module, "CONFIG_SCHEMA", None))
 
     def op_obj_setattr(self, params: dict[str, Any]) -> None:
@@ -696,45 +704,47 @@ def _evict_module_tree(module_name: str) -> None:
     dictionary changed size during iteration`` (the race ``plugins_loader._evict_modules`` was fixed for).
     """
     prefix = f"{module_name}."
-    for name in list(sys.modules):  # snapshot first — never iterate the live mapping
-        if name == module_name or name.startswith(prefix):
-            sys.modules.pop(name, None)
+    with _ASGI_IMPORT_LOCK:
+        for name in list(sys.modules):  # snapshot first — never iterate the live mapping
+            if name == module_name or name.startswith(prefix):
+                sys.modules.pop(name, None)
 
 
 def _import_plugin(params: dict[str, Any]) -> Any:
     """Import a directory plugin under the module name Hermes assigned, or resolve an entry point."""
-    if params.get("entrypoint"):
-        for ep in importlib.metadata.entry_points().select(group=_ENTRY_POINTS_GROUP):
-            if ep.name == params.get("name"):
-                return ep.load()
-        raise ImportError(f"Entry point '{params.get('name')}' not found in group '{_ENTRY_POINTS_GROUP}'")
-    plugin_dir = Path(str(params["path"]))
-    init_file = plugin_dir / "__init__.py"
-    if not init_file.exists():
-        raise FileNotFoundError(f"No __init__.py in {plugin_dir}")
-    module_name = str(params["module_name"])
-    parts = module_name.split(".")[:-1]
-    for i in range(1, len(parts) + 1):  # synthetic parent packages (hermes_plugins, _hermes_user_memory)
-        parent = ".".join(parts[:i])
-        if parent not in sys.modules:
-            ns_pkg = types.ModuleType(parent)
-            ns_pkg.__path__ = []  # type: ignore[attr-defined]
-            ns_pkg.__package__ = parent
-            sys.modules[parent] = ns_pkg
-    spec = importlib.util.spec_from_file_location(module_name, init_file,
-                                                  submodule_search_locations=[str(plugin_dir)])
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot create module spec for {init_file}")
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = module_name
-    module.__path__ = [str(plugin_dir)]  # type: ignore[attr-defined]
-    sys.modules[module_name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        _evict_module_tree(module_name)
-        raise
-    return module
+    with _ASGI_IMPORT_LOCK:
+        if params.get("entrypoint"):
+            for ep in importlib.metadata.entry_points().select(group=_ENTRY_POINTS_GROUP):
+                if ep.name == params.get("name"):
+                    return ep.load()
+            raise ImportError(f"Entry point '{params.get('name')}' not found in group '{_ENTRY_POINTS_GROUP}'")
+        plugin_dir = Path(str(params["path"]))
+        init_file = plugin_dir / "__init__.py"
+        if not init_file.exists():
+            raise FileNotFoundError(f"No __init__.py in {plugin_dir}")
+        module_name = str(params["module_name"])
+        parts = module_name.split(".")[:-1]
+        for i in range(1, len(parts) + 1):  # synthetic parent packages (hermes_plugins, _hermes_user_memory)
+            parent = ".".join(parts[:i])
+            if parent not in sys.modules:
+                ns_pkg = types.ModuleType(parent)
+                ns_pkg.__path__ = []  # type: ignore[attr-defined]
+                ns_pkg.__package__ = parent
+                sys.modules[parent] = ns_pkg
+        spec = importlib.util.spec_from_file_location(module_name, init_file,
+                                                      submodule_search_locations=[str(plugin_dir)])
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot create module spec for {init_file}")
+        module = importlib.util.module_from_spec(spec)
+        module.__package__ = module_name
+        module.__path__ = [str(plugin_dir)]  # type: ignore[attr-defined]
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            _evict_module_tree(module_name)
+            raise
+        return module
 
 
 def _take_protocol_streams():

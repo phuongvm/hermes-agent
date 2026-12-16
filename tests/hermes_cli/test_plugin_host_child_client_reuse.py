@@ -132,3 +132,94 @@ def test_ci2_readiness_partition_does_not_raise_plugin_host_unsupported(tmp_path
     for name in IN_PROCESS_ONLY_PLUGINS:
         mode, _ = resolve_plugin_isolation(name, source="user", plugin_dir=dirs[name], config=cfg)
         assert mode == ISOLATION_IN_PROCESS
+
+
+def test_concurrent_cold_op_asgi_across_distinct_plugins_serializes_invalidate_caches(tmp_path):
+    """Regression for CPython 3.14 cold-boot race: concurrent op_asgi loads on distinct plugins
+    (e.g. radar + redline + openspec) must not call importlib.invalidate_caches() mid-exec_module
+    of a sibling plugin and wipe sys.path_importer_cache['__editable__...__path_hook__']."""
+    import concurrent.futures
+    import sys
+    import threading
+    from hermes_cli.plugin_host_wire import decode
+
+    import types as _types
+    coord = _types.SimpleNamespace(alpha_entered=threading.Event())
+    sys.modules["_test_asgi_import_race_coord"] = coord
+
+    alpha_dir = tmp_path / "radar_like" / "dashboard"
+    beta_dir = tmp_path / "redline_like" / "dashboard"
+    alpha_dir.mkdir(parents=True, exist_ok=True)
+    beta_dir.mkdir(parents=True, exist_ok=True)
+
+    hook_key = "__editable__.hermes_agent-0.0.0.finder.__path_hook__"
+    (alpha_dir / "plugin_api.py").write_text(
+        "import sys, time\n"
+        "from fastapi import APIRouter\n"
+        "import _test_asgi_import_race_coord as coord\n"
+        f"HOOK_KEY = {hook_key!r}\n"
+        "sys.path_importer_cache[HOOK_KEY] = object()\n"
+        "coord.alpha_entered.set()\n"
+        "time.sleep(0.08)\n"
+        "# Simulates CPython importlib._bootstrap_external._path_importer_cache lookup mid-import:\n"
+        "_ = sys.path_importer_cache[HOOK_KEY]\n"
+        "router = APIRouter()\n"
+        "@router.get('/board.json')\n"
+        "async def board():\n"
+        "    return {'ok': True, 'plugin': 'alpha'}\n",
+        encoding="utf-8",
+    )
+    (beta_dir / "plugin_api.py").write_text(
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        "@router.get('/recent')\n"
+        "async def recent():\n"
+        "    return {'ok': True, 'plugin': 'beta'}\n",
+        encoding="utf-8",
+    )
+
+    runtime = _make_host_runtime()
+    try:
+        def call_alpha():
+            return decode(runtime.op_asgi({
+                "plugin": "radar_like",
+                "dashboard_dir": str(alpha_dir),
+                "api_file": "plugin_api.py",
+                "method": "GET",
+                "path": "/board.json",
+                "query": "",
+                "headers": [],
+                "body": None,
+                "revision": "rev-1",
+                "authenticated": True,
+            }))
+
+        def call_beta():
+            coord.alpha_entered.wait(timeout=1.0)
+            return decode(runtime.op_asgi({
+                "plugin": "redline_like",
+                "dashboard_dir": str(beta_dir),
+                "api_file": "plugin_api.py",
+                "method": "GET",
+                "path": "/recent",
+                "query": "",
+                "headers": [],
+                "body": None,
+                "revision": "rev-1",
+                "authenticated": True,
+            }))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_alpha = pool.submit(call_alpha)
+            f_beta = pool.submit(call_beta)
+            res_alpha = f_alpha.result(timeout=10.0)
+            res_beta = f_beta.result(timeout=10.0)
+
+        assert res_alpha["status"] == 200
+        assert res_beta["status"] == 200
+    finally:
+        sys.modules.pop("_test_asgi_import_race_coord", None)
+        sys.path_importer_cache.pop(hook_key, None)
+        if not runtime.stopped.is_set():
+            runtime.op_shutdown({})
+        runtime.loop.call_soon_threadsafe(runtime.loop.stop)
