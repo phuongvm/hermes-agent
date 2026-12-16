@@ -629,6 +629,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # into the installed scope or THIS fire never sees the plugin credential.
             from agent.secret_scope import refresh_installed_secret_scope
             refresh_installed_secret_scope(Path(home))
+            host = self._running_plugin_host()
+            if host is not None:
+                host.sync_env(force=True)
             if not enabled_names:
                 self._plugin_secret_sources_reconciled = False  # cleanup succeeded; nothing left to drop
             logger.debug("Re-applied secret sources after plugin discovery for: %s",

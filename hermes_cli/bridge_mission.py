@@ -799,17 +799,43 @@ def reconcile(
     return _mission_to_view(result_mission, int(final_doc.get("revision") or 0))
 
 
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_HEADING_PREFIX_RE = (
+    r"(?:(?:#{1,6}|[-*])[ \t]+)*\*{0,2}"
+    r"(?:(?:(?:Part|Section)[ \t]+)?(?:\([0-9]+\)|\[[0-9]+\]|[0-9]+[.)]?)[ \t]*(?:[:—–-][ \t]*|[ \t]+))?"
+    r"\*{0,2}"
+)
+_VALUE_SEP_RE = (
+    r"(?:"
+    r"[ \t]*[:—–-][ \t]*"
+    r"|"
+    r"[ \t]*[:—–-]?[ \t]*\r?\n(?:[ \t]*\r?\n)?[ \t]*(?:[-*][ \t]+)?"
+    r")"
+    r"[`*]*"
+)
+_VALUE_TAIL_RE = (
+    r"[`*]*[ \t]*(?:\([^)\r\n]*\))?[ \t]*(?:[.;!]|[:—–-](?:[ \t][^\r\n]*)?)?[ \t]*(?=\r?\n|$)"
+)
+
 _TASK_OUTCOME_RE = re.compile(
-    r"(?im)(?:^|\n)[ \t]*(?:[-*#0-9.)]+[ \t]+)*\*{0,2}Task[ \t]+Outcome\*{0,2}[ \t]*(?:[:—-]|\r?\n)\s*[`*\s]*(COMPLETE|PARTIAL|BLOCKED)\b"
+    r"(?im)^[ \t]*"
+    + _HEADING_PREFIX_RE
+    + r"Task[ \t]+Outcome\*{0,2}"
+    + _VALUE_SEP_RE
+    + r"(COMPLETE|PARTIAL|BLOCKED)"
+    + _VALUE_TAIL_RE
 )
 _FORMAL_VERDICT_LABEL_RE = re.compile(
-    r"(?im)(?:^|\n)[ \t]*(?:[-*#0-9.)]+[ \t]+)*\*{0,2}"
-    r"(?:Formal[ \t]+Eligibility[ \t]*/[ \t]*Verdict|Formal[ \t]+Verdict|Formal[ \t]+Eligibility|Verdict)"
-    r"\*{0,2}[ \t]*(?:[:—-]|\r?\n)\s*[`*\s]*"
-    r"(REJECTED[ \t]*:[ \t]*SCOPE_DRIFT|CHANGES_REQUESTED|NOT_REQUESTED|NOT_ELIGIBLE|APPROVED|REJECTED)\b"
+    r"(?im)^[ \t]*"
+    + _HEADING_PREFIX_RE
+    + r"(?:Formal[ \t]+Eligibility(?:[ \t]*(?:/|&|\band\b)[ \t]*(?:Formal[ \t]+)?Verdict)?|Formal[ \t]+Verdict|Verdict)\*{0,2}"
+    + _VALUE_SEP_RE
+    + r"(REJECTED[`*]*[ \t]*[:—–-][ \t]*[`*]*SCOPE_DRIFT|CHANGES_REQUESTED|NOT_REQUESTED|NOT_ELIGIBLE|APPROVED|REJECTED)"
+    + _VALUE_TAIL_RE
 )
 _STANDALONE_SCOPE_DRIFT_RE = re.compile(
-    r"(?im)^\s*(?:[-*]\s*)?\*{0,2}`?REJECTED\s*:\s*SCOPE_DRIFT`?\*{0,2}\b"
+    r"(?im)^[ \t]*(?:[-*][ \t]+)?[`*]*REJECTED[`*]*[ \t]*[:—–-][ \t]*[`*]*SCOPE_DRIFT"
+    + _VALUE_TAIL_RE
 )
 
 
@@ -908,11 +934,37 @@ class ReplyRecord:
     snapshot: MissionSnapshot
 
 
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Strip CommonMark fenced code blocks (` ``` ` / ` ~~~ `) so quoted fixtures never spoof outcomes."""
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        if not fence_char:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                token = m.group(1)
+                rest = line[m.end() :].rstrip("\r\n")
+                if token[0] == "`" and "`" in rest:
+                    continue
+                fence_char = token[0]
+                fence_len = len(token)
+                continue
+            out.append(line)
+        else:
+            stripped = line.lstrip(" \t").rstrip("\r\n")
+            if len(stripped) >= fence_len and stripped == fence_char * len(stripped):
+                fence_char = ""
+                fence_len = 0
+    return "".join(out)
+
+
 def parse_task_outcome(body: str | None) -> str:
     """Parse structured 3-part REPLY Task outcome (`COMPLETE|PARTIAL|BLOCKED`, else `UNPARSED`)."""
     if not body:
         return "UNPARSED"
-    match = _TASK_OUTCOME_RE.search(body)
+    cleaned = _strip_fenced_code_blocks(body)
+    match = _TASK_OUTCOME_RE.search(cleaned)
     if not match:
         return "UNPARSED"
     return match.group(1).upper()
@@ -922,24 +974,27 @@ def parse_formal_verdict(body: str | None) -> str | None:
     """Parse structured 3-part REPLY formal eligibility/verdict token, if present."""
     if not body:
         return None
-    match = _FORMAL_VERDICT_LABEL_RE.search(body)
+    cleaned = _strip_fenced_code_blocks(body)
+    match = _FORMAL_VERDICT_LABEL_RE.search(cleaned)
     if match:
-        token = re.sub(r"\s+", " ", match.group(1).strip().upper())
+        token = re.sub(r"[`*\s]+", " ", match.group(1)).strip().upper()
         if token.startswith("REJECTED") and "SCOPE_DRIFT" in token:
             return "REJECTED: SCOPE_DRIFT"
         return token
-    if _STANDALONE_SCOPE_DRIFT_RE.search(body):
+    if _STANDALONE_SCOPE_DRIFT_RE.search(cleaned):
         return "REJECTED: SCOPE_DRIFT"
     return None
 
 
 def _evaluate_phase_closure(
+    phase_label: str | None = None,
+    outcome: str = "",
+    verdict: str | None = None,
     *,
-    outcome: str,
-    verdict: str | None,
-    approved_scope_tier: str | None,
+    approved_scope_tier: str | None = None,
 ) -> tuple[bool, bool]:
     """Return `(phase_closes, escalates_scope_drift)` per Decision 9 + Commander H13."""
+    del phase_label
     if verdict == "REJECTED: SCOPE_DRIFT":
         return False, True
     if outcome != "COMPLETE":

@@ -38,6 +38,17 @@ from hermes_cli.plugin_host_wire import (
 logger = logging.getLogger("hermes_cli.plugin_host_child")
 
 _ENTRY_POINTS_GROUP = "hermes_agent.plugins"
+_IMMUTABLE_CHILD_ENV_KEYS: frozenset[str] = frozenset({
+    "PYTHONPATH",
+    "HERMES_PLUGIN_HOST_PROCESS",
+    "HERMES_PLUGIN_HOST_LOG_LEVEL",
+    "PYTHONUTF8",
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+})
 
 # The plugin whose code this request runs (its ``plugin_key``) and the load it runs in: bound per incoming
 # request, so it follows that code onto the host loop's tasks; a thread the plugin starts itself has none.
@@ -366,6 +377,36 @@ class HostRuntime:
     def op_hello(self, _params: dict[str, Any]) -> dict[str, Any]:
         return {"protocol": PROTOCOL_VERSION, "pid": os.getpid(), "python": sys.version.split()[0]}
 
+    def op_sync_env(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Atomically update profile-scoped environment variables in-place without restarting the host."""
+        raw_set = params.get("set")
+        raw_unset = params.get("unset")
+        updated = 0
+        removed = 0
+        set_folded: set[str] = set()
+        if isinstance(raw_set, dict):
+            for key, raw_val in raw_set.items():
+                if not isinstance(key, str) or not key or key.upper() in _IMMUTABLE_CHILD_ENV_KEYS:
+                    continue
+                if raw_val is None:
+                    continue
+                val = str(raw_val)
+                set_folded.add(key.upper())
+                if os.environ.get(key) != val:
+                    os.environ[key] = val
+                    updated += 1
+        if isinstance(raw_unset, (list, tuple)):
+            for key in raw_unset:
+                if not isinstance(key, str) or not key:
+                    continue
+                folded = key.upper()
+                if folded in _IMMUTABLE_CHILD_ENV_KEYS or folded in set_folded:
+                    continue
+                if key in os.environ:
+                    os.environ.pop(key, None)
+                    removed += 1
+        return {"updated": updated, "removed": removed}
+
     def op_load(self, params: dict[str, Any]) -> dict[str, Any]:
         plugin_key = str(params["plugin_key"])
         target = _import_plugin(params)
@@ -635,7 +676,8 @@ class HostRuntime:
 
 
 _HANDLERS: dict[str, Callable[[HostRuntime, dict[str, Any]], Any]] = {
-    "hello": HostRuntime.op_hello, "load": HostRuntime.op_load, "load_instance": HostRuntime.op_load_instance,
+    "hello": HostRuntime.op_hello, "sync_env": HostRuntime.op_sync_env,
+    "load": HostRuntime.op_load, "load_instance": HostRuntime.op_load_instance,
     "asgi": HostRuntime.op_asgi, "asgi_load": HostRuntime.op_asgi_load, "profile_call": HostRuntime.op_profile_call,
     "invoke": HostRuntime.op_invoke,
     "obj_invoke": HostRuntime.op_obj_invoke, "obj_getattr": HostRuntime.op_obj_getattr,

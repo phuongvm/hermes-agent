@@ -770,3 +770,276 @@ def test_turn_provenance_round_trips_over_plugin_wire_and_legacy_narrow_hooks_ig
         manager.unload()
         if isolation == "host":
             manager._plugin_host().shutdown()
+
+
+@pytest.mark.platforms("any")
+def test_multiplex_post_discovery_secret_sync_rotation_revocation_and_zero_cross_profile_leak(
+    tmp_path, monkeypatch
+):
+    """Boundary 3: Hosted plugin loaded BEFORE a hosted SecretSource plugin receives post-discovery
+    hydrated credentials, rotates and revokes in-place without restarting plugin_host_child, and
+    never leaks launch-profile or sibling-profile secrets."""
+    from agent.secret_scope import set_multiplex_active
+    from hermes_cli.env_loader import hydrate_profile_secret_sources, reset_secret_source_cache
+    from hermes_constants import pin_process_hermes_home, reset_hermes_home_override, set_hermes_home_override
+    from tools.registry import registry
+
+    launch_home = tmp_path / "launch"
+    reviewer_home = tmp_path / "profiles" / "reviewer"
+    bare_home = tmp_path / "profiles" / "bare"
+    empty_bundled = tmp_path / "bundled"
+    empty_bundled.mkdir()
+    monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: empty_bundled)
+    monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+
+    for h in (launch_home, reviewer_home, bare_home):
+        (h / "plugins").mkdir(parents=True, exist_ok=True)
+
+    (launch_home / ".env").write_text(
+        "HERMES_REFLEX_OPENJEV_TOKEN=default-tok\nLAUNCH_ONLY_SECRET=leak\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_REFLEX_OPENJEV_TOKEN", "default-tok")
+    monkeypatch.setenv("LAUNCH_ONLY_SECRET", "leak")
+
+    (reviewer_home / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "plugins": {"isolation": "host", "enabled": ["a_consumer", "z_vault"]},
+                "secrets": {"z_vault": {"enabled": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bare_home / "config.yaml").write_text(
+        yaml.safe_dump({"plugins": {"isolation": "host", "enabled": ["a_consumer"]}}),
+        encoding="utf-8",
+    )
+
+    consumer_code = '''
+import json, os
+from agent.secret_scope import get_secret
+
+def _read_secrets(args, **kw):
+    return json.dumps({
+        "pid": os.getpid(),
+        "tok": get_secret("HERMES_REFLEX_OPENJEV_TOKEN"),
+        "launch_leak": get_secret("LAUNCH_ONLY_SECRET"),
+        "host_marker": os.environ.get("HERMES_PLUGIN_HOST_PROCESS"),
+    })
+
+def register(ctx):
+    ctx.register_tool(
+        name="secret_consumer_probe",
+        toolset="probe",
+        schema={"name": "secret_consumer_probe", "description": "p", "parameters": {"type": "object", "properties": {}}},
+        handler=_read_secrets,
+    )
+'''
+    for target in (reviewer_home, bare_home):
+        cdir = target / "plugins" / "a_consumer"
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "plugin.yaml").write_text("name: a_consumer\nversion: '1.0'\n", encoding="utf-8")
+        (cdir / "__init__.py").write_text(consumer_code, encoding="utf-8")
+
+    vault_file = tmp_path / "reviewer_vault.txt"
+    vault_file.write_text("reviewer-vw-tok", encoding="utf-8")
+    vdir = reviewer_home / "plugins" / "z_vault"
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "plugin.yaml").write_text("name: z_vault\nversion: '1.0'\n", encoding="utf-8")
+    (vdir / "__init__.py").write_text(
+        "from pathlib import Path\n"
+        "from agent.secret_sources.base import FetchResult, SecretSource\n"
+        "class ZVault(SecretSource):\n"
+        "    name = 'z_vault'\n"
+        "    label = 'ZVault'\n"
+        "    def is_enabled(self, cfg): return bool(isinstance(cfg, dict) and cfg.get('enabled'))\n"
+        "    def fetch(self, cfg, home_path):\n"
+        f"        raw = Path({vault_file.as_posix()!r}).read_text(encoding='utf-8').strip()\n"
+        "        return FetchResult(secrets={'HERMES_REFLEX_OPENJEV_TOKEN': raw} if raw else {})\n"
+        "def register(ctx):\n"
+        "    ctx.register_secret_source(ZVault())\n",
+        encoding="utf-8",
+    )
+
+    pm_rev = PluginManager(scope_key=str(reviewer_home), owner_home=reviewer_home)
+    pm_bare = PluginManager(scope_key=str(bare_home), owner_home=bare_home)
+    pin_process_hermes_home(launch_home)
+    set_multiplex_active(True)
+    try:
+        tok_rev = set_hermes_home_override(reviewer_home)
+        try:
+            pm_rev.discover_and_load()
+            rev_host = pm_rev._running_plugin_host()
+            assert rev_host is not None
+            pid_initial = rev_host.pid
+
+            # 1. Post-discovery hydrated secret reaches already-running plugin_host_child; zero launch leak
+            r1 = json.loads(registry.dispatch("secret_consumer_probe", {}, scope=pm_rev.scope_key))
+            assert r1["tok"] == "reviewer-vw-tok"
+            assert r1["launch_leak"] is None
+            child_pid_initial = r1["pid"]
+            assert child_pid_initial == rev_host.info["pid"] != os.getpid()
+
+            # Base context on parent PluginHost also sees fresh profile secrets without launch leakage
+            from agent.secret_scope import get_secret as parent_get_secret
+            assert rev_host._base_context.run(parent_get_secret, "HERMES_REFLEX_OPENJEV_TOKEN") == "reviewer-vw-tok"
+            assert rev_host._base_context.run(parent_get_secret, "LAUNCH_ONLY_SECRET") is None
+
+            # 2. Rotate secret source value -> delivered on next hosted call without host restart
+            vault_file.write_text("reviewer-vw-tok-v2", encoding="utf-8")
+            reset_secret_source_cache(reviewer_home)
+            hydrate_profile_secret_sources(reviewer_home)
+            r2 = json.loads(registry.dispatch("secret_consumer_probe", {}, scope=pm_rev.scope_key))
+            assert r2["tok"] == "reviewer-vw-tok-v2"
+            assert r2["launch_leak"] is None
+            assert r2["pid"] == child_pid_initial
+            assert rev_host.pid == pid_initial
+            assert rev_host._base_context.run(parent_get_secret, "HERMES_REFLEX_OPENJEV_TOKEN") == "reviewer-vw-tok-v2"
+
+            # 3. Revoke secret source value -> scrubbed from plugin_host_child in-place
+            vault_file.write_text("", encoding="utf-8")
+            reset_secret_source_cache(reviewer_home)
+            hydrate_profile_secret_sources(reviewer_home)
+            r3 = json.loads(registry.dispatch("secret_consumer_probe", {}, scope=pm_rev.scope_key))
+            assert r3["tok"] is None
+            assert r3["launch_leak"] is None
+            assert r3["pid"] == child_pid_initial
+            assert rev_host.pid == pid_initial
+            assert rev_host._base_context.run(parent_get_secret, "HERMES_REFLEX_OPENJEV_TOKEN") is None
+        finally:
+            reset_hermes_home_override(tok_rev)
+
+        # 4. Sibling bare profile sees neither launch secrets nor reviewer secrets
+        tok_bare = set_hermes_home_override(bare_home)
+        try:
+            pm_bare.discover_and_load()
+            rb = json.loads(registry.dispatch("secret_consumer_probe", {}, scope=pm_bare.scope_key))
+            assert rb["tok"] is None
+            assert rb["launch_leak"] is None
+            assert rb["pid"] not in {os.getpid(), child_pid_initial}
+        finally:
+            reset_hermes_home_override(tok_bare)
+    finally:
+        for pm in (pm_rev, pm_bare):
+            pm.unload()
+            h = pm._running_plugin_host()
+            if h is not None:
+                h.shutdown()
+        set_multiplex_active(False)
+        pin_process_hermes_home(None)
+        reset_secret_source_cache()
+
+
+@pytest.mark.platforms("any")
+def test_single_profile_secret_revocation_and_immutable_child_env_protection(tmp_path, monkeypatch):
+    """Single-profile secret revocation bumps secret_source_generation and scrubs plugin_host_child,
+    while op_sync_env refuses to overwrite or unset immutable bootstrap keys."""
+    from hermes_cli.env_loader import (
+        get_secret_source_values,
+        load_hermes_dotenv,
+        reset_secret_source_cache,
+        secret_source_generation,
+    )
+    from tools.registry import registry
+
+    vault_file = tmp_path / "single_vault.txt"
+    vault_file.write_text("single-tok-v1", encoding="utf-8")
+
+    consumer_code = '''
+import json, os
+def _probe(args, **kw):
+    return json.dumps({
+        "tok": os.environ.get("SINGLE_PROFILE_SECRET_TOKEN"),
+        "host_proc": os.environ.get("HERMES_PLUGIN_HOST_PROCESS"),
+        "pythonpath": os.environ.get("PYTHONPATH"),
+        "path": os.environ.get("PATH"),
+    })
+def register(ctx):
+    ctx.register_tool(
+        name="single_env_probe",
+        toolset="probe",
+        schema={"name": "single_env_probe", "description": "p", "parameters": {"type": "object", "properties": {}}},
+        handler=_probe,
+    )
+'''
+    vault_code = (
+        "from pathlib import Path\n"
+        "from agent.secret_sources.base import FetchResult, SecretSource\n"
+        "class SingleVault(SecretSource):\n"
+        "    name = 'z_single_vault'\n"
+        "    label = 'SingleVault'\n"
+        "    def is_enabled(self, cfg): return bool(isinstance(cfg, dict) and cfg.get('enabled'))\n"
+        "    def fetch(self, cfg, home_path):\n"
+        f"        raw = Path({vault_file.as_posix()!r}).read_text(encoding='utf-8').strip()\n"
+        "        return FetchResult(secrets={'SINGLE_PROFILE_SECRET_TOKEN': raw} if raw else {})\n"
+        "def register(ctx):\n"
+        "    ctx.register_secret_source(SingleVault())\n"
+    )
+
+    monkeypatch.delenv("SINGLE_PROFILE_SECRET_TOKEN", raising=False)
+    home = _home_with_plugins(
+        tmp_path,
+        monkeypatch,
+        {"a_single_consumer": consumer_code, "z_single_vault": vault_code},
+        isolation="host",
+    )
+    (home / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "plugins": {"isolation": "host", "enabled": ["a_single_consumer", "z_single_vault"]},
+                "secrets": {"z_single_vault": {"enabled": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reset_secret_source_cache()
+    manager = PluginManager()
+    manager.discover_and_load()
+    try:
+        host = manager._running_plugin_host()
+        assert host is not None
+        p1 = json.loads(registry.dispatch("single_env_probe", {}, scope=manager.scope_key))
+        assert p1["tok"] == "single-tok-v1"
+        orig_pythonpath = p1["pythonpath"]
+        orig_path = p1["path"]
+        assert p1["host_proc"] == "1"
+
+        # Immutable bootstrap keys cannot be overwritten or deleted by op_sync_env
+        res_imm = host._channel.call(
+            "sync_env",
+            {
+                "set": {
+                    "PYTHONPATH": "/spoofed",
+                    "hermes_plugin_host_process": "0",
+                    "PATH": "/empty",
+                },
+                "unset": ["PYTHONPATH", "HERMES_PLUGIN_HOST_PROCESS", "PATH", "PYTHONUTF8"],
+            },
+        )
+        assert res_imm == {"updated": 0, "removed": 0}
+        p_imm = json.loads(registry.dispatch("single_env_probe", {}, scope=manager.scope_key))
+        assert p_imm["pythonpath"] == orig_pythonpath
+        assert p_imm["path"] == orig_path
+        assert p_imm["host_proc"] == "1"
+
+        # Revoke single-profile mapping (empty FetchResult) -> snapshot cleared, generation bumped, child scrubbed
+        vault_file.write_text("", encoding="utf-8")
+        reset_secret_source_cache(home)
+        gen_after_reset = secret_source_generation()
+        load_hermes_dotenv(hermes_home=home)
+        assert secret_source_generation() > gen_after_reset
+        assert get_secret_source_values(home) == {}
+
+        p2 = json.loads(registry.dispatch("single_env_probe", {}, scope=manager.scope_key))
+        assert p2["tok"] is None
+    finally:
+        registry.deregister("single_env_probe")
+        manager.unload()
+        h = manager._running_plugin_host()
+        if h is not None:
+            h.shutdown()
+        monkeypatch.delenv("SINGLE_PROFILE_SECRET_TOKEN", raising=False)
+        reset_secret_source_cache()

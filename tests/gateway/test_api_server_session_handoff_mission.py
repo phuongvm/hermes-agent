@@ -650,3 +650,81 @@ class TestHandoffProvenanceAndExecutionPosture:
                 assert esc_prov["mission_id"] == mv.mission_id
         finally:
             close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_msg_782383_parenthesized_headings_close_single_phase_mission_with_terminal_posture(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        app, _adapter, authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        profile_dir = Path(authority.persistence.scope.profile_dir)
+        anchored_goal = "Proceed Nerve root-cause fix in isolated worktree, review with Antigravity until approved."
+
+        try:
+            _append_user_message(authority, desktop_sid, anchored_goal)
+            record_open_bridge_correlation(
+                desktop_sid,
+                "corr-a9ed487312ef",
+                hermes_home=profile_dir,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=2,
+                max_rounds=3,
+                summary="Round 2 Nerve review",
+                commander_objective=anchored_goal,
+                scope_tier="BUGFIX_TRACK_B",
+                mission_phase_index=1,
+                mission_phases_total=1,
+                mission_phase_label="Nerve implementation review",
+            )
+
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(
+                        idempotency_key="idem-a9ed487312ef",
+                        correlation_id="corr-a9ed487312ef",
+                        intent="REPLY",
+                        hop_count=2,
+                        safety_mode="worktree_auto_iterate",
+                        workflow_round=2,
+                        max_rounds=3,
+                        commander_objective=anchored_goal,
+                        scope_tier="BUGFIX_TRACK_B",
+                        summary="Round 2/3 Nerve wt-nerve-peer-progress review: APPROVED",
+                        body=(
+                            "## (1) Task outcome\n"
+                            "COMPLETE\n\n"
+                            "## (2) Findings and evidence\n"
+                            "- Verified 3-way ZIP/MANIFEST SHA-256 match and 158 passed tests.\n"
+                            "```markdown\n"
+                            "## (1) Task outcome\n"
+                            "PARTIAL\n"
+                            "## (3) Formal eligibility/verdict\n"
+                            "Verdict: CHANGES_REQUESTED\n"
+                            "```\n\n"
+                            "## (3) Formal eligibility/verdict\n"
+                            "Verdict: APPROVED\n"
+                        ),
+                    ),
+                    headers=_auth_headers(),
+                )
+                assert resp.status == 202
+
+                mv = bm.view(desktop_sid, hermes_home=profile_dir)
+                assert mv is not None
+                assert mv.is_complete() is True
+                assert mv.status == "complete"
+                assert mv.pending == ()
+
+                rows = list_session_admissions(_db(authority), session_id=desktop_sid, pending_only=False)
+                assert len(rows) == 1
+                prov = rows[0]["payload"]["handoff_provenance_v1"]
+                assert prov["execution_posture"] == "terminal_or_relay"
+                rendered = rows[0]["payload"]["text"]
+                assert "state=CLOSED, outcome=COMPLETE" in rendered
+                assert "Mission phase continuation" not in rendered
+        finally:
+            close_stores_under(tmp_path)

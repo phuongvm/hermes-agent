@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import hashlib
 import io
 import itertools
@@ -91,6 +92,40 @@ _APPLIED_HOMES: set[str] = set()
 _DISCOVERING_SECRET_PLUGIN_HOMES: set[str] = set()
 _SECRET_SOURCE_CACHE_LOCK = threading.RLock()
 _SECRET_SOURCE_GENERATION: int = 0
+_HYDRATING_LOCK = threading.Lock()
+_HYDRATING_HOMES: dict[str, int] = {}
+
+
+@contextlib.contextmanager
+def _hydrating_home(home_key: str):
+    with _HYDRATING_LOCK:
+        _HYDRATING_HOMES[home_key] = _HYDRATING_HOMES.get(home_key, 0) + 1
+    try:
+        yield
+    finally:
+        with _HYDRATING_LOCK:
+            remaining = _HYDRATING_HOMES.get(home_key, 0) - 1
+            if remaining <= 0:
+                _HYDRATING_HOMES.pop(home_key, None)
+            else:
+                _HYDRATING_HOMES[home_key] = remaining
+
+
+def is_hydrating_secret_sources(hermes_home: str | os.PathLike | None = None) -> bool:
+    """True while external secret sources are actively resolving for *hermes_home* (or any home if None)."""
+    with _HYDRATING_LOCK:
+        if hermes_home is None:
+            return bool(_HYDRATING_HOMES)
+        return hermes_home_key(hermes_home) in _HYDRATING_HOMES
+
+
+def _clear_home_secret_source_snapshot(home_key: str, *, always_bump: bool = False) -> None:
+    """Clear per-home secret-source snapshots on revocation and bump generation when state changes."""
+    global _SECRET_SOURCE_GENERATION
+    had_values = _SECRET_SOURCE_VALUES_BY_HOME.pop(home_key, None) is not None
+    had_restore = _SECRET_SOURCE_RESTORE_BY_HOME.pop(home_key, None) is not None
+    if always_bump or had_values or had_restore:
+        _SECRET_SOURCE_GENERATION += 1
 
 
 def secret_source_generation() -> int:
@@ -317,85 +352,89 @@ def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
     if home_key in _APPLIED_HOMES:
         return get_secret_source_values(home)
 
-    # A retry must not keep serving a partial result after the source is removed, disabled, or can no
-    # longer be evaluated. Publish only the snapshot established by this attempt.
-    had_prior = _SECRET_SOURCE_VALUES_BY_HOME.pop(home_key, None) is not None
-    _SECRET_SOURCE_RESTORE_BY_HOME.pop(home_key, None)
-    if had_prior:
+    with _hydrating_home(home_key):
+        # A retry must not keep serving a partial result after the source is removed, disabled, or can no
+        # longer be evaluated. Publish only the snapshot established by this attempt.
+        had_prior = _SECRET_SOURCE_VALUES_BY_HOME.pop(home_key, None) is not None
+        _SECRET_SOURCE_RESTORE_BY_HOME.pop(home_key, None)
+        if had_prior:
+            _SECRET_SOURCE_GENERATION += 1
+
+        try:
+            cfg = _load_secrets_config(home)
+        except Exception:
+            return {}
+        if not cfg:  # removed: its earlier values are no longer applied, so stop masking them
+            from agent.redact_secret_sources import publish_secret_source_values
+
+            publish_secret_source_values(home, {})
+            return {}
+        if _home_runs_elsewhere(home):  # that backend's sources: none is resolved on this host
+            return {}
+
+        _ensure_plugin_secret_sources_discovered(cfg, home)
+        # discover_plugins() refreshes secret sources for *home*; avoid a duplicate fetch if it succeeded.
+        if home_key in _APPLIED_HOMES:
+            return get_secret_source_values(home)
+
+        try:
+            from agent.secret_sources.registry import apply_all
+
+            local_env = {name: value for name, value in os.environ.items() if is_global_env(name)}
+            local_env.update(load_env_file(home / ".env"))
+            # Mirror load_hermes_dotenv()'s .op.env bootstrap (1Password token lives in gitignored .op.env)
+            # or cold profiles fail 1Password hydration. .env wins.
+            # Without seeding it here a cold profile configured for the supported .op.env flow fails 1Password
+            # hydration (sweeper review on #74549). .env values win — never override an existing key.
+            op_env = home / ".op.env"
+            if op_env.exists():
+                for _name, _value in load_env_file(op_env).items():
+                    local_env.setdefault(_name, _value)
+            local_env["HERMES_HOME"] = str(home)
+            env_before = dict(local_env)
+            report = apply_all(cfg, home, environ=local_env)
+        except Exception:
+            return {}
+
+        if not report.sources:  # every source disabled: nothing is applied any more, so stop masking it
+            from agent.redact_secret_sources import publish_secret_source_values
+
+            publish_secret_source_values(home, {})
+            return {}
+        # D32, as on the process-global path: a source must never supply the config backend's own
+        # deployment or plane credential, for a routed profile either (this snapshot feeds that
+        # profile's secret scope, which the Portal/plane resolvers read). Checked before anything of
+        # this attempt is recorded: the remote backend refuses the profile (raises, nothing cached, so
+        # every retry refuses again until the mapping is removed); the file backend drops the selector.
+        from hermes_cli.config_backend import get_config_backend
+
+        _refuse_protected_env_from_sources(report, get_config_backend(), env_before, env=local_env, routed_home=home)
+
+        # Routed profiles have no runtime reset path. Keep a failed source retryable so correcting its
+        # profile-local bootstrap credentials takes effect on the next turn; successful sources from a
+        # mixed report are still snapshotted below and can be used while the failed source recovers.
+        if all(src.result.ok for src in report.sources):
+            _APPLIED_HOMES.add(home_key)
+        # Same ownership bookkeeping as the process-global path: a name this profile's source supplied — applied,
+        # or skipped because the private mapping already had it — is a source-owned name the routed-child scrub
+        # must know about, or a sibling still inherits the launch value for it (review on f5f88d5058).
+        _record_supplied_names(report)
+        values: dict[str, str] = {}
+        for name, applied in report.provenance.items():
+            value = local_env.get(name)
+            if value is None:
+                continue
+            _SECRET_SOURCES[name] = applied.source
+            values[name] = value
+        if values:
+            _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
+        else:
+            _SECRET_SOURCE_VALUES_BY_HOME.pop(home_key, None)
         _SECRET_SOURCE_GENERATION += 1
-
-    try:
-        cfg = _load_secrets_config(home)
-    except Exception:
-        return {}
-    if not cfg:  # removed: its earlier values are no longer applied, so stop masking them
         from agent.redact_secret_sources import publish_secret_source_values
 
-        publish_secret_source_values(home, {})
-        return {}
-    if _home_runs_elsewhere(home):  # that backend's sources: none is resolved on this host
-        return {}
-
-    _ensure_plugin_secret_sources_discovered(cfg, home)
-    # discover_plugins() refreshes secret sources for *home*; avoid a duplicate fetch if it succeeded.
-    if home_key in _APPLIED_HOMES:
-        return get_secret_source_values(home)
-
-    try:
-        from agent.secret_sources.registry import apply_all
-
-        local_env = {name: value for name, value in os.environ.items() if is_global_env(name)}
-        local_env.update(load_env_file(home / ".env"))
-        # Mirror load_hermes_dotenv()'s .op.env bootstrap (1Password token lives in gitignored .op.env)
-        # or cold profiles fail 1Password hydration. .env wins.
-        # Without seeding it here a cold profile configured for the supported .op.env flow fails 1Password
-        # hydration (sweeper review on #74549). .env values win — never override an existing key.
-        op_env = home / ".op.env"
-        if op_env.exists():
-            for _name, _value in load_env_file(op_env).items():
-                local_env.setdefault(_name, _value)
-        local_env["HERMES_HOME"] = str(home)
-        env_before = dict(local_env)
-        report = apply_all(cfg, home, environ=local_env)
-    except Exception:
-        return {}
-
-    if not report.sources:  # every source disabled: nothing is applied any more, so stop masking it
-        from agent.redact_secret_sources import publish_secret_source_values
-
-        publish_secret_source_values(home, {})
-        return {}
-    # D32, as on the process-global path: a source must never supply the config backend's own
-    # deployment or plane credential, for a routed profile either (this snapshot feeds that
-    # profile's secret scope, which the Portal/plane resolvers read). Checked before anything of
-    # this attempt is recorded: the remote backend refuses the profile (raises, nothing cached, so
-    # every retry refuses again until the mapping is removed); the file backend drops the selector.
-    from hermes_cli.config_backend import get_config_backend
-
-    _refuse_protected_env_from_sources(report, get_config_backend(), env_before, env=local_env, routed_home=home)
-
-    # Routed profiles have no runtime reset path. Keep a failed source retryable so correcting its
-    # profile-local bootstrap credentials takes effect on the next turn; successful sources from a
-    # mixed report are still snapshotted below and can be used while the failed source recovers.
-    if all(src.result.ok for src in report.sources):
-        _APPLIED_HOMES.add(home_key)
-    # Same ownership bookkeeping as the process-global path: a name this profile's source supplied — applied,
-    # or skipped because the private mapping already had it — is a source-owned name the routed-child scrub
-    # must know about, or a sibling still inherits the launch value for it (review on f5f88d5058).
-    _record_supplied_names(report)
-    values: dict[str, str] = {}
-    for name, applied in report.provenance.items():
-        value = local_env.get(name)
-        if value is None:
-            continue
-        _SECRET_SOURCES[name] = applied.source
-        values[name] = value
-    _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
-    _SECRET_SOURCE_GENERATION += 1
-    from agent.redact_secret_sources import publish_secret_source_values
-
-    publish_secret_source_values(home, values)
-    return dict(values)
+        publish_secret_source_values(home, values)
+        return dict(values)
 
 
 def reset_secret_source_cache(hermes_home: str | os.PathLike | None = None) -> None:
@@ -1363,114 +1402,123 @@ def _apply_external_secret_sources(home_path: Path) -> None:
     if home_key in _APPLIED_HOMES:
         return
 
-    # Neither early return marks the home applied: a malformed config.yaml would otherwise permanently
-    # disable secret loading for this process, and an unmarked home picks up a config change on the next
-    # load (the signature-cached read is cheap).
-    try:
-        cfg = _load_secrets_config(home_path)
-    except Exception:
-        # See #40597.
-        return
-    # No source configured / enabled any more: whatever one wrote earlier is no longer backed (#126982
-    # review). A config READ failure above keeps them — fail-open, same as the fetch-failure path below.
-    if not cfg:
-        _revoke_secret_source_writes(home_path, keep=lambda _name, _source: False)
-        _publish_live_source_values(home_key, home_path, {})
-        return
+    with _hydrating_home(home_key):
+        # Neither early return marks the home applied: a malformed config.yaml would otherwise permanently
+        # disable secret loading for this process, and an unmarked home picks up a config change on the next
+        # load (the signature-cached read is cheap).
+        try:
+            cfg = _load_secrets_config(home_path)
+        except Exception:
+            # See #40597.
+            return
+        # No source configured / enabled any more: whatever one wrote earlier is no longer backed (#126982
+        # review). A config READ failure above keeps them — fail-open, same as the fetch-failure path below.
+        if not cfg:
+            _revoke_secret_source_writes(home_path, keep=lambda _name, _source: False)
+            _clear_home_secret_source_snapshot(home_key)
+            _publish_live_source_values(home_key, home_path, {})
+            return
 
-    # Defer the registry import until a source is enabled — bitwarden eagerly loads cryptography._rust.pyd,
-    # which makes the Windows updater self-lock before its preflight. Detect by *shape* (dict with enabled
-    # flag), not names, so plugin/test sources pass and a plain dict entry never forces the crypto load.
-    any_enabled = any(isinstance(v, dict) and v.get("enabled") is True for v in cfg.values())
-    if not any_enabled:
-        _revoke_secret_source_writes(home_path, keep=lambda _name, _source: False)
-        _publish_live_source_values(home_key, home_path, {})
-        return
+        # Defer the registry import until a source is enabled — bitwarden eagerly loads cryptography._rust.pyd,
+        # which makes the Windows updater self-lock before its preflight. Detect by *shape* (dict with enabled
+        # flag), not names, so plugin/test sources pass and a plain dict entry never forces the crypto load.
+        any_enabled = any(isinstance(v, dict) and v.get("enabled") is True for v in cfg.values())
+        if not any_enabled:
+            _revoke_secret_source_writes(home_path, keep=lambda _name, _source: False)
+            _clear_home_secret_source_snapshot(home_key)
+            _publish_live_source_values(home_key, home_path, {})
+            return
 
-    try:
-        from agent.secret_sources.registry import apply_all, enabled_source_names
-    except ImportError:
-        return
+        try:
+            from agent.secret_sources.registry import apply_all, enabled_source_names
+        except ImportError:
+            return
 
-    # Revoke a removed/disabled source's writes BEFORE the pass: left in place, its stale value would make
-    # a still-enabled source that supplies the same name skip it as pre-existing (``skipped_existing``).
-    try:
-        active = enabled_source_names(cfg, home_path)
-    except Exception:
-        active = None
-    if active is not None:
-        _revoke_secret_source_writes(home_path, keep=lambda _name, source: source in active)
-    environ_before = dict(os.environ)
-    # Read the capture state AFTER the copy (and before the publish: see _record_secret_source_writes):
-    # an activation landing first is then seen as captured, so an adopted prior always predates capture.
-    policy = _launch_policy()
-    launch_env_captured = policy is not None and policy._launch_env_captured()
-    # Latched before the sources run: a source must not be able to re-select the backend (D32).
-    from hermes_cli.config_backend import get_config_backend
+        # Revoke a removed/disabled source's writes BEFORE the pass: left in place, its stale value would make
+        # a still-enabled source that supplies the same name skip it as pre-existing (``skipped_existing``).
+        try:
+            active = enabled_source_names(cfg, home_path)
+        except Exception:
+            active = None
+        if active is not None:
+            _revoke_secret_source_writes(home_path, keep=lambda _name, source: source in active)
+        environ_before = dict(os.environ)
+        # Read the capture state AFTER the copy (and before the publish: see _record_secret_source_writes):
+        # an activation landing first is then seen as captured, so an adopted prior always predates capture.
+        policy = _launch_policy()
+        launch_env_captured = policy is not None and policy._launch_env_captured()
+        # Latched before the sources run: a source must not be able to re-select the backend (D32).
+        from hermes_cli.config_backend import get_config_backend
 
-    backend_before = get_config_backend()
+        backend_before = get_config_backend()
 
-    # The sources write into a private staging copy, published only after the D32 check: written
-    # straight into os.environ, a forbidden plane URL or credential would be live for any request
-    # (the config poller, another thread's write) until the check reverted it.
-    staged = dict(environ_before)
-    try:
-        report = apply_all(cfg, home_path, environ=staged)
-    except Exception:
-        return
+        # The sources write into a private staging copy, published only after the D32 check: written
+        # straight into os.environ, a forbidden plane URL or credential would be live for any request
+        # (the config poller, another thread's write) until the check reverted it.
+        staged = dict(environ_before)
+        try:
+            report = apply_all(cfg, home_path, environ=staged)
+        except Exception:
+            return
 
-    if not report.sources:  # no source enabled: keep retrying cheaply so flipping one on takes effect
-        _publish_live_source_values(home_key, home_path, {})
-        return
-    _refuse_protected_env_from_sources(report, backend_before, environ_before, env=staged)
-    _publish_staged_env(staged, environ_before)
+        if not report.sources:  # no source enabled: keep retrying cheaply so flipping one on takes effect
+            _clear_home_secret_source_snapshot(home_key)
+            _publish_live_source_values(home_key, home_path, {})
+            return
+        _refuse_protected_env_from_sources(report, backend_before, environ_before, env=staged)
+        _publish_staged_env(staged, environ_before)
 
-    # A real fetch attempt happened (success OR error): mark the home so the 3-5 import-time calls per
-    # startup don't re-fetch / re-print (error retries are opt-in via reset_secret_source_cache()).
-    # Marking AFTER the attempt keeps the earlier failure paths retryable.
-    _APPLIED_HOMES.add(home_key)
+        # A real fetch attempt happened (success OR error): mark the home so the 3-5 import-time calls per
+        # startup don't re-fetch / re-print (error retries are opt-in via reset_secret_source_cache()).
+        # Marking AFTER the attempt keeps the earlier failure paths retryable.
+        _APPLIED_HOMES.add(home_key)
 
-    if report.applied_any:
-        _sanitize_loaded_credentials()  # vault values carry the same copy-paste corruption risk as .env
-        for name, applied in report.provenance.items():
-            _SECRET_SOURCES[name] = applied.source
+        if report.applied_any:
+            _sanitize_loaded_credentials()  # vault values carry the same copy-paste corruption risk as .env
+            for name, applied in report.provenance.items():
+                _SECRET_SOURCES[name] = applied.source
 
-    # Snapshot EVERY name a source supplied, not just the newly applied ones. A name the source supplied
-    # but the pre-existing process value won (``skipped_existing``) is still this home's effective value
-    # for it — and on the unscoped path os.environ IS this home's environment. Skipping those names
-    # latched an EMPTY snapshot whenever the key was already in the env: after the first cron/plugin
-    # re-pull (the previous apply's own write-back shadows every key) or from boot under systemd
-    # ``EnvironmentFile=``. Under multiplex the scope is the only credential source, so an empty
-    # snapshot failed every default-profile turn for the process lifetime (#102041).
-    values: dict[str, str] = {}
-    supplied = _record_supplied_names(report)
-    _record_released_bridge_claims(home_key, report, supplied, environ_before)
-    for name in supplied:
-        if name in os.environ:
-            values[name] = os.environ[name]
-            _release_bridge_claim(name)  # a value a source supplies is the operator's, even one it skipped
-    _record_secret_source_writes(home_key, report, supplied, environ_before, staged, launch_env_captured)
-    if values:
+        # Snapshot EVERY name a source supplied, not just the newly applied ones. A name the source supplied
+        # but the pre-existing process value won (``skipped_existing``) is still this home's effective value
+        # for it — and on the unscoped path os.environ IS this home's environment. Skipping those names
+        # latched an EMPTY snapshot whenever the key was already in the env: after the first cron/plugin
+        # re-pull (the previous apply's own write-back shadows every key) or from boot under systemd
+        # ``EnvironmentFile=``. Under multiplex the scope is the only credential source, so an empty
+        # snapshot failed every default-profile turn for the process lifetime (#102041).
+        values: dict[str, str] = {}
+        supplied = _record_supplied_names(report)
+        _record_released_bridge_claims(home_key, report, supplied, environ_before)
+        for name in supplied:
+            if name in os.environ:
+                values[name] = os.environ[name]
+                _release_bridge_claim(name)  # a value a source supplies is the operator's, even one it skipped
+        _record_secret_source_writes(home_key, report, supplied, environ_before, staged, launch_env_captured)
         global _SECRET_SOURCE_GENERATION
-        _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
-        _SECRET_SOURCE_GENERATION += 1
-    _publish_live_source_values(home_key, home_path, values, report.sources)
-    _SECRET_SOURCE_RESTORE_BY_HOME[home_key] = {
-        n: values[n] for n, a in report.provenance.items() if a.authoritative and n in values}
+        if values:
+            _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
+            _SECRET_SOURCE_GENERATION += 1
+        elif all(src.result.ok for src in report.sources):
+            _clear_home_secret_source_snapshot(home_key, always_bump=True)
+        _publish_live_source_values(home_key, home_path, values, report.sources)
+        restored = {n: values[n] for n, a in report.provenance.items() if a.authoritative and n in values}
+        if restored:
+            _SECRET_SOURCE_RESTORE_BY_HOME[home_key] = restored
+        elif all(src.result.ok for src in report.sources):
+            _SECRET_SOURCE_RESTORE_BY_HOME.pop(home_key, None)
 
-    for src in report.sources:
-        if src.applied:
-            print(f"  {src.label}: applied {len(src.applied)} "
-                  f"secret{'s' if len(src.applied) != 1 else ''}", file=sys.stderr)
-        if src.result.error:
-            print(f"  {src.label}: {src.result.error}", file=sys.stderr)
-            hint = _remediation_hint(src.name, src.result.error_kind, cfg, scope=home_key)
-            if hint:
-                print(f"  {src.label}: → {hint}", file=sys.stderr)
-        for warn in src.result.warnings:
-            print(f"  {src.label}: {warn}", file=sys.stderr)
-    for conflict in report.conflicts:
-        print(f"  Secret sources: {conflict}", file=sys.stderr)
+        for src in report.sources:
+            if src.applied:
+                print(f"  {src.label}: applied {len(src.applied)} "
+                      f"secret{'s' if len(src.applied) != 1 else ''}", file=sys.stderr)
+            if src.result.error:
+                print(f"  {src.label}: {src.result.error}", file=sys.stderr)
+                hint = _remediation_hint(src.name, src.result.error_kind, cfg, scope=home_key)
+                if hint:
+                    print(f"  {src.label}: → {hint}", file=sys.stderr)
+            for warn in src.result.warnings:
+                print(f"  {src.label}: {warn}", file=sys.stderr)
+        for conflict in report.conflicts:
+            print(f"  Secret sources: {conflict}", file=sys.stderr)
 
 
 def _record_released_bridge_claims(home_key: str, report, supplied: set[str], environ_before: dict) -> None:

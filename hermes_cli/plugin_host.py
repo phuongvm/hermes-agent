@@ -56,6 +56,27 @@ _RESTART_BUDGET = 3
 _RESTART_WINDOW_SECS = 600.0
 _ASGI_ETAG_CACHE_MAX_ENTRIES = 64
 _ASGI_ETAG_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_IMMUTABLE_CHILD_ENV_KEYS: frozenset[str] = frozenset({
+    "PYTHONPATH",
+    "HERMES_PLUGIN_HOST_PROCESS",
+    "HERMES_PLUGIN_HOST_LOG_LEVEL",
+    "PYTHONUTF8",
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+})
+
+
+def _stat_sig(path: Optional[Path]) -> tuple[int, int]:
+    if path is None:
+        return (-1, -1)
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (-1, -1)
 
 
 def _hosted_ambient_credentials(home: Path, own: Optional[bool] = None,
@@ -112,6 +133,10 @@ class PluginHost:
         self._releases: list = []
         self._asgi_etag_lock = threading.Lock()
         self._asgi_etag_cache: OrderedDict[tuple[int, str, str, bool, str, str], tuple[str, list, bytes]] = OrderedDict()
+        self._env_sync_lock = threading.Lock()
+        self._syncing_env_tls = threading.local()
+        self._synced_env: dict[str, str] = {}
+        self._env_stamp: Optional[tuple[int, int, int, tuple[int, int], tuple[int, int]]] = None
         self.info: dict[str, Any] = {}
 
     # -- lifecycle ----------------------------------------------------------------------------------
@@ -143,6 +168,23 @@ class PluginHost:
         context.run(bind)
         return context
 
+    def _current_env_stamp(
+        self, home: Optional[Path] = None
+    ) -> tuple[int, int, int, tuple[int, int], tuple[int, int]]:
+        from hermes_cli.env_loader import secret_source_generation
+        from hermes_cli.managed_scope import get_managed_dir, managed_cache_generation
+        from hermes_cli.profile_env import env_file_generation
+
+        target_home = self._home if home is None else home
+        managed_dir = get_managed_dir()
+        return (
+            secret_source_generation(),
+            env_file_generation(),
+            managed_cache_generation(),
+            _stat_sig(target_home / ".env"),
+            _stat_sig(managed_dir / ".env" if managed_dir is not None else None),
+        )
+
     def _launcher(self, own: bool) -> tuple[list, Optional[dict[str, str]]]:
         """The host's launcher, and the env its ``.env`` templates resolved against (``launcher_for``)."""
         from hermes_cli.plugin_isolation import launcher_for
@@ -151,13 +193,21 @@ class PluginHost:
         # the profile's files, without the launch profile's env-only keys.
         return launcher_for(self._home, own)
 
-    def _env(self, own: bool, templates: Optional[dict[str, str]], launcher: list) -> dict[str, str]:
+    def _env(
+        self,
+        own: bool,
+        templates: Optional[dict[str, str]],
+        launcher: list,
+        *,
+        base_context: Optional[contextvars.Context] = None,
+    ) -> dict[str, str]:
         from hermes_cli.plugin_isolation import home_moved_refusal, lending_launcher
         # Building the env reads the provider registry (the child-env builder's blocklist, at its first import or
         # the registry's first read) and scans the home's provider plugins for ambient credentials; either imports
         # them, in Hermes for an in-process home: not through a moved name.
         if (moved := home_moved_refusal(self._home)) is not None:
             raise PluginHomeMoved(moved)
+        ctx = self._base_context if base_context is None else base_context
 
         def build() -> dict[str, str]:  # imported here too: a first import reads the registry for the bound home
             with lending_launcher(launcher):  # and that read can run a cold provider extraction
@@ -165,7 +215,7 @@ class PluginHost:
                 return served_profile_child_env(target_home=self._home, inherit_credentials=True, own_profile=own,
                                                 template_env=templates)
 
-        env = self._base_context.run(build)
+        env = ctx.run(build)
 
         def ambient() -> dict[str, str]:  # a cold provider extraction here runs under this start's launcher
             with lending_launcher(launcher):
@@ -174,7 +224,7 @@ class PluginHost:
         # The build read through the name too, and the scan rereads the plugin dirs once their stamps are due.
         if (moved := home_moved_refusal(self._home)) is not None:
             raise PluginHomeMoved(moved)
-        env.update(self._base_context.run(ambient))
+        env.update(ctx.run(ambient))
         repo_root = project_root_str()
         # Absolute entries only: the host starts in the profile home, where an empty or relative entry
         # (``PYTHONPATH=:/x``) would put that home back on the import path that -P keeps it off.
@@ -186,13 +236,83 @@ class PluginHost:
         env[HOST_PROCESS_ENV] = "1"
         return env
 
+    def sync_env(self, *, force: bool = False) -> bool:
+        """Push profile-scoped secret/dotenv deltas to the running host process without restarting it."""
+        if getattr(self._syncing_env_tls, "active", False):
+            return False
+        if not self.alive or self._channel is None or self._stopping:
+            return False
+        from hermes_cli.env_loader import is_hydrating_secret_sources
+
+        if not force and is_hydrating_secret_sources(self._home):
+            return False
+        stamp = self._current_env_stamp()
+        if not force and self._env_stamp == stamp:
+            return False
+        with self._env_sync_lock:
+            channel = self._channel
+            gen = self._generation
+            if not self.alive or channel is None or self._stopping:
+                return False
+            if not force and is_hydrating_secret_sources(self._home):
+                return False
+            pre_stamp = self._current_env_stamp()
+            if not force and self._env_stamp == pre_stamp:
+                return False
+            self._syncing_env_tls.active = True
+            try:
+                from hermes_cli.plugin_isolation import home_moved_refusal, is_launch_home
+
+                if (moved := home_moved_refusal(self._home)) is not None:
+                    raise PluginHomeMoved(moved)
+                fresh_context = self._build_base_context()
+                own = is_launch_home(self._home)
+                launcher, templates = self._launcher(own)
+                fresh_env = self._env(own, templates, launcher, base_context=fresh_context)
+                if (moved := home_moved_refusal(self._home)) is not None:
+                    raise PluginHomeMoved(moved)
+                if not self.alive or self._channel is not channel or self._generation != gen:
+                    return False
+                self._base_context = fresh_context
+                fresh_folded = {k.upper() for k in fresh_env}
+                set_vars = {
+                    k: v
+                    for k, v in fresh_env.items()
+                    if k.upper() not in _IMMUTABLE_CHILD_ENV_KEYS and self._synced_env.get(k) != v
+                }
+                unset_vars = [
+                    k
+                    for k in self._synced_env
+                    if k.upper() not in _IMMUTABLE_CHILD_ENV_KEYS and k.upper() not in fresh_folded
+                ]
+                if set_vars or unset_vars:
+                    channel.call(
+                        "sync_env",
+                        {"set": set_vars, "unset": unset_vars},
+                        timeout=_START_TIMEOUT_SECS,
+                    )
+                    self._synced_env = dict(fresh_env)
+                self._env_stamp = pre_stamp
+                return bool(set_vars or unset_vars)
+            finally:
+                self._syncing_env_tls.active = False
+
+    def _maybe_sync_env(self) -> None:
+        try:
+            self.sync_env(force=False)
+        except (PluginHostUnavailable, PluginHomeMoved):
+            raise
+        except Exception:
+            logger.debug("Lazy plugin host env sync skipped", exc_info=True)
+
     def ensure_started(self) -> Channel:
         with self._lock:
             if self.alive and self._channel is not None:
                 return self._channel
             self._stopping = False
             home = Path(self._manager.owner_home)  # at each start: a renamed link's old name leads nowhere
-            if home != self._home or self._context_stale:
+            pre_stamp = self._current_env_stamp(home)
+            if home != self._home or self._context_stale or self._env_stamp != pre_stamp:
                 previous, self._home = self._home, home
                 self._context_stale = True  # built through the name: kept once this start's last check passes
                 try:
@@ -222,6 +342,8 @@ class PluginHost:
                               context_for_origin=self._context_for_origin).start()
             self._proc, self._channel = proc, channel
             self._releases = []
+            self._synced_env = dict(env)
+            self._env_stamp = pre_stamp
         try:
             self.info = channel.call("hello", {}, timeout=_START_TIMEOUT_SECS)
         except Exception as exc:
@@ -285,6 +407,8 @@ class PluginHost:
         with self._lock:
             proc, channel = self._proc, self._channel
             self._proc = self._channel = None
+            self._synced_env = {}
+            self._env_stamp = None
         if channel is not None:
             if channel.closed_reason is None:
                 try:
@@ -327,6 +451,7 @@ class PluginHost:
         }
         try:
             channel = self.ensure_started()
+            self._maybe_sync_env()
             # After the start: a restart can move the host to another home (a renamed link's old name).
             params["profile_name"] = self._base_context.copy().run(lambda: ctx.profile_name)
             self._loading = plugin_key
@@ -376,6 +501,7 @@ class PluginHost:
     def _load_instance_ref(self, plugin_dir: Path, *, module_name: str, base_ref: str, capture: str,
                            ctx: Any) -> Optional[dict[str, Any]]:
         channel = self.ensure_started()
+        self._maybe_sync_env()
         plugin_key = f"{capture}:{Path(plugin_dir).name}"
         if ctx is not None:
             self._contexts[plugin_key] = ctx
@@ -521,6 +647,8 @@ class PluginHost:
                 raise PluginHostUnavailable("not started")
             if generation is not None and generation != self._generation:
                 raise PluginHostUnavailable("this object belonged to a plugin host process that has exited")
+            if method not in ("sync_env", "release", "shutdown", "unload"):
+                self._maybe_sync_env()
             if self._releases:
                 released, self._releases = self._releases, []
                 channel.call("release", {"refs": released})
