@@ -101,9 +101,11 @@ class GatewayPluginRewireMixin:
             adapters = dict((getattr(self, "_profile_adapters", None) or {}).get(profile_name) or {})
         if not adapters:
             return 0
-        from gateway.run import _profile_runtime_scope
-        scope = (_profile_runtime_scope(profile_home, hydrate_secrets=False)
-                 if profile_home is not None else contextlib.nullcontext())
+        if profile_home is not None:
+            from gateway.run import _profile_runtime_scope
+            scope: Any = _profile_runtime_scope(profile_home, hydrate_secrets=False)
+        else:
+            scope = contextlib.nullcontext()
         count = 0
         with scope:
             for platform, adapter in adapters.items():
@@ -257,11 +259,20 @@ def _retire_native_handlers(cleanup: Optional[Callable[[], None]], adapter: Any,
 
 
 def snapshot_platform_factories(manager: Any, platform: str) -> list[tuple]:
-    """``(factory, plugin_name, owner_module)`` read under the discovery lock, so a sweep finishing
-    between the registry read and the owner lookup cannot pair an old factory with the new module."""
-    with getattr(manager, "_discovery_lock", None) or contextlib.nullcontext():
-        return [(factory, name, factory_owner_module(factory, manager, name))
-                for factory, name in manager.get_platform_handler_factories(platform)]
+    """``(factory, plugin_name, owner_module)`` read from ``PluginManager``'s atomic published
+    snapshot so gateway event-loop rewiring never blocks on ``_discovery_lock`` during slow
+    background plugin imports, while keeping factory and owning module generation-consistent
+    (#166360). Falls back to ``get_platform_handler_factories`` for lightweight test doubles."""
+    from hermes_cli.plugins import PluginManager
+
+    if (
+        isinstance(manager, PluginManager)
+        and type(manager).get_platform_handler_factories is PluginManager.get_platform_handler_factories
+        and "get_platform_handler_factories" not in manager.__dict__
+    ):
+        return manager.snapshot_platform_handler_factories(platform)
+    return [(factory, name, factory_owner_module(factory, manager, name))
+            for factory, name in manager.get_platform_handler_factories(platform)]
 
 
 def wire_platform_handlers(adapter: Any, native: Any, factories: list[tuple]) -> None:

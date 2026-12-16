@@ -119,8 +119,13 @@ DEFAULT_EXCLUDES = [
     ".git/",
     ".hg/",
     ".svn/",
-    # Worktrees (Hermes convention — don't recursively snapshot siblings)
+    # Worktrees & transient test/ACP scratch trees (Hermes convention — don't
+    # recursively snapshot sibling worktrees, embedded pytest candidate repos,
+    # or mid-run disappearing scratch dirs)
     ".worktrees/",
+    "pytest-of-*/",
+    ".pytest_tmp/",
+    "acp-tmp/",
     # Native / compiled binaries
     "*.so",
     "*.dylib",
@@ -999,6 +1004,7 @@ class CheckpointManager:
         store = _store_path()
         if not (store / "HEAD").exists():
             return {"success": False, "error": "No checkpoints exist for this directory"}
+        _write_default_excludes(store)
 
         dir_hash = _project_hash(abs_dir)
         index_file = _index_path(store, dir_hash)
@@ -1177,6 +1183,7 @@ class CheckpointManager:
 
         if not (store / "HEAD").exists():
             return {"success": False, "error": "No checkpoints exist for this directory"}
+        _write_default_excludes(store)
 
         ok, _, _err = _run_git(
             ["cat-file", "-t", commit_hash], store, abs_dir,

@@ -36,6 +36,28 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
         _FORK_ORIGIN.reset(token)
 
 
+def _record_task_start_identity_event(agent: Any, effective_task_id: str) -> None:
+    """Record ``task_start`` on Kanban unless running inside a fenced ``delegate_task`` child."""
+    try:
+        from agent.delegation_context import is_delegated_child_context, kanban_path_is_fenced
+        from hermes_cli.kanban_db import kanban_db_path, record_task_identity_event
+
+        if is_delegated_child_context() or kanban_path_is_fenced(kanban_db_path()):
+            return
+        record_task_identity_event(
+            effective_task_id,
+            {
+                "requested_model": getattr(agent, "model", "") or "",
+                "requested_provider": getattr(agent, "provider", "") or "",
+                "effective_model": getattr(agent, "_active_model", agent.model) or "",
+                "effective_provider": getattr(agent, "_active_provider", agent.provider) or "",
+            },
+            "task_start",
+        )
+    except Exception as event_error:  # health: allow BLE001 -- moved from run_conversation: best-effort Kanban telemetry never aborts a turn
+        logger.warning("Could not record task-start identity event: %s", event_error)
+
+
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
@@ -165,16 +187,7 @@ class TurnFacadeMixin:
             # Ambient Nous Portal tagging: every LLM call in this turn (loop, compression,
             # vision, MoA, review forks) inherits `conversation=<root>`; host-declared
             # affinity scope falls back to it; accounting handles route aux usage to the session.
-            try:
-                from hermes_cli.kanban_db import record_task_identity_event
-                record_task_identity_event(effective_task_id, {
-                    "requested_model": getattr(self, "model", "") or "",
-                    "requested_provider": getattr(self, "provider", "") or "",
-                    "effective_model": getattr(self, "_active_model", self.model) or "",
-                    "effective_provider": getattr(self, "_active_provider", self.provider) or "",
-                }, "task_start")
-            except Exception as event_error:
-                logger.warning("Could not record task-start identity event: %s", event_error)
+            _record_task_start_identity_event(self, effective_task_id)
             token = set_conversation_context(self._conversation_root_id())
             affinity_token = set_affinity_scope(declared_conversation_scope_safe(self))
             # Publish the session accounting handles the same way so auxiliary calls record their token

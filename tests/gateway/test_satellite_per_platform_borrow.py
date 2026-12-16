@@ -266,3 +266,53 @@ def test_a_saved_guess_never_answers_through_the_primary_bot_after_a_restart(rig
     assert r._delivery_adapter_for(restored("ops", Platform.TELEGRAM, "555", "ops")) is rig.ops_tg
     assert r._delivery_adapter_for(restored(None, Platform.DISCORD, "999", "default")) is rig.primary_discord
     assert r._delivery_adapter_for(restored("ops", Platform.API_SERVER, "api-1", "default")) is primary_api
+
+
+def test_secondary_profile_api_server_restored_session_resolves_injection_adapter(rig):
+    """P-01 regression: restored multiplexed secondary-profile ``api_server`` (and ``webhook``)
+    sessions carry ``transport_profile='default'`` without a ``profile_routes`` entry because
+    ``/p/<profile>/`` shares the primary HTTP listener (``SHARED_LISTENER_MIRROR_PLATFORMS``).
+    ``_resolve_injection_adapter`` and ``_completion_delivery_ready`` must resolve the primary
+    listener while non-mirror platforms (``discord``, ``telegram``, ``local``) still fail closed."""
+    r = rig.runner
+    primary_api = _stub(Platform.API_SERVER, r, "PRIMARY_API")
+    primary_api.supports_push_injection = True
+    primary_webhook = _stub(Platform.WEBHOOK, r, "PRIMARY_WEBHOOK")
+    primary_local = _stub(Platform.LOCAL, r, "PRIMARY_LOCAL")
+    ops_local = _stub(Platform.LOCAL, r, "OPS_LOCAL", owner="ops")
+    r.config.platforms[Platform.API_SERVER] = PlatformConfig(enabled=True, extra={})
+    r.config.platforms[Platform.WEBHOOK] = PlatformConfig(enabled=True, extra={})
+    r.config.platforms[Platform.LOCAL] = PlatformConfig(enabled=True, extra={})
+    r.adapters[Platform.API_SERVER] = primary_api
+    r.adapters[Platform.WEBHOOK] = primary_webhook
+    r.adapters[Platform.LOCAL] = primary_local
+    r._profile_adapters["ops"][Platform.LOCAL] = ops_local
+
+    def restored(profile, platform, chat_id, transport_profile="default"):
+        return r._restored_source(SimpleNamespace(
+            origin=_restored(profile, platform, chat_id), transport_profile=transport_profile))
+
+    # Shared-listener mirrors resolve primary's adapter for secondary profiles (e.g. reviewer / team_b / ops).
+    api_restored = restored("team_b", Platform.API_SERVER, "api-deleg-1", "default")
+    assert r._resolve_injection_adapter("api_server", api_restored) is primary_api
+    webhook_restored = restored("team_b", Platform.WEBHOOK, "wh-1", "default")
+    assert r._resolve_injection_adapter("webhook", webhook_restored) is primary_webhook
+
+    # Async delegation completion readiness must return True for restored secondary-profile api_server.
+    evt = {
+        "type": "async_delegation",
+        "delegation_id": "deleg_20027953",
+        "session_key": "agent:team_b:api_server:dm:api-deleg-1",
+    }
+    r._build_process_event_source = lambda _evt: api_restored
+    assert asyncio.run(r._completion_delivery_ready(evt)) is True
+
+    # Non-mirror platforms with unrouted transport_profile='default' still fail closed (no cross-profile leak).
+    assert r._resolve_injection_adapter("discord", restored("team_b", Platform.DISCORD, "999", "default")) is None
+    assert r._resolve_injection_adapter("discord", restored("ops", Platform.DISCORD, "999", "default")) is None
+    # Telegram uses secondary's own bot, never primary's; if secondary's bot is down, fails closed to None.
+    assert r._resolve_injection_adapter("telegram", restored("ops", Platform.TELEGRAM, "555", "default")) is rig.ops_tg
+    del r._profile_adapters["ops"][Platform.TELEGRAM]
+    assert r._resolve_injection_adapter("telegram", restored("ops", Platform.TELEGRAM, "555", "default")) is None
+    # LOCAL is not a shared-listener mirror: secondary resolves its own LocalSessionAdapter, not primary's.
+    assert r._resolve_injection_adapter("local", restored("ops", Platform.LOCAL, "loc-1", "default")) is ops_local

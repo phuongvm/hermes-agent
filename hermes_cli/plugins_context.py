@@ -46,6 +46,7 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         # still be running register(), and nothing it registers from then on may reach a registry.
         self._load_abandoned = False
         self._staged: list[PluginRegistration] = []  # this load's staged registrations, published if it succeeds
+        self._plugin_module: Any = None
 
     def _abandon_load(self) -> None:
         """Mark this load as timed out; every later ``register_*``/``subscribe``/``on_unload`` is ignored."""
@@ -756,7 +757,46 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         key = (platform or "").strip().lower()
         if not key:
             raise self._refuse("a platform handler factory with an empty platform name")
+        import functools
+        import sys
+        import types
+
+        owner_mod = self._plugin_module if isinstance(self._plugin_module, types.ModuleType) else None
+        if owner_mod is None:
+            plugins = getattr(self._manager, "_plugins", None)
+            if isinstance(plugins, dict):
+                loaded = plugins.get(self.manifest.name) or next(
+                    (p for p in list(plugins.values())
+                     if getattr(getattr(p, "manifest", None), "name", None) == self.manifest.name),
+                    None,
+                )
+                mod = getattr(loaded, "module", None)
+                if isinstance(mod, types.ModuleType):
+                    owner_mod = mod
+        if owner_mod is None:
+            target: Any = factory
+            seen: set[int] = set()
+            while isinstance(target, functools.partial) or (
+                isinstance(getattr(target, "__dict__", None), dict) and "__wrapped__" in target.__dict__
+            ):
+                if id(target) in seen:
+                    break
+                seen.add(id(target))
+                target = target.func if isinstance(target, functools.partial) else target.__dict__["__wrapped__"]
+            func = getattr(target, "__func__", target)
+            mod_name = getattr(func, "__module__", None) or getattr(type(target), "__module__", None)
+            mod = sys.modules.get(mod_name) if isinstance(mod_name, str) else None
+            if isinstance(mod, types.ModuleType):
+                owner_mod = mod
+
         self._manager._platform_handler_factories.setdefault(key, []).append((factory, self.manifest.name))
+        entries = getattr(self._manager, "_platform_handler_factory_entries", None)
+        if isinstance(entries, dict):
+            entries.setdefault(key, []).append((factory, self.manifest.name, owner_mod))
+        if not getattr(self._manager, "_in_discovery_sweep", False):
+            publish = getattr(self._manager, "_publish_platform_factories", None)
+            if callable(publish):
+                publish()
         _facade().logger.debug("Plugin %s registered %s handler factory: %s", self.manifest.name, key,
                                getattr(factory, "__name__", repr(factory)))
 

@@ -339,6 +339,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._approval_transports: dict[str, Any] = {}
         self._slack_action_handlers: list[tuple] = []
         self._platform_handler_factories: dict[str, list[tuple]] = {}
+        self._platform_handler_factory_entries: dict[str, list[tuple]] = {}
+        self._platform_snapshot_lock = threading.Lock()
+        self._published_platform_factories: dict[str, tuple[tuple, ...]] = {}
+        self._in_discovery_sweep: bool = False
         # Process-owned discovery listeners (``on_plugin_loaded``, ``on_plugins_reloaded``); never cleared by unload().
         self._plugin_loaded_listeners: list[Callable] = []
         self._plugins_reloaded_listeners: list[Callable] = []
@@ -505,46 +509,53 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             loaded_before = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
             # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
             self.tree_signature = plugin_tree_signature()
-            if force:
-                self.unload()  # the ledger owns teardown of process-global registries
-            if env_var_enabled("HERMES_SAFE_MODE"):
-                logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
-                self._discovered = True
-                return
-            # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
-            # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
-            # — callers swallow the exception and would be stranded on the early return above.
-            self._discovered = True
+            prev_in_sweep = self._in_discovery_sweep
+            self._in_discovery_sweep = True
             try:
-                self._discover_and_load_inner()
-                # Now that plugins have had their chance to re-register, dispose the ones whose plugin did
-                # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
-                # auth plugin's provider does not stay live process-wide until restart. See #91701.
-                self._evict_stale_persistent_registrations()
-                # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
-                # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
-                # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
-                if self._refresh_secret_sources_after_discovery():
-                    # Bundled ``dashboard_auth/*`` (``kind: backend``) executes ``load_now`` before user
-                    # secret-source plugins load and before ``_refresh_secret_sources_after_discovery()``
-                    # hydrates or revokes ``HERMES_DASHBOARD_*``. Re-run loaded dashboard-auth plugins on
-                    # the launch-scope manager so cold boots pick up plugin-sourced credentials in one pass
-                    # and force-reloads evict providers whose plugin secret source was just disabled.
-                    self._reconcile_dashboard_auth_after_secret_refresh()
                 if force:
-                    # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
-                    # config-owned; unload() wiped them and cannot restore them.
-                    # Re-register so force-reload is symmetric (#60036; tracking #64178 — salvaged from PR
-                    # #64188; outbound webhooks added per #92682 review).
-                    self._re_register_config_hooks_after_force()
-                    # Model providers load through providers/ discovery, which this sweep skips: re-scan
-                    # this home's provider plugins too, so an updated one reloads now (#153300). A
-                    # process that never imported providers has nothing stale to reload.
-                    if (providers := sys.modules.get("providers")) is not None:
-                        providers.refresh_bound_home()
-            except BaseException:
-                self._discovered = False
-                raise
+                    self.unload()  # the ledger owns teardown of process-global registries
+                if env_var_enabled("HERMES_SAFE_MODE"):
+                    logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
+                    self._discovered = True
+                    return
+                # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
+                # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
+                # — callers swallow the exception and would be stranded on the early return above.
+                self._discovered = True
+                try:
+                    self._discover_and_load_inner()
+                    # Now that plugins have had their chance to re-register, dispose the ones whose plugin did
+                    # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
+                    # auth plugin's provider does not stay live process-wide until restart. See #91701.
+                    self._evict_stale_persistent_registrations()
+                    # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
+                    # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
+                    # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
+                    if self._refresh_secret_sources_after_discovery():
+                        # Bundled ``dashboard_auth/*`` (``kind: backend``) executes ``load_now`` before user
+                        # secret-source plugins load and before ``_refresh_secret_sources_after_discovery()``
+                        # hydrates or revokes ``HERMES_DASHBOARD_*``. Re-run loaded dashboard-auth plugins on
+                        # the launch-scope manager so cold boots pick up plugin-sourced credentials in one pass
+                        # and force-reloads evict providers whose plugin secret source was just disabled.
+                        self._reconcile_dashboard_auth_after_secret_refresh()
+                    if force:
+                        # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
+                        # config-owned; unload() wiped them and cannot restore them.
+                        # Re-register so force-reload is symmetric (#60036; tracking #64178 — salvaged from PR
+                        # #64188; outbound webhooks added per #92682 review).
+                        self._re_register_config_hooks_after_force()
+                        # Model providers load through providers/ discovery, which this sweep skips: re-scan
+                        # this home's provider plugins too, so an updated one reloads now (#153300). A
+                        # process that never imported providers has nothing stale to reload.
+                        if (providers := sys.modules.get("providers")) is not None:
+                            providers.refresh_bound_home()
+                except BaseException:
+                    self._discovered = False
+                    raise
+            finally:
+                self._in_discovery_sweep = prev_in_sweep
+                if not prev_in_sweep:
+                    self._publish_platform_factories()
             loaded_after = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
             reloaded_keys = [
                 k for k, old_mod in loaded_before.items()
@@ -800,6 +811,25 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
     def get_slack_action_handlers(self) -> list[tuple]:
         """``(action_id, callback, plugin_name)`` tuples for the Slack adapter to wire at connect."""
         return list(self._slack_action_handlers)
+
+    def _publish_platform_factories(self) -> None:
+        """Atomically publish an immutable copy-on-write snapshot of ``(factory, plugin_name,
+        owner_module)`` per platform so gateway event-loop rewiring never blocks on
+        ``_discovery_lock`` while a slow plugin module is importing."""
+        snapshot = {
+            platform: tuple(entries)
+            for platform, entries in self._platform_handler_factory_entries.items()
+            if entries
+        }
+        with self._platform_snapshot_lock:
+            self._published_platform_factories = snapshot
+
+    def snapshot_platform_handler_factories(self, platform: str) -> list[tuple]:
+        """Return a consistent ``(factory, plugin_name, owner_module)`` snapshot for *platform*
+        without acquiring ``_discovery_lock``."""
+        key = (platform or "").strip().lower()
+        with self._platform_snapshot_lock:
+            return list(self._published_platform_factories.get(key, ()))
 
     def get_platform_handler_factories(self, platform: str) -> list[tuple]:
         """``(factory, plugin_name)`` tuples for one platform; adapters call ``factory(native,

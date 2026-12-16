@@ -709,6 +709,10 @@ class PluginLoaderMixin:
             self._plugins[plugin_key] = loaded
             return
         registration_start = len(self._registration_order)
+        factory_counts_before = {k: len(v) for k, v in self._platform_handler_factories.items()}
+        entry_counts_before = {
+            k: len(v) for k, v in getattr(self, "_platform_handler_factory_entries", {}).items()
+        }
         module_name = self._policy_module_name(manifest)
         self._track_tool_override_policy(manifest, module_name)
         ctx = PluginContext(manifest, self)
@@ -739,6 +743,7 @@ class PluginLoaderMixin:
                 register_fn = module
                 module = sys.modules.get(getattr(register_fn, "__module__", ""))
             loaded.module = module
+            ctx._plugin_module = module
             if register_fn is None:
                 register_fn = getattr(module, "register", None)
             if register_fn is None:
@@ -764,6 +769,20 @@ class PluginLoaderMixin:
             owned = [r for r in self._registration_order if r.plugin_key == plugin_key]
             self._dispose_registrations(owned)
             self._forget_registrations(owned)
+            for k in list(self._platform_handler_factories):
+                keep = factory_counts_before.get(k, 0)
+                if keep:
+                    del self._platform_handler_factories[k][keep:]
+                else:
+                    self._platform_handler_factories.pop(k, None)
+            entries_map = getattr(self, "_platform_handler_factory_entries", None)
+            if isinstance(entries_map, dict):
+                for k in list(entries_map):
+                    keep = entry_counts_before.get(k, 0)
+                    if keep:
+                        del entries_map[k][keep:]
+                    else:
+                        entries_map.pop(k, None)
             loaded.error = _load_error_text(exc)
             loaded.load_failed = True
             # register() may have subscribed before raising; a failed plugin must leave no callable reachable
@@ -778,6 +797,10 @@ class PluginLoaderMixin:
         if not loaded.enabled:
             self._predeclared_tools.pop(plugin_key, None)
         self._plugins[plugin_key] = loaded
+        if not getattr(self, "_in_discovery_sweep", False):
+            publish = getattr(self, "_publish_platform_factories", None)
+            if callable(publish):
+                publish()
 
     @staticmethod
     def _is_manifest_only_language_pack(manifest: PluginManifest) -> bool:
