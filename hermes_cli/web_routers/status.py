@@ -948,6 +948,7 @@ async def _collect_canonical_status_snapshot(
         "version": local["version"],
         "release_date": __release_date__,
         "import_keep_host": 1,
+        "import_operations": 1,
         "config_version": local["config_version"],
         "latest_config_version": local["latest_config_version"],
         "can_update_hermes": local["can_update_hermes"],
@@ -1344,6 +1345,9 @@ async def get_status(profile: Optional[str] = None,
         if not signed_out:
             status["config_unset"] = [] if is_managed() else [".".join(block) for block in UNSETTABLE_CONFIG_BLOCKS]
         if verified and not signed_out:
+            # False on a backend with no config.yaml (Remote Config): backup/import, which copy that
+            # file, refuse there, so a client disables them up front instead of failing mid-run.
+            # The backend shape is deployment detail, and every client that reads it is signed in.
             status["config_file_tooling"] = supports_file_tooling()
             blocker = await run_in_threadpool(real_profile_blocker)
             status["real_browser_profile"] = blocker is None
