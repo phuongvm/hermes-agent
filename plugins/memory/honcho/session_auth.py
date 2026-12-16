@@ -47,20 +47,96 @@ _REAUTH_REQUIRED_MESSAGE = (
 )
 
 
-def _auth_error_message(exc: BaseException) -> str:
-    return (f"Honcho rejected our credentials and a forced token refresh did not recover: {_redact_sensitive_text(str(exc), force=True)}. "
-            "Re-authenticate with 'hermes honcho setup'.")
+def _auth_error_message(exc: BaseException, *, auth_kind: str = "oauth") -> str:
+    detail = _redact_sensitive_text(str(exc), force=True)
+    if auth_kind == "local_placeholder":
+        return (
+            f'Honcho rejected placeholder "local" auth (self-hosted server has authentication enabled): {detail}. '
+            "Configure a signed JWT in HONCHO_API_KEY (or honcho.json apiKey), or set HONCHO_LOCAL_AUTH=1 for non-JWT env keys."
+        )
+    if auth_kind == "static":
+        return (
+            f"Honcho rejected the configured static API key or JWT credential: {detail}. "
+            "Verify HONCHO_API_KEY / honcho.json apiKey or run 'hermes honcho setup'."
+        )
+    return (
+        f"Honcho rejected our credentials and a forced token refresh did not recover: {detail}. "
+        "Re-authenticate with 'hermes honcho setup'."
+    )
 
 
 class SessionAuthMixin:
     """Auth state + ``_authed_call`` for HonchoSessionManager (state lives in __init__)."""
 
-    def _record_auth_failure(self, exc: BaseException) -> None:
+    def _record_auth_failure(self, exc: BaseException, *, auth_kind: str = "oauth") -> None:
         detail = _redact_sensitive_text(str(exc), force=True)
+        if auth_kind == "local_placeholder":
+            if self._auth_failure is None:
+                logger.error(
+                    'Honcho authentication failed: placeholder "local" auth was rejected by an auth-enabled '
+                    "self-hosted server; memory sync and recall are paused until HONCHO_API_KEY or "
+                    "honcho.json apiKey is configured: %s",
+                    detail,
+                )
+            self._auth_failure = (
+                f'placeholder "local" auth rejected by auth-enabled self-hosted server ({detail}); '
+                "configure HONCHO_API_KEY or honcho.json apiKey"
+            )
+            return
+        if auth_kind == "static":
+            if self._auth_failure is None:
+                logger.error(
+                    "Honcho authentication failed: static API key or JWT credential was rejected; "
+                    "memory sync and recall are paused until HONCHO_API_KEY or honcho.json apiKey is updated: %s",
+                    detail,
+                )
+            self._auth_failure = f"static API key or JWT credential rejected ({detail})"
+            return
         if self._auth_failure is None:
             logger.error("Honcho authentication failed and token refresh did not recover; "
                          "memory sync and recall are paused until the user re-authenticates: %s", detail)
         self._auth_failure = detail
+
+    def _classify_auth_failure(self, failed_token: str | None) -> str:
+        """Classify a 401 credential context into ``local_placeholder``, ``oauth``, or ``static``."""
+        from plugins.memory.honcho import oauth
+        from plugins.memory.honcho.client import _host_block, resolve_effective_api_key
+        from utils import read_json_or_empty
+
+        token_str = failed_token if isinstance(failed_token, str) else None
+        if token_str == "local":
+            return "local_placeholder"
+
+        cfg_key = getattr(self._config, "api_key", None)
+        cfg_key_str = cfg_key if isinstance(cfg_key, str) else None
+        if (token_str and oauth.is_oauth_access_token(token_str)) or (
+            cfg_key_str and oauth.is_oauth_access_token(cfg_key_str)
+        ):
+            return "oauth"
+
+        raw_attr = getattr(self._config, "raw", None)
+        raw = raw_attr if isinstance(raw_attr, dict) else {}
+        host = getattr(self._config, "host", "") or ""
+        if host and raw and oauth.OAuthCredential.from_host_block(_host_block(raw, host)) is not None:
+            return "oauth"
+
+        if host and not raw:
+            try:
+                disk_raw = read_json_or_empty(self._bound_config_path())
+                if oauth.OAuthCredential.from_host_block(_host_block(disk_raw, host)) is not None:
+                    return "oauth"
+            except Exception:
+                pass
+
+        if token_str is None and self._config is not None:
+            try:
+                _, source = resolve_effective_api_key(self._config)
+                if source == "local_placeholder":
+                    return "local_placeholder"
+            except Exception:
+                pass
+
+        return "static"
 
     def _clear_auth_failure(self) -> None:
         if self._auth_failure is not None:
@@ -140,17 +216,21 @@ class SessionAuthMixin:
         except Exception as e:
             if not _is_auth_error(e):
                 raise
+            auth_kind = self._classify_auth_failure(failed_token)
+            if auth_kind != "oauth":
+                self._record_auth_failure(e, auth_kind=auth_kind)
+                raise HonchoAuthError(_auth_error_message(e, auth_kind=auth_kind)) from e
             logger.warning("Honcho %s hit an auth error; forcing token refresh and retrying once: %s",
                            op_name, _redact_sensitive_text(str(e), force=True))
             if not self._force_reauth(failed_access_token=failed_token):
-                self._record_auth_failure(e)
-                raise HonchoAuthError(_auth_error_message(e)) from e
+                self._record_auth_failure(e, auth_kind="oauth")
+                raise HonchoAuthError(_auth_error_message(e, auth_kind="oauth")) from e
             try:
                 result = operation()
             except Exception as retry_exc:
                 if not _is_auth_error(retry_exc):
                     raise
-                self._record_auth_failure(retry_exc)
-                raise HonchoAuthError(_auth_error_message(retry_exc)) from retry_exc
+                self._record_auth_failure(retry_exc, auth_kind="oauth")
+                raise HonchoAuthError(_auth_error_message(retry_exc, auth_kind="oauth")) from retry_exc
         self._clear_auth_failure()
         return result

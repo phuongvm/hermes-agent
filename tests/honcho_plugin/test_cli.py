@@ -168,6 +168,213 @@ class TestCmdStatus:
         assert "FAILED (Invalid API key)" in out
         assert "Connection... OK" not in out
 
+    def test_reports_effective_auth_provenance_and_yaml_base_url_connectivity(
+        self, monkeypatch, capsys, tmp_path
+    ):
+        import base64
+        import plugins.memory.honcho.cli as honcho_cli
+        from plugins.memory.honcho.client import HonchoClientConfig
+
+        def _b64u(obj: dict) -> str:
+            return base64.urlsafe_b64encode(json.dumps(obj).encode("utf-8")).decode("ascii").rstrip("=")
+
+        jwt_token = (
+            f"{_b64u({'alg': 'HS256', 'typ': 'JWT'})}."
+            f"{_b64u({'w': 'hermes_agent4070'})}."
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        )
+
+        cfg_path = tmp_path / "honcho.json"
+        cfg_path.write_text("{}")
+        monkeypatch.setattr(honcho_cli, "_config_path", lambda: cfg_path)
+        monkeypatch.setattr(honcho_cli, "_local_config_path", lambda: cfg_path)
+        monkeypatch.setattr(honcho_cli, "_active_profile_name", lambda: "coder")
+        monkeypatch.setattr(honcho_cli, "_host_key", lambda: "hermes_coder")
+        monkeypatch.setattr(honcho_cli, "_read_config", lambda: {"hosts": {"hermes_coder": {"workspace": "hermes_agent4070"}}})
+        monkeypatch.setattr("plugins.memory.honcho.client.get_honcho_client", lambda cfg: object())
+        monkeypatch.setattr(honcho_cli, "_show_peer_cards", lambda hcfg, client: None)
+        monkeypatch.setitem(__import__("sys").modules, "honcho", SimpleNamespace())
+
+        # 1. Skipped non-JWT env key on LAN URL must NOT display masked key as active.
+        hcfg_skipped = HonchoClientConfig(
+            host="hermes_coder",
+            workspace_id="hermes_agent4070",
+            api_key="cloud-secret-12345678",
+            base_url="http://192.168.100.110:8008",
+            enabled=True,
+            raw={"hosts": {"hermes_coder": {"workspace": "hermes_agent4070"}}},
+        )
+        monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {})
+        monkeypatch.setattr(
+            "plugins.memory.honcho.client.HonchoClientConfig.from_global_config",
+            lambda host=None: hcfg_skipped,
+        )
+        honcho_cli.cmd_status(SimpleNamespace(all=False))
+        out_skipped = capsys.readouterr().out
+        assert "local placeholder (non-JWT env key skipped)" in out_skipped
+        assert "12345678" not in out_skipped
+
+        # 2. Valid 3-segment JWT via env/Vaultwarden on LAN URL.
+        hcfg_jwt = HonchoClientConfig(
+            host="hermes_coder",
+            workspace_id="hermes_agent4070",
+            api_key=jwt_token,
+            base_url="http://192.168.100.110:8008",
+            enabled=True,
+            raw={"hosts": {"hermes_coder": {"workspace": "hermes_agent4070"}}},
+        )
+        monkeypatch.setattr(
+            "plugins.memory.honcho.client.HonchoClientConfig.from_global_config",
+            lambda host=None: hcfg_jwt,
+        )
+        honcho_cli.cmd_status(SimpleNamespace(all=False))
+        out_jwt = capsys.readouterr().out
+        assert f"JWT via env/Vaultwarden (...{jwt_token[-8:]})" in out_jwt
+
+        # 3. config.yaml-only base_url + use_env_api_key opt-in (Advisory 4 connectivity gate).
+        hcfg_yaml = HonchoClientConfig(
+            host="hermes_coder",
+            workspace_id="hermes_agent4070",
+            api_key=None,
+            base_url=None,
+            enabled=True,
+            raw={"hosts": {"hermes_coder": {"workspace": "hermes_agent4070"}}},
+        )
+        peer_checks = []
+        monkeypatch.setattr(honcho_cli, "_show_peer_cards", lambda hcfg, client: peer_checks.append(1))
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config_readonly",
+            lambda: {"honcho": {"base_url": "http://192.168.100.110:8008"}},
+        )
+        monkeypatch.setattr(
+            "plugins.memory.honcho.client.HonchoClientConfig.from_global_config",
+            lambda host=None: hcfg_yaml,
+        )
+        honcho_cli.cmd_status(SimpleNamespace(all=False))
+        out_yaml = capsys.readouterr().out
+        assert "local placeholder (no API key sent)" in out_yaml
+        assert "Connection... OK" in out_yaml
+        assert peer_checks == [1]
+
+        # 4. Legacy dot-form OAuth host block resolved via _host_block().
+        hcfg_dot_oauth = HonchoClientConfig(
+            host="hermes_coder",
+            workspace_id="hermes_agent4070",
+            api_key="hch-at-live12345",
+            base_url=None,
+            enabled=True,
+            raw={
+                "hosts": {
+                    "hermes.coder": {
+                        "apiKey": "hch-at-live12345",
+                        "oauth": {
+                            "refreshToken": "hch-rt-live12345",
+                            "expiresAt": 9_999_999_999,
+                            "clientId": "hermes-desktop",
+                            "tokenEndpoint": "https://api.honcho.dev/oauth/token",
+                        },
+                    }
+                }
+            },
+        )
+        monkeypatch.setattr(
+            "plugins.memory.honcho.client.HonchoClientConfig.from_global_config",
+            lambda host=None: hcfg_dot_oauth,
+        )
+        honcho_cli.cmd_status(SimpleNamespace(all=False))
+        out_oauth = capsys.readouterr().out
+        assert "OAuth (hermes-desktop, token valid" in out_oauth
+
+    def test_show_peer_cards_reraises_honcho_auth_error_but_keeps_other_errors_fail_open(
+        self, monkeypatch, capsys, tmp_path
+    ):
+        import plugins.memory.honcho.cli as honcho_cli
+        from plugins.memory.honcho.client import HonchoClientConfig
+        from plugins.memory.honcho.session import HonchoAuthError
+
+        cfg_path = tmp_path / "honcho.json"
+        cfg_path.write_text("{}")
+        hcfg = HonchoClientConfig(
+            host="hermes",
+            workspace_id="hermes",
+            api_key=None,
+            base_url="http://192.168.100.110:8008",
+            enabled=True,
+            raw={"baseUrl": "http://192.168.100.110:8008"},
+        )
+        monkeypatch.setattr(honcho_cli, "_read_config", lambda: {"baseUrl": "http://192.168.100.110:8008"})
+        monkeypatch.setattr(honcho_cli, "_config_path", lambda: cfg_path)
+        monkeypatch.setattr(honcho_cli, "_local_config_path", lambda: cfg_path)
+        monkeypatch.setattr(honcho_cli, "_active_profile_name", lambda: "default")
+        monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {})
+        monkeypatch.setattr(
+            "plugins.memory.honcho.client.HonchoClientConfig.from_global_config",
+            lambda host=None: hcfg,
+        )
+        monkeypatch.setattr("plugins.memory.honcho.client.get_honcho_client", lambda cfg: object())
+        monkeypatch.setitem(__import__("sys").modules, "honcho", SimpleNamespace())
+
+        # HonchoAuthError inside _show_peer_cards must propagate so cmd_status prints FAILED.
+        def _auth_fail(cfg, client):
+            raise HonchoAuthError('Honcho rejected placeholder "local" auth')
+
+        monkeypatch.setattr(honcho_cli, "_session_manager", _auth_fail)
+        honcho_cli.cmd_status(SimpleNamespace(all=False))
+        out_auth = capsys.readouterr().out
+        assert 'FAILED (Honcho rejected placeholder "local" auth)' in out_auth
+        assert "Connection... OK" not in out_auth
+
+        # Non-auth error inside _show_peer_cards stays fail-open.
+        def _timeout_fail(cfg, client):
+            raise TimeoutError("peer card read timed out")
+
+        monkeypatch.setattr(honcho_cli, "_session_manager", _timeout_fail)
+        honcho_cli.cmd_status(SimpleNamespace(all=False))
+        out_non_auth = capsys.readouterr().out
+        assert "Peer data unavailable: peer card read timed out" in out_non_auth
+        assert "OK" in out_non_auth
+
+    @pytest.mark.parametrize(
+        "initial_cfg, expected_default",
+        [
+            ({"baseUrl": "http://192.168.100.110:8008"}, "local"),
+            ({"hosts": {"hermes": {"baseUrl": "http://100.64.0.5:8008"}}}, "local"),
+            ({"baseUrl": "https://honcho-api.ptdev.vip"}, "cloud"),
+        ],
+    )
+    def test_cmd_setup_detects_lan_and_vpn_urls_as_local_deployment(
+        self, monkeypatch, tmp_path, initial_cfg, expected_default
+    ):
+        import plugins.memory.honcho.cli as honcho_cli
+
+        cfg_path = tmp_path / "honcho.json"
+        monkeypatch.setattr(honcho_cli, "_read_config", lambda: json.loads(json.dumps(initial_cfg)))
+        monkeypatch.setattr(honcho_cli, "_local_config_path", lambda: cfg_path)
+        monkeypatch.setattr(honcho_cli, "_config_path", lambda: cfg_path)
+        monkeypatch.setattr(honcho_cli, "_host_key", lambda: "hermes")
+        monkeypatch.setattr(honcho_cli, "_ensure_sdk_installed", lambda: True)
+        monkeypatch.setattr(honcho_cli, "_gateway_platforms", lambda: [])
+        monkeypatch.setattr(honcho_cli, "_device_login_available", lambda: False)
+        monkeypatch.setattr(honcho_cli, "_headless", lambda: (False, True))
+        monkeypatch.setattr(honcho_cli, "_write_config", lambda *a, **k: None)
+        monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"memory": {}}, raising=False)
+        monkeypatch.setattr("hermes_cli.config.save_config", lambda c: None, raising=False)
+        monkeypatch.setattr(honcho_cli, "_connect", lambda *a, **k: (_ for _ in ()).throw(ConnectionError("offline")))
+
+        seen_prompts = []
+
+        def _capture_prompt(label, default=None, secret=False):
+            seen_prompts.append((label, default))
+            if "OAuth" in label:
+                return "apikey"
+            return default or ""
+
+        monkeypatch.setattr(honcho_cli, "_prompt", _capture_prompt)
+        honcho_cli.cmd_setup(SimpleNamespace())
+
+        deploy_prompts = [default for label, default in seen_prompts if "Cloud or local?" in label]
+        assert deploy_prompts == [expected_default]
+
 
 
 class TestCloneHonchoForProfile:

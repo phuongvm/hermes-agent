@@ -1110,3 +1110,148 @@ class TestClientGenerationGuard:
         assert got is fresh_session
         assert mgr._sessions_cache["s"] is fresh_session
         assert resolutions == ["stale", "fresh"]
+
+
+class TestNonOAuthAndPlaceholderDiagnostics:
+    """G-01 diagnostic parity: placeholder 'local' and static/JWT 401s must
+    skip OAuth _force_reauth and emit truthful, redacted diagnostics."""
+
+    def test_placeholder_local_401_skips_oauth_refresh_and_reports_remediation(self, monkeypatch, caplog):
+        import logging
+        from plugins.memory.honcho import session as session_mod
+
+        cfg = HonchoClientConfig(
+            host="hermes_coder",
+            api_key=None,
+            base_url="http://192.168.100.110:8008",
+            enabled=True,
+            raw={"hosts": {"hermes_coder": {"workspace": "hermes_agent4070"}}},
+        )
+        fake_client = SimpleNamespace(_http=SimpleNamespace(api_key="local"))
+        monkeypatch.setattr(session_mod, "get_honcho_client", lambda *a, **k: fake_client)
+        mgr = HonchoSessionManager(honcho=fake_client, config=cfg)
+        reauth_calls = []
+        mgr._force_reauth = lambda **kw: reauth_calls.append(kw) or True
+
+        op_calls = []
+
+        def failing_op():
+            op_calls.append(1)
+            exc = Exception("HTTP 401: Invalid JWT")
+            exc.status_code = 401
+            raise exc
+
+        with caplog.at_level(logging.WARNING, logger="plugins.memory.honcho.session"):
+            with pytest.raises(HonchoAuthError) as exc_info:
+                mgr._authed_call("get_or_create", failing_op)
+
+        assert op_calls == [1]
+        assert reauth_calls == []
+        log_text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "forcing token refresh" not in log_text
+        assert "token refresh did not recover" not in log_text
+
+        err_msg = str(exc_info.value)
+        assert '"local"' in err_msg or "'local'" in err_msg or "placeholder" in err_msg.lower()
+        assert "HONCHO_API_KEY" in err_msg
+        assert "honcho.json" in err_msg
+
+        notice = mgr.pop_auth_notice()
+        assert notice is not None
+        assert "HONCHO_API_KEY" in notice
+
+    def test_static_or_jwt_401_skips_oauth_refresh_and_redacts_token(self, monkeypatch, caplog):
+        import logging
+        from plugins.memory.honcho import session as session_mod
+
+        jwt_token = (
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJ3IjoiaGVybWVzX2FnZW50NDA3MCJ9."
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        )
+        cfg = HonchoClientConfig(
+            host="hermes_coder",
+            api_key=jwt_token,
+            base_url="http://192.168.100.110:8008",
+            enabled=True,
+            raw={"hosts": {"hermes_coder": {"workspace": "hermes_agent4070"}}},
+        )
+        fake_client = SimpleNamespace(_http=SimpleNamespace(api_key=jwt_token))
+        monkeypatch.setattr(session_mod, "get_honcho_client", lambda *a, **k: fake_client)
+        mgr = HonchoSessionManager(honcho=fake_client, config=cfg)
+        reauth_calls = []
+        mgr._force_reauth = lambda **kw: reauth_calls.append(kw) or True
+
+        op_calls = []
+
+        def failing_op():
+            op_calls.append(1)
+            raise Exception(f"HTTP 401 Invalid JWT for Bearer {jwt_token}")
+
+        with caplog.at_level(logging.WARNING, logger="plugins.memory.honcho.session"):
+            with pytest.raises(HonchoAuthError) as exc_info:
+                mgr._authed_call("dialectic", failing_op)
+
+        assert op_calls == [1]
+        assert reauth_calls == []
+        log_text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "forcing token refresh" not in log_text
+        assert "token refresh did not recover" not in log_text
+        assert "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" not in log_text
+
+        err_msg = str(exc_info.value)
+        assert "forced token refresh" not in err_msg
+        assert "JWT" in err_msg or "static" in err_msg.lower()
+        assert "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" not in err_msg
+
+        notice = mgr.pop_auth_notice()
+        assert notice is not None
+        assert "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" not in notice
+
+    def test_magicmock_client_bearer_does_not_misclassify_static_key_as_oauth(self, monkeypatch):
+        """Advisory 2: MagicMock self.honcho._http.api_key must not pass is_oauth_access_token."""
+        from plugins.memory.honcho import session as session_mod
+
+        mock_client = MagicMock()
+        monkeypatch.setattr(session_mod, "get_honcho_client", lambda *a, **k: mock_client)
+        cfg = HonchoClientConfig(
+            host="hermes",
+            api_key="static-key-123",
+            enabled=True,
+            raw={"hosts": {"hermes": {"apiKey": "static-key-123"}}},
+        )
+        mgr = HonchoSessionManager(honcho=mock_client, config=cfg)
+        assert mgr._classify_auth_failure(mgr.honcho._http.api_key) == "static"
+
+        reauth_calls = []
+        mgr._force_reauth = lambda **kw: reauth_calls.append(kw) or True
+        with pytest.raises(HonchoAuthError):
+            mgr._authed_call("search", lambda: (_ for _ in ()).throw(Exception("HTTP 401 Unauthorized")))
+        assert reauth_calls == []
+
+    def test_legacy_dot_form_oauth_host_block_preserves_forced_refresh(self, monkeypatch):
+        from plugins.memory.honcho import session as session_mod
+
+        cfg = HonchoClientConfig(
+            host="hermes_work",
+            api_key=None,
+            enabled=True,
+            raw={"hosts": {"hermes.work": _host_block()}},
+        )
+        fake_client = SimpleNamespace(_http=SimpleNamespace(api_key="non-prefixed-proxy-token"))
+        monkeypatch.setattr(session_mod, "get_honcho_client", lambda *a, **k: fake_client)
+        mgr = HonchoSessionManager(honcho=fake_client, config=cfg)
+        reauth_calls = []
+        mgr._force_reauth = lambda **kw: reauth_calls.append(kw) or True
+
+        attempts = []
+
+        def flaky_op():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise Exception("HTTP 401 Unauthorized")
+            return "recovered"
+
+        assert mgr._authed_call("context", flaky_op) == "recovered"
+        assert len(attempts) == 2
+        assert reauth_calls == [{"failed_access_token": "non-prefixed-proxy-token"}]

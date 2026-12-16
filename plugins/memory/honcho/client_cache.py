@@ -51,18 +51,32 @@ def _credential_fingerprint(config: HonchoClientConfig | None) -> str:
     """Stable identity for the credential a client will be built with, or ''. Must NOT change
     on in-place access-token rotation, but must change on account switch so
     'hermes honcho setup' yields a NEW cache identity."""
-    from plugins.memory.honcho.client import _host_block
+    from plugins.memory.honcho.client import (
+        HOST,
+        HonchoClientConfig,
+        _host_block,
+        resolve_effective_api_key,
+    )
 
     try:
         if config is not None:
-            basis = _fingerprint_basis(_host_block(config.raw or {}, config.host), lambda: config.api_key)
+            raw_attr = getattr(config, "raw", None)
+            raw = raw_attr if isinstance(raw_attr, dict) else {}
+            host = getattr(config, "host", HOST) or HOST
+            basis = _fingerprint_basis(
+                _host_block(raw, host),
+                lambda: resolve_effective_api_key(config)[0] or "",
+            )
         else:
             # Ambient: correct on main threads; bound configs are the supported path for background threads.
             raw, block = _ambient_host_block()
             if raw is None:
                 return ""
-            from agent.secret_scope import get_secret
-            basis = _fingerprint_basis(block, lambda: block.get("apiKey") or raw.get("apiKey") or get_secret("HONCHO_API_KEY") or "")
+            ambient_cfg = HonchoClientConfig.from_global_config()
+            basis = _fingerprint_basis(
+                block,
+                lambda: resolve_effective_api_key(ambient_cfg)[0] or "",
+            )
         return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16] if basis else ""
     except Exception:
         return ""

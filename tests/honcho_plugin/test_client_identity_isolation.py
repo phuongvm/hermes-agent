@@ -287,6 +287,81 @@ class TestCredentialIdentity:
         assert c1 is not c2
         assert c2.kwargs["timeout"] == 77.0
 
+    def test_honcho_local_auth_toggle_evicts_stale_placeholder_slot(
+        self, tmp_path, monkeypatch, fake_honcho
+    ):
+        """Toggling HONCHO_LOCAL_AUTH for a non-JWT env key on a LAN URL must
+        change the credential fingerprint and evict the stale 'local' client."""
+        home = tmp_path / "profiles" / "lan_opt_in"
+        home.mkdir(parents=True)
+        (home / "honcho.json").write_text(json.dumps({
+            "baseUrl": "http://192.168.100.110:8008",
+            "hosts": {"hermes": {"workspace": "lan-ws"}},
+        }))
+        monkeypatch.setenv("HONCHO_API_KEY", "opaque-self-host-secret")
+        monkeypatch.delenv("HONCHO_LOCAL_AUTH", raising=False)
+
+        token = set_hermes_home_override(home)
+        try:
+            cfg = HonchoClientConfig.from_global_config()
+            c1 = get_honcho_client(cfg)
+            assert c1.kwargs["api_key"] == "local"
+
+            monkeypatch.setenv("HONCHO_LOCAL_AUTH", "1")
+            c2 = get_honcho_client(cfg)
+            assert c2 is not c1
+            assert c2.kwargs["api_key"] == "opaque-self-host-secret"
+
+            with client_mod._client_slots_lock:
+                cached_clients = [s.peek() for s in client_mod._client_slots.values()]
+            assert c1 not in cached_clients
+            assert c2 in cached_clients
+        finally:
+            reset_hermes_home_override(token)
+
+    def test_explicit_empty_host_api_key_evicts_env_jwt_slot(
+        self, tmp_path, monkeypatch, fake_honcho
+    ):
+        """Adding explicit empty apiKey: '' to the active host block must evict
+        a previously cached env-JWT client and rebuild with 'local'."""
+        import base64
+
+        def _b64u(obj: dict) -> str:
+            return base64.urlsafe_b64encode(json.dumps(obj).encode("utf-8")).decode("ascii").rstrip("=")
+
+        jwt_token = f"{_b64u({'alg': 'HS256', 'typ': 'JWT'})}.{_b64u({'w': 'lan-ws'})}.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+
+        home = tmp_path / "profiles" / "lan_jwt"
+        home.mkdir(parents=True)
+        (home / "honcho.json").write_text(json.dumps({
+            "baseUrl": "http://192.168.100.110:8008",
+            "hosts": {"hermes": {"workspace": "lan-ws"}},
+        }))
+        monkeypatch.setenv("HONCHO_API_KEY", jwt_token)
+
+        token = set_hermes_home_override(home)
+        try:
+            cfg1 = HonchoClientConfig.from_global_config()
+            c1 = get_honcho_client(cfg1)
+            assert c1.kwargs["api_key"] == jwt_token
+
+            # Operator explicitly opts out of auth on this host block.
+            (home / "honcho.json").write_text(json.dumps({
+                "baseUrl": "http://192.168.100.110:8008",
+                "hosts": {"hermes": {"workspace": "lan-ws", "apiKey": ""}},
+            }))
+            cfg2 = HonchoClientConfig.from_global_config()
+            c2 = get_honcho_client(cfg2)
+            assert c2 is not c1
+            assert c2.kwargs["api_key"] == "local"
+
+            with client_mod._client_slots_lock:
+                cached_clients = [s.peek() for s in client_mod._client_slots.values()]
+            assert c1 not in cached_clients
+            assert c2 in cached_clients
+        finally:
+            reset_hermes_home_override(token)
+
 
 class TestProvenance:
     def test_from_global_config_captures_provenance(self, tmp_path):

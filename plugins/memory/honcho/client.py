@@ -8,12 +8,14 @@ flat/global fields, which win over defaults.
 from __future__ import annotations
 
 import atexit
+import base64
 import contextlib
 import hashlib
 import ipaddress
 import json
 import logging
 import os
+import re
 import sys
 import threading as _threading
 import time
@@ -264,6 +266,179 @@ def _is_local_base_url(base_url: str | None) -> bool:
     # Tailscale/other VPN setups often sit in carrier-grade NAT space (100.64.0.0/10).
     cgnat = ip.version == 4 and ipaddress.ip_address("100.64.0.0") <= ip <= ipaddress.ip_address("100.127.255.255")
     return ip.is_loopback or ip.is_private or ip.is_link_local or cgnat
+
+
+_JWT_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+_TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
+_FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
+
+
+def _decode_jwt_b64url(segment: str) -> bytes:
+    """Decode one base64url JWT segment, rejecting malformed padding or lengths."""
+    if not _JWT_B64URL_RE.fullmatch(segment):
+        raise ValueError("invalid base64url characters")
+    if "=" in segment and len(segment) % 4 != 0:
+        raise ValueError("invalid base64url padding")
+    stripped = segment.rstrip("=")
+    if not stripped or len(stripped) % 4 == 1:
+        raise ValueError("invalid base64url length")
+    padded = stripped + "=" * (-len(stripped) % 4)
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+def _looks_like_jwt(value: str | None) -> bool:
+    """True when ``value`` is a structurally valid signed 3-segment base64url JWT."""
+    if not isinstance(value, str) or not value or any(c.isspace() for c in value) or value.startswith("hch-"):
+        return False
+    parts = value.split(".")
+    if len(parts) != 3:
+        return False
+    header_b64, payload_b64, sig_b64 = parts
+    try:
+        if not _decode_jwt_b64url(sig_b64):
+            return False
+        header = json.loads(_decode_jwt_b64url(header_b64).decode("utf-8"))
+        if not isinstance(header, dict):
+            return False
+        alg = header.get("alg")
+        if not isinstance(alg, str) or not alg.strip() or alg.strip().lower() == "none":
+            return False
+        payload = json.loads(_decode_jwt_b64url(payload_b64).decode("utf-8"))
+        return isinstance(payload, dict)
+    except Exception:
+        return False
+
+
+def _parse_bool_flag(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in _TRUE_FLAGS:
+            return True
+        if norm in _FALSE_FLAGS:
+            return False
+    return None
+
+
+def _load_honcho_yaml_cfg(*, readonly: bool = True) -> dict[str, Any]:
+    """Read the ``honcho`` mapping from config.yaml best-effort ({} on failure)."""
+    with contextlib.suppress(Exception):
+        from hermes_cli import config as _cfg_mod
+
+        loader = _cfg_mod.load_config_readonly if readonly else _cfg_mod.load_config
+        loaded = loader()
+        if isinstance(loaded, dict):
+            section = loaded.get("honcho", {})
+            if isinstance(section, dict):
+                return section
+    return {}
+
+
+def resolve_effective_base_url(
+    config: HonchoClientConfig,
+    *,
+    honcho_cfg: dict[str, Any] | None = None,
+) -> str | None:
+    """Effective Honcho base URL: ``config.base_url`` else ``config.yaml`` ``honcho.base_url``."""
+    raw_base = getattr(config, "base_url", None)
+    base_url = _sanitize_url(raw_base.strip() if isinstance(raw_base, str) else None) or None
+    if base_url:
+        return base_url
+    cfg_section = (
+        honcho_cfg
+        if isinstance(honcho_cfg, dict)
+        else (_load_honcho_yaml_cfg() if honcho_cfg is None else {})
+    )
+    yaml_url = cfg_section.get("base_url")
+    if isinstance(yaml_url, str) and yaml_url.strip():
+        return _sanitize_url(yaml_url.strip())
+    return None
+
+
+def _local_env_key_opt_in(
+    host_block: dict[str, Any],
+    raw: dict[str, Any],
+    honcho_cfg: dict[str, Any] | None,
+) -> bool:
+    """True when forwarding a non-JWT env API key to a local/LAN server is explicitly enabled."""
+    if "useEnvApiKey" in host_block:
+        parsed = _parse_bool_flag(host_block.get("useEnvApiKey"))
+        if parsed is not None:
+            return parsed
+    if "useEnvApiKey" in raw:
+        parsed = _parse_bool_flag(raw.get("useEnvApiKey"))
+        if parsed is not None:
+            return parsed
+    cfg_section = (
+        honcho_cfg
+        if isinstance(honcho_cfg, dict)
+        else (_load_honcho_yaml_cfg() if honcho_cfg is None else {})
+    )
+    if _parse_bool_flag(cfg_section.get("use_env_api_key")) is True:
+        return True
+    try:
+        env_flag = (get_secret("HONCHO_LOCAL_AUTH", "") or "").strip()
+    except UnscopedSecretError:
+        env_flag = ""
+    return _parse_bool_flag(env_flag) is True
+
+
+def resolve_effective_api_key(
+    config: HonchoClientConfig,
+    base_url: str | None = None,
+    *,
+    honcho_cfg: dict[str, Any] | None = None,
+) -> tuple[str | None, str]:
+    """Single authoritative seam for effective Honcho bearer selection and provenance.
+
+    Returns ``(effective_key, source)`` where ``source`` is one of ``honcho_json``,
+    ``env_jwt``, ``env_opt_in``, ``local_placeholder``, ``env``, or ``none``.
+    """
+    raw_attr = getattr(config, "raw", None)
+    raw = raw_attr if isinstance(raw_attr, dict) else {}
+    host = getattr(config, "host", HOST) or HOST
+    block = _host_block(raw, host)
+    host_block = block if isinstance(block, dict) else {}
+
+    raw_cfg_key = getattr(config, "api_key", None)
+    cfg_api_key = raw_cfg_key if isinstance(raw_cfg_key, str) and raw_cfg_key.strip() else None
+
+    if base_url is not None:
+        effective_url = (_sanitize_url(base_url.strip()) or None) if isinstance(base_url, str) else None
+    else:
+        effective_url = resolve_effective_base_url(config, honcho_cfg=honcho_cfg)
+    is_local = _is_local_base_url(effective_url)
+
+    host_explicit_empty = (
+        "apiKey" in host_block
+        and isinstance(host_block["apiKey"], str)
+        and not host_block["apiKey"].strip()
+    )
+    if host_explicit_empty and is_local:
+        return ("local", "local_placeholder")
+
+    host_key = host_block.get("apiKey")
+    root_key = raw.get("apiKey")
+    explicit_key = (
+        (host_key if isinstance(host_key, str) and host_key.strip() else None)
+        or (root_key if isinstance(root_key, str) and root_key.strip() else None)
+    )
+    if explicit_key:
+        return (cfg_api_key or explicit_key, "honcho_json")
+
+    if is_local:
+        if _looks_like_jwt(cfg_api_key):
+            return (cfg_api_key, "env_jwt")
+        if cfg_api_key and _local_env_key_opt_in(host_block, raw, honcho_cfg):
+            return (cfg_api_key, "env_opt_in")
+        return ("local", "local_placeholder")
+
+    if cfg_api_key:
+        return (cfg_api_key, "env")
+    return (None, "none")
 
 
 def _env_base_url() -> str | None:
@@ -637,7 +812,7 @@ def get_honcho_client(config: HonchoClientConfig | None = None) -> Honcho:
     # Start with a live access token rather than 401ing an hour in.
     _refresh_oauth(config)
 
-    if not config.api_key and not config.base_url:
+    if not config.api_key and not config.base_url and not resolve_effective_base_url(config):
         raise ValueError("Honcho API key not found. Get your API key at https://app.honcho.dev, "
                          "then run 'hermes honcho setup' or set HONCHO_API_KEY. "
                          "For local instances, set HONCHO_BASE_URL instead.")
@@ -656,16 +831,12 @@ def _build_client(config: HonchoClientConfig) -> Honcho:
         raise ImportError("honcho-ai is required for Honcho integration. Install it with: pip install honcho-ai  "
                           "(or run `hermes honcho setup` to configure).")
 
-    # config.yaml honcho.base_url / timeout fill whatever honcho.json left unset.
-    base_url, timeout = config.base_url, config.timeout
-    if not base_url or timeout is None:
-        with contextlib.suppress(Exception):
-            from hermes_cli.config import load_config
-            honcho_cfg = load_config().get("honcho", {})
-            if isinstance(honcho_cfg, dict):
-                base_url = base_url or _sanitize_url(honcho_cfg.get("base_url", "").strip() or None)
-                if timeout is None:
-                    timeout = _resolve_optional_float(honcho_cfg.get("timeout"), honcho_cfg.get("request_timeout"))
+    # config.yaml honcho.base_url / timeout / use_env_api_key fill whatever honcho.json left unset.
+    honcho_cfg = _load_honcho_yaml_cfg(readonly=False)
+    base_url = resolve_effective_base_url(config, honcho_cfg=honcho_cfg)
+    timeout = config.timeout
+    if timeout is None:
+        timeout = _resolve_optional_float(honcho_cfg.get("timeout"), honcho_cfg.get("request_timeout"))
     if timeout is None:
         timeout = _DEFAULT_HTTP_TIMEOUT  # an unconfigured install must not hang on a stalled request
 
@@ -677,17 +848,11 @@ def _build_client(config: HonchoClientConfig) -> Honcho:
         logger.info("Initializing Honcho client (host: %s, workspace: %s, base_url unset — SDK will resolve from environment=%s)",
                     config.host, config.workspace_id, config.environment)
 
-    # Local instances need no key but the SDK wants a non-empty string: honor a
-    # key set EXPLICITLY in honcho.json (host block or root) and treat an
-    # env-sourced key as likely-cloud, substituting the placeholder.
-    raw = config.raw or {}
-    explicit_key = _host_block(raw, config.host).get("apiKey") or raw.get("apiKey")
-    api_key = "local" if _is_local_base_url(base_url) and not explicit_key else config.api_key
+    api_key, _ = resolve_effective_api_key(config, base_url, honcho_cfg=honcho_cfg)
     kwargs: dict = {"workspace_id": config.workspace_id, "api_key": api_key, "environment": config.environment, "timeout": timeout}
     if base_url:
         # The SDK's route builders already carry the version prefix ("/v3/..."), so
         # strip a trailing version segment from any base_url to avoid "/v3/v3/...".
-        import re
         kwargs["base_url"] = re.sub(r"/v\d+/*$", "", base_url).rstrip("/")
     _register_exit_close()
     return Honcho(**kwargs)

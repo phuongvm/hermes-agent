@@ -666,3 +666,310 @@ class TestGetHonchoClientBaseUrlDoublePrefixFix:
             f"Expected {expected!r}, got {passed_base_url!r}"
         )
 
+
+def _make_jwt(header: object, payload: object, signature: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") -> str:
+    import base64
+
+    def _b64u(obj: object) -> str:
+        raw = obj.encode("utf-8") if isinstance(obj, str) else json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    return f"{_b64u(header)}.{_b64u(payload)}.{signature}"
+
+
+_SAMPLE_HS256_JWT = _make_jwt(
+    {"alg": "HS256", "typ": "JWT"},
+    {"w": "hermes_agent4070", "t": 1734000000},
+)
+
+
+class TestLooksLikeJwt:
+    def test_looks_like_jwt_accepts_valid_three_segment_jwt(self):
+        from plugins.memory.honcho.client import _looks_like_jwt
+
+        assert _looks_like_jwt(_SAMPLE_HS256_JWT) is True
+        # Valid base64url padding up to two '=' characters is also accepted.
+        padded_jwt = _make_jwt({"alg": "RS256"}, {"sub": "u1"}, signature="c2lnbmF0dXJl==")
+        # 'c2lnbmF0dXJl' has len 12 (mod 4 == 0), whereas 'c2lnbmF0dXI=' has len 12 with 1 '='.
+        valid_padded_jwt = _make_jwt({"alg": "RS256"}, {"sub": "u1"}, signature="c2lnbmF0dXI=")
+        assert _looks_like_jwt(padded_jwt) is False
+        assert _looks_like_jwt(valid_padded_jwt) is True
+
+    @pytest.mark.parametrize(
+        "candidate",
+        [
+            None,
+            123,
+            "",
+            f" {_SAMPLE_HS256_JWT}",
+            f"{_SAMPLE_HS256_JWT}\n",
+            "cloud-root-key",
+            "hch-v3-secret",
+            "hch-at-oauth-token",
+            f"hch-{_SAMPLE_HS256_JWT}",
+            "only.two",
+            f"{_SAMPLE_HS256_JWT}.fourth",
+            _make_jwt({"alg": "HS256"}, {"w": "ws"}, signature=""),
+            _make_jwt({"alg": "HS256"}, {"w": "ws"}, signature="bad+slash/char"),
+            _make_jwt({"alg": "none"}, {"w": "ws"}),
+            _make_jwt({"alg": "NONE"}, {"w": "ws"}),
+            _make_jwt({"alg": "   "}, {"w": "ws"}),
+            _make_jwt({"typ": "JWT"}, {"w": "ws"}),
+            _make_jwt(["not", "a", "dict"], {"w": "ws"}),
+            _make_jwt({"alg": "HS256"}, ["not", "an", "object"]),
+            _make_jwt("not-json-header", {"w": "ws"}),
+            _make_jwt({"alg": "HS256"}, "not-json-payload"),
+        ],
+    )
+    def test_looks_like_jwt_rejects_non_jwt_or_unsigned_candidates(self, candidate):
+        from plugins.memory.honcho.client import _looks_like_jwt
+
+        assert _looks_like_jwt(candidate) is False
+
+
+class TestResolveEffectiveApiKey:
+    def test_resolve_effective_api_key_base_url_prefers_config_then_yaml(self):
+        from plugins.memory.honcho.client import resolve_effective_base_url
+
+        cfg_explicit = HonchoClientConfig(base_url="http://192.168.100.110:8008")
+        assert resolve_effective_base_url(
+            cfg_explicit, honcho_cfg={"base_url": "http://localhost:9999"}
+        ) == "http://192.168.100.110:8008"
+
+        cfg_fallback = HonchoClientConfig(base_url=None)
+        assert resolve_effective_base_url(
+            cfg_fallback, honcho_cfg={"base_url": "http://192.168.100.110:8008"}
+        ) == "http://192.168.100.110:8008"
+
+        assert resolve_effective_base_url(cfg_fallback, honcho_cfg={}) is None
+
+    def test_resolve_effective_api_key_explicit_empty_host_opts_out_of_ambient_jwt(self, monkeypatch):
+        from plugins.memory.honcho.client import resolve_effective_api_key
+
+        monkeypatch.setenv("HONCHO_LOCAL_AUTH", "1")
+        cfg = HonchoClientConfig(
+            host="hermes",
+            api_key=_SAMPLE_HS256_JWT,
+            base_url="http://192.168.2.112:8000",
+            raw={
+                "apiKey": "root-key",
+                "useEnvApiKey": True,
+                "hosts": {"hermes": {"apiKey": "   "}},
+            },
+        )
+        assert resolve_effective_api_key(cfg, honcho_cfg={"use_env_api_key": True}) == (
+            "local",
+            "local_placeholder",
+        )
+
+    def test_resolve_effective_api_key_honcho_json_host_dot_form_and_root_precedence(self):
+        from plugins.memory.honcho.client import resolve_effective_api_key
+
+        cfg_host = HonchoClientConfig(
+            host="hermes",
+            api_key="host-secret",
+            base_url="http://192.168.100.110:8008",
+            raw={"hosts": {"hermes": {"apiKey": "host-secret"}}},
+        )
+        assert resolve_effective_api_key(cfg_host, honcho_cfg={}) == ("host-secret", "honcho_json")
+
+        cfg_dot = HonchoClientConfig(
+            host="hermes_work",
+            api_key="dot-secret",
+            base_url="http://localhost:8000",
+            raw={"hosts": {"hermes.work": {"apiKey": "dot-secret"}}},
+        )
+        assert resolve_effective_api_key(cfg_dot, honcho_cfg={}) == ("dot-secret", "honcho_json")
+
+        cfg_root = HonchoClientConfig(
+            host="hermes",
+            api_key="root-secret",
+            base_url="http://localhost:8000",
+            raw={"apiKey": "root-secret"},
+        )
+        assert resolve_effective_api_key(cfg_root, honcho_cfg={}) == ("root-secret", "honcho_json")
+
+        # Named profile without apiKey does NOT inherit default hermes host apiKey.
+        cfg_isolated = HonchoClientConfig(
+            host="hermes_coder",
+            api_key=None,
+            base_url="http://192.168.100.110:8008",
+            raw={"hosts": {"hermes": {"apiKey": "default-only"}, "hermes_coder": {"workspace": "ws"}}},
+        )
+        assert resolve_effective_api_key(cfg_isolated, honcho_cfg={}) == ("local", "local_placeholder")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://localhost:8000",
+            "http://192.168.100.110:8008",
+            "http://100.64.0.5:8008",
+        ],
+    )
+    def test_resolve_effective_api_key_local_and_lan_urls_honor_valid_env_jwt(self, url):
+        from plugins.memory.honcho.client import resolve_effective_api_key
+
+        cfg = HonchoClientConfig(
+            host="hermes_coder",
+            api_key=_SAMPLE_HS256_JWT,
+            base_url=url,
+            raw={"hosts": {"hermes_coder": {"workspace": "hermes_agent4070"}}},
+        )
+        assert resolve_effective_api_key(cfg, honcho_cfg={}) == (_SAMPLE_HS256_JWT, "env_jwt")
+
+    @pytest.mark.parametrize("bad_key", ["cloud-root-key", "hch-v3-secret", "hch-at-token", None])
+    def test_resolve_effective_api_key_local_urls_guard_against_cloud_and_opaque_env_keys(self, bad_key):
+        from plugins.memory.honcho.client import resolve_effective_api_key
+
+        cfg = HonchoClientConfig(
+            host="hermes",
+            api_key=bad_key,
+            base_url="http://192.168.100.110:8008",
+            raw={},
+        )
+        assert resolve_effective_api_key(cfg, honcho_cfg={}) == ("local", "local_placeholder")
+
+    @pytest.mark.parametrize("flag_val", ["1", "true", "YES", "on"])
+    def test_resolve_effective_api_key_explicit_opt_in_via_env_var(self, monkeypatch, flag_val):
+        from plugins.memory.honcho.client import resolve_effective_api_key
+
+        monkeypatch.setenv("HONCHO_LOCAL_AUTH", flag_val)
+        cfg = HonchoClientConfig(
+            host="hermes",
+            api_key="opaque-self-host-token",
+            base_url="http://192.168.100.110:8008",
+            raw={},
+        )
+        assert resolve_effective_api_key(cfg, honcho_cfg={}) == ("opaque-self-host-token", "env_opt_in")
+
+    def test_resolve_effective_api_key_explicit_opt_in_via_honcho_json_and_config_yaml(self, monkeypatch):
+        from plugins.memory.honcho.client import resolve_effective_api_key
+
+        monkeypatch.delenv("HONCHO_LOCAL_AUTH", raising=False)
+        cfg_host_flag = HonchoClientConfig(
+            host="hermes",
+            api_key="opaque-host-opt-in",
+            base_url="http://localhost:8000",
+            raw={"hosts": {"hermes": {"useEnvApiKey": True}}},
+        )
+        assert resolve_effective_api_key(cfg_host_flag, honcho_cfg={}) == ("opaque-host-opt-in", "env_opt_in")
+
+        cfg_root_flag = HonchoClientConfig(
+            host="hermes",
+            api_key="opaque-root-opt-in",
+            base_url="http://localhost:8000",
+            raw={"useEnvApiKey": True},
+        )
+        assert resolve_effective_api_key(cfg_root_flag, honcho_cfg={}) == ("opaque-root-opt-in", "env_opt_in")
+
+        cfg_yaml_flag = HonchoClientConfig(
+            host="hermes",
+            api_key="opaque-yaml-opt-in",
+            base_url="http://localhost:8000",
+            raw={},
+        )
+        assert resolve_effective_api_key(cfg_yaml_flag, honcho_cfg={"use_env_api_key": True}) == (
+            "opaque-yaml-opt-in",
+            "env_opt_in",
+        )
+
+    def test_resolve_effective_api_key_unscoped_multiplex_honcho_local_auth_fails_closed(self, monkeypatch):
+        from agent import secret_scope
+        from plugins.memory.honcho.client import resolve_effective_api_key
+
+        monkeypatch.setenv("HONCHO_LOCAL_AUTH", "1")
+        cfg = HonchoClientConfig(
+            host="hermes_coder",
+            api_key="opaque-env-key",
+            base_url="http://192.168.100.110:8008",
+            raw={},
+        )
+        was_active = secret_scope.is_multiplex_active()
+        secret_scope.set_multiplex_active(True)
+        try:
+            assert resolve_effective_api_key(cfg, honcho_cfg={}) == ("local", "local_placeholder")
+        finally:
+            secret_scope.set_multiplex_active(was_active)
+
+    def test_resolve_effective_api_key_remote_urls_and_duck_typed_fake_config(self):
+        from plugins.memory.honcho.client import resolve_effective_api_key
+
+        cfg_remote = HonchoClientConfig(
+            host="hermes",
+            api_key="cloud-key",
+            base_url="https://honcho-api.ptdev.vip",
+            raw={},
+        )
+        assert resolve_effective_api_key(cfg_remote, honcho_cfg={}) == ("cloud-key", "env")
+
+        cfg_none = HonchoClientConfig(host="hermes", api_key=None, base_url=None, raw={})
+        assert resolve_effective_api_key(cfg_none, honcho_cfg={}) == (None, "none")
+
+        # Duck-typed FakeConfig without .raw or .host attributes (Advisory 1).
+        fake_cfg = types.SimpleNamespace(api_key="duck-key", base_url=None)
+        assert resolve_effective_api_key(fake_cfg, honcho_cfg={}) == ("duck-key", "env")
+
+
+class TestGetHonchoClientLanJwtWiring:
+    def teardown_method(self):
+        reset_honcho_client()
+
+    def test_lan_base_url_forwards_vaultwarden_jwt(self):
+        """G-01 regression: Vaultwarden-injected 3-segment JWT must reach Honcho SDK on LAN IP."""
+        fake_honcho = MagicMock(name="Honcho")
+        mock_honcho = MagicMock(return_value=fake_honcho)
+        fake_honcho_module = types.SimpleNamespace(Honcho=mock_honcho)
+        cfg = HonchoClientConfig(
+            host="hermes_coder",
+            workspace_id="hermes_agent4070",
+            api_key=_SAMPLE_HS256_JWT,
+            base_url="http://192.168.100.110:8008",
+            raw={"hosts": {"hermes_coder": {"workspace": "hermes_agent4070"}}},
+        )
+        with patch.dict(sys.modules, {"honcho": fake_honcho_module}), \
+             patch("hermes_cli.config.load_config", return_value={}):
+            get_honcho_client(cfg)
+
+        mock_honcho.assert_called_once()
+        assert mock_honcho.call_args.kwargs["api_key"] == _SAMPLE_HS256_JWT
+        assert mock_honcho.call_args.kwargs["base_url"] == "http://192.168.100.110:8008"
+
+    def test_explicit_empty_host_api_key_beats_ambient_env_jwt(self, tmp_path):
+        """An explicit empty host apiKey: '' must send 'local' even when HONCHO_API_KEY is a JWT."""
+        config_file = tmp_path / "honcho.json"
+        config_file.write_text(json.dumps({
+            "baseUrl": "http://192.168.2.112:8000",
+            "hosts": {"hermes": {"workspace": "local-ws", "apiKey": ""}},
+        }))
+        with patch.dict(os.environ, {"HONCHO_API_KEY": _SAMPLE_HS256_JWT}, clear=True):
+            cfg = HonchoClientConfig.from_global_config(host="hermes", config_path=config_file)
+
+        assert cfg.api_key == _SAMPLE_HS256_JWT
+        fake_honcho = MagicMock(name="Honcho")
+        mock_honcho = MagicMock(return_value=fake_honcho)
+        fake_honcho_module = types.SimpleNamespace(Honcho=mock_honcho)
+        with patch.dict(sys.modules, {"honcho": fake_honcho_module}), \
+             patch("hermes_cli.config.load_config", return_value={}):
+            get_honcho_client(cfg)
+
+        mock_honcho.assert_called_once()
+        assert mock_honcho.call_args.kwargs["api_key"] == "local"
+
+    def test_config_yaml_base_url_forwards_jwt_and_strips_version(self):
+        fake_honcho = MagicMock(name="Honcho")
+        mock_honcho = MagicMock(return_value=fake_honcho)
+        fake_honcho_module = types.SimpleNamespace(Honcho=mock_honcho)
+        cfg = HonchoClientConfig(
+            host="hermes",
+            workspace_id="hermes_agent4070",
+            api_key=_SAMPLE_HS256_JWT,
+            base_url=None,
+            raw={},
+        )
+        with patch.dict(sys.modules, {"honcho": fake_honcho_module}), \
+             patch("hermes_cli.config.load_config", return_value={"honcho": {"base_url": "http://192.168.100.110:8008/v3"}}):
+            get_honcho_client(cfg)
+
+        mock_honcho.assert_called_once()
+        assert mock_honcho.call_args.kwargs["api_key"] == _SAMPLE_HS256_JWT
+        assert mock_honcho.call_args.kwargs["base_url"] == "http://192.168.100.110:8008"

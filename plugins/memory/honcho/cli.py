@@ -9,7 +9,15 @@ import sys
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
-from plugins.memory.honcho.client import _first_parsed, _host_block, profile_host_key, resolve_active_host, resolve_config_path, HOST
+from plugins.memory.honcho.client import (
+    HOST,
+    _first_parsed,
+    _host_block,
+    _is_local_base_url,
+    profile_host_key,
+    resolve_active_host,
+    resolve_config_path,
+)
 from plugins.memory.honcho.session_peers import sanitize_peer_id
 from hermes_cli.config import cfg_get
 from utils import read_json_or_empty
@@ -843,8 +851,14 @@ def _setup_wizard(args) -> None:
 
     # --- 1. Cloud or local? ---
     print("  Deployment:\n    cloud -- Honcho cloud (api.honcho.dev)\n    local -- self-hosted Honcho server")
-    current_url = cfg.get("baseUrl") or cfg.get("base_url") or ""
-    current_deploy = "local" if any(h in current_url for h in ("localhost", "127.0.0.1", "::1")) else "cloud"
+    current_url = (
+        hermes_host.get("baseUrl")
+        or hermes_host.get("base_url")
+        or cfg.get("baseUrl")
+        or cfg.get("base_url")
+        or ""
+    )
+    current_deploy = "local" if _is_local_base_url(current_url) else "cloud"
     is_local = _prompt("Cloud or local?", default=current_deploy).lower() in {"local", "l"}
     cfg.pop("base_url", None)  # legacy snake_case key
     if is_local:
@@ -957,20 +971,38 @@ def cmd_status(args) -> None:
     cfg = _read_config()
     active_path = _config_path()
     write_path = _local_config_path()
-    from plugins.memory.honcho.client import HonchoClientConfig, get_honcho_client
+    from plugins.memory.honcho.client import (
+        HonchoClientConfig,
+        get_honcho_client,
+        resolve_effective_api_key,
+        resolve_effective_base_url,
+    )
     not_found = f"  No Honcho config found at {active_path}\n  Run 'hermes honcho setup' to configure.\n"
     try:
         hcfg = HonchoClientConfig.from_global_config(host=_host_key())
     except Exception as e:
         return print(not_found if not cfg else f"  Config error: {e}\n")
-    if not cfg and not (hcfg.api_key or hcfg.base_url):  # file missing and no env-var fallback either
+
+    honcho_cfg: dict = {}
+    try:
+        from hermes_cli.config import load_config_readonly
+        loaded_yaml = load_config_readonly()
+        if isinstance(loaded_yaml, dict) and isinstance(loaded_yaml.get("honcho"), dict):
+            honcho_cfg = loaded_yaml["honcho"]
+    except Exception:
+        pass
+    effective_url = resolve_effective_base_url(hcfg, honcho_cfg=honcho_cfg)
+
+    if not cfg and not (hcfg.api_key or hcfg.base_url or effective_url):  # file missing and no env/yaml fallback either
         return print(not_found)
 
     # The OAuth access token is also stored under apiKey, so the auth line
     # distinguishes a refreshable grant from a static key explicitly.
     from plugins.memory.honcho.oauth import OAuthCredential
-    raw = getattr(hcfg, "raw", None) or {}
-    cred = OAuthCredential.from_host_block(raw.get("hosts", {}).get(hcfg.host) or {})
+    raw_attr = getattr(hcfg, "raw", None)
+    raw = raw_attr if isinstance(raw_attr, dict) else {}
+    host = getattr(hcfg, "host", HOST) or HOST
+    cred = OAuthCredential.from_host_block(_host_block(raw, host))
     profile = _active_profile_name()
 
     if cred is not None:
@@ -979,7 +1011,23 @@ def cmd_status(args) -> None:
         token_state = f"valid {remaining // 60}m" if remaining > 0 else "expired — refreshes on next use"
         auth = f"OAuth ({cred.client_id}, token {token_state})"
     else:
-        auth = f"API key ({_mask(hcfg.api_key or '')})"
+        effective_key, source = resolve_effective_api_key(hcfg, effective_url, honcho_cfg=honcho_cfg)
+        if source == "local_placeholder":
+            auth = (
+                "local placeholder (non-JWT env key skipped)"
+                if getattr(hcfg, "api_key", None)
+                else "local placeholder (no API key sent)"
+            )
+        elif source == "env_jwt":
+            auth = f"JWT via env/Vaultwarden ({_mask(effective_key or '')})"
+        elif source == "env_opt_in":
+            auth = f"API key via env opt-in ({_mask(effective_key or '')})"
+        elif source == "honcho_json":
+            auth = f"API key via honcho.json ({_mask(effective_key or '')})"
+        elif source == "env":
+            auth = f"API key via env ({_mask(effective_key or '')})"
+        else:
+            auth = f"API key ({_mask('')})"
     print(f"\nHoncho status{f' [{hcfg.host}]' if profile != 'default' else ''}\n" + RULE
           + (f"\n  Profile:        {profile}" if profile != "default" else ""))
     print(f"  Host:           {hcfg.host}\n  Enabled:        {hcfg.enabled}\n  Auth:           {auth}\n"
@@ -1005,7 +1053,7 @@ def cmd_status(args) -> None:
   Observation:    user(me={hcfg.user_observe_me},others={hcfg.user_observe_others}) ai(me={hcfg.ai_observe_me},others={hcfg.ai_observe_others})
   Write freq:     {hcfg.write_frequency}""")
 
-    if not (hcfg.enabled and (hcfg.api_key or hcfg.base_url)):
+    if not (hcfg.enabled and (hcfg.api_key or hcfg.base_url or effective_url)):
         return print(f"\n  Not connected ({'disabled' if not hcfg.enabled else 'no API key or base URL'})\n")
     print("\n  Connection... ", end="", flush=True)
     try:
@@ -1017,6 +1065,8 @@ def cmd_status(args) -> None:
 
 def _show_peer_cards(hcfg, client) -> None:
     """Fetch and display peer cards for the active profile."""
+    from plugins.memory.honcho.session import HonchoAuthError
+
     try:
         mgr, session_key = _session_manager(hcfg, client)
         card = mgr.get_peer_card(session_key)
@@ -1028,6 +1078,8 @@ def _show_peer_cards(hcfg, client) -> None:
         if ai_text:
             print(f"\n  AI peer representation:\n    {ai_text[:200] + ('...' if len(ai_text) > 200 else '')}")
         print("" if card or ai_text else "\n  No peer data yet (accumulates after first conversation)\n")
+    except HonchoAuthError:
+        raise
     except Exception as e:
         print(f"\n  Peer data unavailable: {e}\n")
 
