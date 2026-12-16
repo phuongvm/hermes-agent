@@ -1339,21 +1339,27 @@ def _mount_hosted_plugin_api(app, plugin: dict, api_file_name: str) -> None:
     note_api_mounted(name, plugin["_dir"])  # sent with each request: the host reloads an updated API
 
     async def forward(request: Request, path: str = "") -> Response:
-        # Resolve the plugin again in the REQUESTING profile (the route is mounted once, from the
-        # launch profile): gated by its own plugins.enabled, served by its own host. The copy is
-        # still the launch profile's (discovery scans only the launch home and the root).
-        target = await run_in_threadpool(_hosted_plugin_for_request, name)
-        if target is None:
-            return JSONResponse({"detail": f"plugin {name!r} is not enabled in this profile"}, status_code=404)
-        host, dashboard_dir, api_file = target
-        from hermes_cli.web_server_plugin_profiles import run_hosted_request
-        query, headers = request.url.query, [(k, v) for k, v in request.headers.items() if k.lower() != "host"]
-        body = await request.body()
-        from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
-        authenticated = admitted_for_sensitive_route(request)
-        return await run_hosted_request(host.home, name, lambda timeout: host.asgi_request(
-            name, dashboard_dir, api_file, request.method, "/" + path, query, headers, body,
-            timeout=timeout, authenticated=authenticated, revision=mounted_api_revision(name)))
+        from hermes_cli.web_server_plugin_profiles import plugin_host_error_response, run_hosted_request
+        try:
+            # Resolve the plugin again in the REQUESTING profile (the route is mounted once, from the
+            # launch profile): gated by its own plugins.enabled, served by its own host. The copy is
+            # still the launch profile's (discovery scans only the launch home and the root).
+            target = await run_in_threadpool(_hosted_plugin_for_request, name)
+            if target is None:
+                return JSONResponse({"detail": f"plugin {name!r} is not enabled in this profile"}, status_code=404)
+            host, dashboard_dir, api_file = target
+            query, headers = request.url.query, [(k, v) for k, v in request.headers.items() if k.lower() != "host"]
+            body = await request.body()
+            from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
+            authenticated = admitted_for_sensitive_route(request)
+            return await run_hosted_request(host.home, name, lambda timeout: host.asgi_request(
+                name, dashboard_dir, api_file, request.method, "/" + path, query, headers, body,
+                timeout=timeout, authenticated=authenticated, revision=mounted_api_revision(name)))
+        except HTTPException:
+            raise
+        except Exception as exc:  # health: allow BLE001 -- log traceback to Hermes logger and answer structured 502
+            _log.exception("Plugin %s: hosted dashboard plugin forward failed on /%s", name, path)
+            return plugin_host_error_response(name, exc)
 
     app.add_api_route(f"/api/plugins/{name}/{{path:path}}", forward, include_in_schema=False,
                       methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],

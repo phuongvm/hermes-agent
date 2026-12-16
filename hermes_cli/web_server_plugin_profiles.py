@@ -258,10 +258,24 @@ def _hosted_executor(home: Path) -> ThreadPoolExecutor:
         return executor
 
 
+def plugin_host_error_response(name: str, exc: Exception) -> JSONResponse:
+    """Structured HTTP 502 payload for a failed plugin-host dispatch."""
+    error_type = type(exc).__name__
+    return JSONResponse(
+        {
+            "error": "plugin_host_error",
+            "plugin": name,
+            "error_type": error_type,
+            "detail": f"plugin {name!r} could not run in its plugin host ({error_type})",
+        },
+        status_code=502,
+    )
+
+
 async def run_hosted_request(home: Path, name: str, call: Callable[[float], dict[str, Any]]) -> Response:
     """Run ``call(timeout)``, one plugin host ``asgi`` round trip for plugin ``name`` of the profile at
-    ``home``, on that profile's own threads in this request's context; its answer, or 504 after
-    :data:`HOSTED_REQUEST_TIMEOUT_SECS`. Other failures propagate."""
+    ``home``, on that profile's own threads in this request's context; its answer, 504 after
+    :data:`HOSTED_REQUEST_TIMEOUT_SECS`, or structured 502 with logged traceback on host failure."""
     timeout = HOSTED_REQUEST_TIMEOUT_SECS
     deadline, context = time.monotonic() + timeout, contextvars.copy_context()
     job = asyncio.get_running_loop().run_in_executor(
@@ -271,6 +285,9 @@ async def run_hosted_request(home: Path, name: str, call: Callable[[float], dict
     except TimeoutError:
         _log.warning("Plugin %s: its plugin host did not answer within %gs", name, timeout)
         return JSONResponse({"detail": f"plugin {name!r} did not answer within {timeout:g}s"}, status_code=504)
+    except Exception as exc:  # health: allow BLE001 -- the host runs third-party code; log traceback and wrap 502
+        _log.exception("Plugin %s (profile home %s): plugin host request failed", name, home)
+        return plugin_host_error_response(name, exc)
 
 
 async def forward_secondary_plugin_request(request, name: str) -> Optional[Response]:
@@ -305,9 +322,8 @@ async def forward_secondary_plugin_request(request, name: str) -> Optional[Respo
     try:
         return await run_hosted_request(home, name, call)
     except Exception as exc:  # health: allow BLE001 -- the host runs third-party code; any failure is this request's 502
-        _log.warning("Plugin %s: its profile's plugin host could not serve %s: %s", name, path, exc)
-        return JSONResponse({"detail": f"plugin {name!r} could not run in this profile's plugin host"},
-                            status_code=502)
+        _log.exception("Plugin %s: its profile's plugin host could not serve %s", name, path)
+        return plugin_host_error_response(name, exc)
 
 
 async def refuse_secondary_plugin_socket(scope, receive, send, name: str) -> bool:

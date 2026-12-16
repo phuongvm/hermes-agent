@@ -238,11 +238,13 @@ def _load_sibling_file(name: str):
     spec = importlib.util.spec_from_file_location(f"plugin_adapter_buzz_{name}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
 _nostr_auth = _load_sibling("nostr_auth")
+_ws_reconnect_mod = _load_sibling("ws_reconnect")
 
 # bech32 (BIP-173) npub <-> hex so mention detection and allow-lists accept either form.
 from gateway.authz_mixin import (
@@ -617,6 +619,60 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         self._profile_name_cache: dict[str, tuple[float, str]] = {}
         # inbound event_id -> thread root (None when top-level), so send() joins the user's thread instead of nesting.
         self._thread_roots: OrderedDict[str, Optional[str]] = OrderedDict()
+        self._ws_reconnect = _ws_reconnect_mod.WsReconnectTracker()
+
+    def _get_ws_reconnect(self):
+        tracker = getattr(self, "_ws_reconnect", None)
+        if tracker is None:
+            tracker = _ws_reconnect_mod.WsReconnectTracker()
+            self._ws_reconnect = tracker
+        return tracker
+
+    @property
+    def DEGRADED_STATUS_CODE(self) -> Optional[str]:
+        tracker = self._get_ws_reconnect()
+        if tracker.is_reconnecting:
+            return tracker.last_disconnect_code
+        return getattr(self, "_outbound_degraded_code", None) or BasePlatformAdapter.DEGRADED_STATUS_CODE
+
+    @property
+    def DEGRADED_STATUS_MESSAGE(self) -> str:
+        tracker = self._get_ws_reconnect()
+        if tracker.is_reconnecting and tracker.last_disconnect_reason:
+            return tracker.last_disconnect_reason
+        return getattr(self, "_outbound_degraded_message", None) or BasePlatformAdapter.DEGRADED_STATUS_MESSAGE
+
+    def _mark_connected(self, *, listener_base: Optional[str] = None) -> None:
+        self._running = True
+        self._fatal_error_code = self._fatal_error_message = None
+        self._fatal_error_retryable = True
+        if self.send_path_degraded:
+            self._mark_degraded()
+            return
+        tracker = self._get_ws_reconnect()
+        self._write_runtime_status_safe(
+            "connected",
+            platform_state="connected",
+            error_code=None,
+            error_message=None,
+            retrying_since=None,
+            listener_base=listener_base or getattr(self, "_bound_listener_base", None),
+            platform_metrics=tracker.snapshot_metrics(),
+        )
+
+    def _mark_degraded(self) -> None:
+        if self.has_fatal_error:
+            return
+        tracker = self._get_ws_reconnect()
+        status_kwargs: dict[str, Any] = {
+            "platform_state": "retrying",
+            "error_code": self.DEGRADED_STATUS_CODE,
+            "error_message": self.DEGRADED_STATUS_MESSAGE,
+            "platform_metrics": tracker.snapshot_metrics(),
+        }
+        if tracker.retrying_since is not None:
+            status_kwargs["retrying_since"] = tracker.retrying_since
+        self._write_runtime_status_safe("connected_degraded", **status_kwargs)
 
     @property
     def name(self) -> str:
@@ -1194,7 +1250,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 await websocket.send(json.dumps(["REQ", _WS_KEEPALIVE_SUB_ID, {"kinds": [0], "limit": 0}], separators=(",", ":")))
                 await asyncio.sleep(0.5)
                 await websocket.send(json.dumps(["CLOSE", _WS_KEEPALIVE_SUB_ID], separators=(",", ":")))
-            except (asyncio.CancelledError, ConnectionClosed):
+            except (TimeoutError, asyncio.CancelledError, ConnectionClosed, OSError):
                 raise
             except Exception as e:
                 logger.debug("Buzz: application keepalive frame failed: %s", e)
@@ -1202,8 +1258,10 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
     async def _websocket_loop(self) -> None:
         """Persistent authenticated subscription with bounded reconnect backoff; `since` filters resume on reconnect."""
         import websockets
-        backoff = 1.0
+        tracker = self._get_ws_reconnect()
+        ever_connected = False
         reconnecting = False
+        startup_attempt = 0
         while True:
             try:
                 async with websockets.connect(
@@ -1215,11 +1273,29 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                     subscriptions = await self._subscribe_websocket(websocket)
                     if self._ws_ready is not None:
                         self._ws_ready.set()
-                    if reconnecting:
+                    if not ever_connected:
+                        ever_connected = True
+                        startup_attempt = 0
+                        tracker.record_connected()
+                    elif reconnecting:
                         # connect() published "connected" once; a recovered socket has to say so again.
                         reconnecting = False
-                        self._mark_connected()
-                    backoff = 1.0
+                        recovery = tracker.record_connected()
+                        if not self.has_fatal_error:
+                            self._mark_connected()
+                        if recovery is not None:
+                            rec_log = (
+                                logger.warning
+                                if (recovery.attempts >= 2 or recovery.downtime_s >= 5.0)
+                                else logger.info
+                            )
+                            rec_log(
+                                "Buzz: WebSocket reconnected after %d attempt(s) in %.2fs (ws_reconnect_recovered, last_error_code=%s, last_error=%s)",
+                                recovery.attempts,
+                                recovery.downtime_s,
+                                recovery.last_error_code,
+                                recovery.last_error,
+                            )
                     # Whichever side notices the dead socket first ends the connection: the read loop's idle
                     # bound, or a discovery send() raising ConnectionClosed while the read is still parked.
                     tasks = {
@@ -1238,13 +1314,34 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                if not ever_connected:
+                    startup_attempt += 1
+                    err_code = _ws_reconnect_mod.classify_ws_disconnect(e)
+                    err_reason = _ws_reconnect_mod.sanitize_ws_error(e)
+                    delay = _ws_reconnect_mod.compute_backoff_delay(startup_attempt)
+                    logger.warning(
+                        "Buzz: WebSocket initial connect failed (%s, attempt %d); retrying in %.2fs: %s",
+                        err_code,
+                        startup_attempt,
+                        delay,
+                        err_reason,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
                 # The health map only ever saw "connected"; say "retrying" until the socket is back (#112049).
-                if not reconnecting:
-                    reconnecting = True
+                report = tracker.record_disconnect(e)
+                reconnecting = True
+                if not self.has_fatal_error:
                     self._mark_degraded()
-                logger.warning("Buzz: WebSocket disconnected; retrying in %.1fs: %s", backoff, e)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 30.0)
+                delay = tracker.next_backoff_delay()
+                logger.warning(
+                    "Buzz: WebSocket disconnected (%s, attempt %d); retrying in %.2fs: %s",
+                    report.error_code,
+                    report.attempt,
+                    delay,
+                    report.error_message,
+                )
+                await asyncio.sleep(delay)
 
     async def _ws_read_loop(self, websocket, subscriptions: dict[str, Optional[str]]) -> None:
         """Read frames until the relay closes; a close or an idle read raises ConnectionError to reconnect."""
@@ -1920,6 +2017,10 @@ _YAML_BRIDGE = (  # (extra key, env var, kind) for apply_yaml_bridge
     ("relay_url", "BUZZ_RELAY_URL", "str"), ("cli_path", "BUZZ_CLI_PATH", "str"),
     ("home_channel", "BUZZ_HOME_CHANNEL", "str"), ("transport", "BUZZ_TRANSPORT", "str"),
     ("poll_interval", "BUZZ_POLL_INTERVAL", "str"),
+    ("ws_open_timeout", "BUZZ_WS_OPEN_TIMEOUT", "str"),
+    ("ws_ping_interval", "BUZZ_WS_PING_INTERVAL", "str"),
+    ("ws_ping_timeout", "BUZZ_WS_PING_TIMEOUT", "str"),
+    ("ws_app_keepalive_interval", "BUZZ_WS_APP_KEEPALIVE_INTERVAL", "str"),
     ("channels", "BUZZ_CHANNELS", "csv"), ("allowed_users", "BUZZ_ALLOWED_USERS", "csv"),
     ("reaction_only_users", "BUZZ_REACTION_ONLY_USERS", "csv"), ("allow_all_users", "BUZZ_ALLOW_ALL_USERS", "lower"),
     ("require_mention", "BUZZ_REQUIRE_MENTION", "lower"), ("reply_in_thread", "BUZZ_REPLY_IN_THREAD", "lower"),

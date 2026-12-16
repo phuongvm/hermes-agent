@@ -1007,3 +1007,615 @@ async def test_websocket_app_keepalive_closed_frame_ignored():
     await adapter._handle_ws_message(None, subscriptions, ["EOSE", _buzz_mod._WS_KEEPALIVE_SUB_ID])
 
 
+# ── WS-4b: ws_reconnect deep module, observability, jitter & 4 audit fixes ─
+
+
+def _load_ws_reconnect():
+    ws_path = _Path(_buzz_mod.__file__).with_name("ws_reconnect.py")
+    assert ws_path.is_file(), f"missing sibling module {ws_path}"
+    spec = _ilu.spec_from_file_location("plugin_adapter_buzz_ws_reconnect_test", ws_path)
+    assert spec is not None and spec.loader is not None
+    mod = _ilu.module_from_spec(spec)
+    import sys as _sys
+
+    _sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_invalid_status(code: int):
+    from websockets.datastructures import Headers
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response
+
+    phrases = {401: "Unauthorized", 403: "Forbidden", 429: "Too Many Requests", 502: "Bad Gateway", 503: "Service Unavailable"}
+    return InvalidStatus(Response(code, phrases.get(code, "Error"), Headers()))
+
+
+def test_classify_ws_disconnect_taxonomy_and_tight_auth_guard():
+    from gateway.status_report.public import public_platform_entry
+    from websockets.exceptions import ConnectionClosedError
+
+    ws_reconnect = _load_ws_reconnect()
+    classify = ws_reconnect.classify_ws_disconnect
+
+    class _LegacyInvalidStatus(Exception):
+        def __init__(self, status_code: int):
+            super().__init__(f"status {status_code}")
+            self.status_code = status_code
+
+    cases = [
+        (_make_invalid_status(502), "ws_handshake_http_5xx"),
+        (_make_invalid_status(503), "ws_handshake_http_5xx"),
+        (_LegacyInvalidStatus(504), "ws_handshake_http_5xx"),
+        (RuntimeError("server rejected WebSocket connection: HTTP 502"), "ws_handshake_http_5xx"),
+        (_make_invalid_status(429), "ws_handshake_http_4xx"),
+        (_LegacyInvalidStatus(400), "ws_handshake_http_4xx"),
+        (_make_invalid_status(401), "ws_auth_failed"),
+        (_make_invalid_status(403), "ws_auth_failed"),
+        (ConnectionError("Buzz relay did not send a NIP-42 AUTH challenge"), "ws_auth_failed"),
+        (ConnectionError("Buzz WebSocket AUTH rejected: blocked"), "ws_auth_failed"),
+        (ConnectionError("Buzz WebSocket AUTH failed: authentication failed"), "ws_auth_failed"),
+        # Audit Fix (d): idle watchdog and relay CLOSED ConnectionErrors MUST NOT classify as ws_auth_failed
+        (
+            ConnectionError("no WebSocket frame for 300s and keepalive probe failed; connection went silent"),
+            "ws_idle_timeout",
+        ),
+        (ConnectionError("relay closed the WebSocket"), "ws_relay_closed"),
+        (ConnectionError("subscription closed"), "ws_relay_closed"),
+        (ConnectionError("error: server shutting down"), "ws_relay_closed"),
+        (TimeoutError(), "ws_handshake_timeout"),
+        (RuntimeError("opening handshake timed out"), "ws_handshake_timeout"),
+        (ConnectionClosedError(None, None), "ws_connection_closed"),
+        (RuntimeError("no close frame received or sent"), "ws_connection_closed"),
+        (ConnectionRefusedError("Connection refused"), "ws_network_error"),
+        (OSError(101, "Network is unreachable"), "ws_network_error"),
+        (ValueError("unexpected frame state"), "ws_disconnect"),
+    ]
+
+    seen_codes = set()
+    for exc, expected in cases:
+        code = classify(exc)
+        assert code == expected, f"{exc!r} classified as {code!r}, expected {expected!r}"
+        seen_codes.add(code)
+        projected = public_platform_entry({"state": "retrying", "error_code": code})
+        assert projected.get("error_code") == code, f"public_platform_entry rejected {code!r}"
+
+    assert seen_codes == {
+        "ws_handshake_http_5xx",
+        "ws_handshake_http_4xx",
+        "ws_auth_failed",
+        "ws_idle_timeout",
+        "ws_handshake_timeout",
+        "ws_relay_closed",
+        "ws_connection_closed",
+        "ws_network_error",
+        "ws_disconnect",
+    }
+
+
+def test_sanitize_ws_error_redacts_secrets_strips_controls_and_bounds_length():
+    ws_reconnect = _load_ws_reconnect()
+    sanitize = ws_reconnect.sanitize_ws_error
+
+    assert sanitize(TimeoutError()) == "TimeoutError"
+
+    raw = (
+        "failed\r\n\tconnecting to wss://user:supersecret@buzz.ptdev.vip/ws?token=abc123&sig=xyz "
+        "with key nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5 "
+        "and hex " + ("ab" * 32) + " " + ("x" * 300)
+    )
+    cleaned = sanitize(RuntimeError(raw))
+    assert len(cleaned) <= 240
+    assert cleaned.endswith("...")
+    assert "\n" not in cleaned and "\r" not in cleaned and "\t" not in cleaned
+    assert "supersecret" not in cleaned
+    assert "abc123" not in cleaned
+    assert "nsec1vl029" not in cleaned
+    assert ("ab" * 32) not in cleaned
+
+
+def test_compute_backoff_delay_bounded_jitter_invariants():
+    ws_reconnect = _load_ws_reconnect()
+    compute = ws_reconnect.compute_backoff_delay
+
+    assert compute(1, rng=lambda: 0.0) == pytest.approx(0.75)
+    assert compute(1, rng=lambda: 0.5) == pytest.approx(1.0)
+    assert compute(1, rng=lambda: 1.0) == pytest.approx(1.25)
+
+    for attempt in range(1, 9):
+        base = min(1.0 * (2 ** (attempt - 1)), 30.0)
+        low_bound = 0.75 * base
+        high_bound = min(1.25 * base, 30.0)
+        for sample in (-0.5, 0.0, 0.25, 0.5, 0.75, 1.0, 1.5):
+            delay = compute(attempt, rng=lambda s=sample: s)
+            assert low_bound <= delay <= high_bound
+            assert delay <= 30.0
+
+
+def test_ws_reconnect_tracker_metrics_retrying_since_and_min_stable_dwell():
+    from datetime import UTC, datetime
+
+    ws_reconnect = _load_ws_reconnect()
+    tracker = ws_reconnect.WsReconnectTracker(min_stable_s=15.0)
+
+    t0 = datetime(2026, 12, 16, 0, 0, 0, tzinfo=UTC)
+    assert tracker.ever_connected is False
+    # Initial startup connect (even after pre-connect failures) is a no-op for recovery report
+    tracker.record_disconnect(_make_invalid_status(502), now_mono=99.0, now_utc=t0)
+    assert tracker.record_connected(now_mono=100.0, now_utc=t0) is None
+    assert tracker.ever_connected is True
+    assert tracker.snapshot_metrics()["reconnect_count"] == 0
+    assert tracker.snapshot_metrics()["consecutive_failures"] == 0
+
+    # Outage 1: abrupt drop + 2x HTTP 502
+    d1 = tracker.record_disconnect(
+        RuntimeError("no close frame received or sent"),
+        now_mono=120.0,
+        now_utc=datetime(2026, 12, 16, 0, 0, 20, tzinfo=UTC),
+    )
+    assert (d1.error_code, d1.attempt) == ("ws_connection_closed", 1)
+    first_retrying_since = d1.retrying_since
+    assert first_retrying_since is not None
+
+    d2 = tracker.record_disconnect(
+        _make_invalid_status(502),
+        now_mono=121.0,
+        now_utc=datetime(2026, 12, 16, 0, 0, 21, tzinfo=UTC),
+    )
+    d3 = tracker.record_disconnect(
+        _make_invalid_status(502),
+        now_mono=123.0,
+        now_utc=datetime(2026, 12, 16, 0, 0, 23, tzinfo=UTC),
+    )
+    assert (d2.error_code, d2.attempt, d2.retrying_since) == ("ws_handshake_http_5xx", 2, first_retrying_since)
+    assert (d3.error_code, d3.attempt, d3.retrying_since) == ("ws_handshake_http_5xx", 3, first_retrying_since)
+    assert tracker.snapshot_metrics()["consecutive_failures"] == 3
+
+    # Recovery 1 at mono=127.25
+    rec1 = tracker.record_connected(
+        now_mono=127.25,
+        now_utc=datetime(2026, 12, 16, 0, 0, 27, tzinfo=UTC),
+    )
+    assert rec1 is not None
+    assert rec1.attempts == 3
+    assert rec1.downtime_s == pytest.approx(7.25)
+    assert rec1.last_error_code == "ws_handshake_http_5xx"
+    assert tracker.retrying_since is None
+    snap1 = tracker.snapshot_metrics()
+    assert snap1["reconnect_count"] == 1
+    assert snap1["consecutive_failures"] == 0
+    assert snap1["last_disconnect_code"] == "ws_handshake_http_5xx"
+    assert snap1["last_downtime_s"] == pytest.approx(7.25)
+
+    # Audit Fix (a): rapid post-auth drop after only 4.0s (< min_stable_s=15.0) MUST NOT reset backoff
+    d_flap = tracker.record_disconnect(
+        RuntimeError("no close frame received or sent"),
+        now_mono=131.25,
+        now_utc=datetime(2026, 12, 16, 0, 0, 31, tzinfo=UTC),
+    )
+    assert d_flap.attempt == 4
+    assert tracker.next_backoff_delay(rng=lambda: 0.5) == pytest.approx(8.0)
+
+    rec2 = tracker.record_connected(
+        now_mono=139.25,
+        now_utc=datetime(2026, 12, 16, 0, 0, 39, tzinfo=UTC),
+    )
+    assert rec2 is not None and rec2.attempts == 4
+
+    # Dwell >= 15.0s (mono=160.0 -> 20.75s stable) resets backoff to attempt 1
+    d_fresh = tracker.record_disconnect(
+        RuntimeError("no close frame received or sent"),
+        now_mono=160.0,
+        now_utc=datetime(2026, 12, 16, 0, 1, 0, tzinfo=UTC),
+    )
+    assert d_fresh.attempt == 1
+    assert tracker.next_backoff_delay(rng=lambda: 0.5) == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_websocket_loop_http_502_burst_degraded_status_metrics_recovery_warning_and_since_resume(
+    monkeypatch, caplog
+):
+    import logging
+    import websockets as _ws_mod
+    from websockets.exceptions import ConnectionClosedError
+
+    adapter = _make_adapter()
+    adapter._channel_state = {CHANNEL: {"chat_type": "group", "last_ts": 1_700_000_500, "seen": {}}}
+    caplog.set_level(logging.INFO)
+
+    status_updates = []
+    monkeypatch.setattr(
+        adapter,
+        "_write_runtime_status_safe",
+        lambda context, **kw: status_updates.append((context, kw)),
+    )
+
+    sleeps = []
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(delay):
+        if delay >= 10.0:
+            await asyncio.Event().wait()
+            return
+        sleeps.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    reconnected = asyncio.Event()
+    connect_calls = 0
+    subscribed_filters = []
+
+    def fake_connect(*args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        call_no = connect_calls
+        if call_no == 1:
+            async def drop_after_connect():
+                raise ConnectionClosedError(None, None)
+
+            ws = _ScriptedWebSocket(drop_after_connect)
+            orig_send = ws.send
+
+            async def capture_send(raw):
+                msg = json.loads(raw)
+                if isinstance(msg, list) and msg and msg[0] == "REQ" and msg[1].startswith("hermes-buzz-"):
+                    subscribed_filters.append((call_no, msg[2]))
+                await orig_send(raw)
+
+            ws.send = capture_send
+            return ws
+        if call_no in (2, 3):
+            class _RejectCtx:
+                async def __aenter__(self):
+                    raise _make_invalid_status(502)
+
+                async def __aexit__(self, *exc_info):
+                    return False
+
+            return _RejectCtx()
+
+        async def park_connected():
+            reconnected.set()
+            await asyncio.Event().wait()
+
+        ws = _ScriptedWebSocket(park_connected)
+        orig_send = ws.send
+
+        async def capture_send_recovered(raw):
+            msg = json.loads(raw)
+            if isinstance(msg, list) and msg and msg[0] == "REQ" and msg[1].startswith("hermes-buzz-"):
+                subscribed_filters.append((call_no, msg[2]))
+            await orig_send(raw)
+
+        ws.send = capture_send_recovered
+        return ws
+
+    monkeypatch.setattr(_ws_mod, "connect", fake_connect)
+
+    task = asyncio.create_task(adapter._websocket_loop())
+    try:
+        await asyncio.wait_for(reconnected.wait(), 5.0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    retrying_updates = [kw for ctx, kw in status_updates if kw.get("platform_state") == "retrying"]
+    connected_updates = [kw for ctx, kw in status_updates if kw.get("platform_state") == "connected"]
+    assert len(retrying_updates) == 3
+    assert [u["error_code"] for u in retrying_updates] == [
+        "ws_connection_closed",
+        "ws_handshake_http_5xx",
+        "ws_handshake_http_5xx",
+    ]
+    assert retrying_updates[0]["retrying_since"] is not None
+    assert retrying_updates[1]["retrying_since"] == retrying_updates[0]["retrying_since"]
+    assert retrying_updates[2]["retrying_since"] == retrying_updates[0]["retrying_since"]
+    assert [u["platform_metrics"]["consecutive_failures"] for u in retrying_updates] == [1, 2, 3]
+
+    assert len(connected_updates) == 1
+    recovered = connected_updates[0]
+    assert recovered["error_code"] is None
+    assert recovered["error_message"] is None
+    assert recovered["retrying_since"] is None
+    assert recovered["platform_metrics"]["reconnect_count"] == 1
+    assert recovered["platform_metrics"]["consecutive_failures"] == 0
+    assert recovered["platform_metrics"]["last_disconnect_code"] == "ws_handshake_http_5xx"
+
+    # Durable since cursor preserved across HTTP 502 burst
+    channel_reqs = [flt for _, flt in subscribed_filters if flt.get("#h") == [CHANNEL]]
+    assert len(channel_reqs) == 2
+    assert channel_reqs[0]["since"] == 1_700_000_499
+    assert channel_reqs[1]["since"] == 1_700_000_499
+
+    # Multi-attempt recovery (attempts=3 >= 2) MUST emit WARNING
+    recovery_warnings = [
+        r for r in caplog.records if r.levelno == logging.WARNING and "WebSocket reconnected after 3 attempt(s)" in r.message
+    ]
+    assert len(recovery_warnings) == 1
+    assert "ws_reconnect_recovered" in recovery_warnings[0].message
+    assert "last_error_code=ws_handshake_http_5xx" in recovery_warnings[0].message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("simulated_downtime_s", "expected_level_name"),
+    [
+        (1.7, "INFO"),
+        (6.2, "WARNING"),
+    ],
+)
+async def test_websocket_loop_single_attempt_fast_recovery_logs_info_while_slow_single_attempt_logs_warning(
+    monkeypatch, caplog, simulated_downtime_s, expected_level_name
+):
+    import logging
+    import websockets as _ws_mod
+    from websockets.exceptions import ConnectionClosedError
+
+    adapter = _make_adapter()
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(adapter, "_write_runtime_status_safe", lambda *a, **kw: None)
+
+    fake_mono = [500.0]
+    adapter._ws_reconnect = _buzz_mod._ws_reconnect_mod.WsReconnectTracker(
+        clock=lambda: fake_mono[0]
+    )
+
+    real_sleep = asyncio.sleep
+
+    async def advancing_sleep(delay):
+        if delay >= 10.0:
+            await asyncio.Event().wait()
+            return
+        fake_mono[0] += simulated_downtime_s
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", advancing_sleep)
+
+    reconnected = asyncio.Event()
+    calls = 0
+
+    def fake_connect(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            async def drop_once():
+                fake_mono[0] += 20.0
+                raise ConnectionClosedError(None, None)
+
+            return _ScriptedWebSocket(drop_once)
+
+        async def stay_up():
+            reconnected.set()
+            await asyncio.Event().wait()
+
+        return _ScriptedWebSocket(stay_up)
+
+    monkeypatch.setattr(_ws_mod, "connect", fake_connect)
+
+    task = asyncio.create_task(adapter._websocket_loop())
+    try:
+        await asyncio.wait_for(reconnected.wait(), 5.0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    recovery_records = [r for r in caplog.records if "WebSocket reconnected after 1 attempt(s)" in r.message]
+    assert len(recovery_records) == 1
+    assert recovery_records[0].levelname == expected_level_name
+
+
+@pytest.mark.asyncio
+async def test_websocket_loop_initial_startup_retry_does_not_mark_degraded_or_emit_recovery_log(
+    monkeypatch, caplog
+):
+    """Audit Fix (b): A transient handshake error BEFORE the first connection ever authenticates
+    must retry cleanly without publishing premature degraded state or a false recovery log."""
+    import logging
+    import websockets as _ws_mod
+
+    adapter = _make_adapter()
+    adapter._ws_ready = asyncio.Event()
+    caplog.set_level(logging.INFO)
+
+    status_updates = []
+    monkeypatch.setattr(
+        adapter,
+        "_write_runtime_status_safe",
+        lambda context, **kw: status_updates.append((context, kw)),
+    )
+
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(delay):
+        if delay >= 10.0:
+            await asyncio.Event().wait()
+            return
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    calls = 0
+
+    def fake_connect(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            class _RejectFirst:
+                async def __aenter__(self):
+                    raise _make_invalid_status(502)
+
+                async def __aexit__(self, *exc_info):
+                    return False
+
+            return _RejectFirst()
+
+        async def park():
+            await asyncio.Event().wait()
+
+        return _ScriptedWebSocket(park)
+
+    monkeypatch.setattr(_ws_mod, "connect", fake_connect)
+
+    task = asyncio.create_task(adapter._websocket_loop())
+    try:
+        await asyncio.wait_for(adapter._ws_ready.wait(), 5.0)
+        await real_sleep(0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert calls == 2
+    assert status_updates == [], f"initial startup retry must not publish degraded/connected early: {status_updates}"
+    assert adapter._get_ws_reconnect().snapshot_metrics()["reconnect_count"] == 0
+    assert not any("WebSocket reconnected" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keepalive_exc", [BrokenPipeError("broken pipe"), TimeoutError("send timed out")])
+async def test_ws_keepalive_loop_reraises_oserror_and_timeout_error_to_tear_down_dead_socket(
+    monkeypatch, keepalive_exc
+):
+    """Audit Fix (c): _ws_keepalive_loop must re-raise OSError and asyncio.TimeoutError rather than
+    swallowing them at DEBUG."""
+    adapter = _make_adapter()
+    adapter.ws_app_keepalive_interval = 0.01
+
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(delay):
+        if delay >= 10.0:
+            await asyncio.Event().wait()
+            return
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    class _BrokenWs:
+        def __init__(self):
+            self.attempts = 0
+
+        async def send(self, _raw):
+            self.attempts += 1
+            if self.attempts > 3:
+                raise asyncio.CancelledError("keepalive swallowed fatal error instead of re-raising")
+            raise keepalive_exc
+
+    with pytest.raises(type(keepalive_exc)):
+        await adapter._ws_keepalive_loop(_BrokenWs())
+
+
+def test_ws_reconnect_does_not_clobber_outbound_rest_degraded_status_or_new_instance(monkeypatch):
+    """Audit Fix (d): object.__new__(BuzzAdapter) works without __init__, post-recovery DEGRADED_STATUS_CODE
+    does not leak stale ws_* codes, and outbound send_path_degraded status is preserved on WS recovery."""
+    bare = object.__new__(BuzzAdapter)
+    bare.platform = _buzz_mod.Platform("buzz")
+    bare._running = True
+    bare._fatal_error_code = None
+    bare._fatal_error_message = None
+    bare._fatal_error_retryable = True
+
+    updates = []
+    monkeypatch.setattr(bare, "_write_runtime_status_safe", lambda ctx, **kw: updates.append((ctx, kw)))
+
+    assert bare.DEGRADED_STATUS_CODE is None
+    tracker = bare._get_ws_reconnect()
+    tracker.record_connected(now_mono=0.0)
+    tracker.record_disconnect(_make_invalid_status(502), now_mono=20.0)
+    assert bare.DEGRADED_STATUS_CODE == "ws_handshake_http_5xx"
+
+    # Once WS reconnects, DEGRADED_STATUS_CODE must no longer attribute unrelated degradation to stale ws_*
+    tracker.record_connected(now_mono=22.0)
+    assert bare.DEGRADED_STATUS_CODE is None
+
+    # Simulate outbound REST/send path degraded while WS recovers
+    bare._outbound_degraded_code = "rest_send_failed"
+    bare._outbound_degraded_message = "outbound REST relay 503"
+    monkeypatch.setattr(type(bare), "send_path_degraded", property(lambda self: bool(getattr(self, "_outbound_degraded_code", None))))
+
+    bare._mark_connected()
+    assert len(updates) == 1
+    ctx, kw = updates[0]
+    assert ctx == "connected_degraded"
+    assert kw["platform_state"] == "retrying"
+    assert kw["error_code"] == "rest_send_failed"
+    assert kw["error_message"] == "outbound REST relay 503"
+    assert "retrying_since" not in kw
+
+
+def test_yaml_bridge_ws_tuning_keys_precedence_and_profile_scope_isolation(monkeypatch, tmp_path):
+    import os as _os
+    from agent import secret_scope as _ss
+    from gateway.platforms import _shared as _plat_shared
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    ws_env_keys = (
+        "BUZZ_WS_OPEN_TIMEOUT",
+        "BUZZ_WS_PING_INTERVAL",
+        "BUZZ_WS_PING_TIMEOUT",
+        "BUZZ_WS_APP_KEEPALIVE_INTERVAL",
+    )
+    for key in ws_env_keys:
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(_plat_shared.bridged_env_marker(key), raising=False)
+
+    launch_home = tmp_path / "launch"
+    launch_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    monkeypatch.setattr(_ss, "is_multiplex_active", lambda: False)
+
+    bridged = _buzz_mod._apply_yaml_config(
+        {},
+        {
+            "extra": {
+                "ws_open_timeout": 45,
+                "ws_ping_interval": 25,
+                "ws_ping_timeout": 75,
+                "ws_app_keepalive_interval": 40,
+            }
+        },
+    )
+    assert _os.environ["BUZZ_WS_OPEN_TIMEOUT"] == "45"
+    assert _os.environ["BUZZ_WS_PING_INTERVAL"] == "25"
+    assert _os.environ["BUZZ_WS_PING_TIMEOUT"] == "75"
+    assert _os.environ["BUZZ_WS_APP_KEEPALIVE_INTERVAL"] == "40"
+    assert bridged["ws_open_timeout"] == 45
+    assert bridged["ws_app_keepalive_interval"] == 40
+
+    # Operator .env-over-YAML precedence (#109032) + BuzzAdapter env-over-extra precedence
+    from hermes_cli import env_loader as _env_loader
+
+    monkeypatch.setattr(_env_loader, "_LOADED_DOTENV_KEYS", set(_env_loader._LOADED_DOTENV_KEYS) | {"BUZZ_WS_PING_INTERVAL"})
+    monkeypatch.setenv("BUZZ_WS_PING_INTERVAL", "19")
+    monkeypatch.delenv(_plat_shared.bridged_env_marker("BUZZ_WS_PING_INTERVAL"), raising=False)
+    _buzz_mod._apply_yaml_config({}, {"extra": {"ws_ping_interval": 55}})
+    assert _os.environ["BUZZ_WS_PING_INTERVAL"] == "19"
+    assert _make_adapter(extra={"ws_ping_interval": 55}).ws_ping_interval == 19.0
+
+    # Secondary profile scope isolation: must not mutate os.environ
+    for key in ws_env_keys:
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(_plat_shared.bridged_env_marker(key), raising=False)
+    secondary_home = tmp_path / "secondary"
+    secondary_home.mkdir()
+    monkeypatch.setattr(_ss, "is_multiplex_active", lambda: True)
+    scope_tok = _ss.set_secret_scope(_ss.build_profile_secret_scope(secondary_home, process_home=False))
+    home_tok = set_hermes_home_override(str(secondary_home))
+    try:
+        scoped_bridged = _buzz_mod._apply_yaml_config(
+            {},
+            {"extra": {"ws_open_timeout": 50, "ws_app_keepalive_interval": 35}},
+        )
+    finally:
+        reset_hermes_home_override(home_tok)
+        _ss.reset_secret_scope(scope_tok)
+    for key in ws_env_keys:
+        assert key not in _os.environ
+    assert scoped_bridged["ws_open_timeout"] == 50
+    assert scoped_bridged["ws_app_keepalive_interval"] == 35
+
