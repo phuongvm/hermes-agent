@@ -35,6 +35,7 @@ import {
   sessionsChangeNoticeForTick,
   sessionsNoticeMatchesOwner
 } from '@/store/live-sync'
+import { syncAllProfileAvatarsFromGateway } from '@/store/portal-agent-avatar-sync'
 import { $onBattery, batteryPollInterval } from '@/store/power'
 import {
   $profileScope,
@@ -1327,6 +1328,7 @@ export function useBackgroundSync({
     void refreshCurrentModel()
     void refreshHermesConfig()
     void refreshActiveProfile()
+    void syncAllProfileAvatarsFromGateway({ connectionId: activeConnectionId, profile: activeGatewayProfile })
     void refreshSessions()
 
     // A RELATIVE workspace cwd (config `terminal.cwd: .`) renders as "." in the
