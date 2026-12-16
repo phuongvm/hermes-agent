@@ -555,3 +555,218 @@ def register(ctx):
         (state / "go").write_text("go")
         manager.unload()
         manager._plugin_host().shutdown()
+
+
+TURN_PROVENANCE_HOST_PLUGIN = '''
+import json, os
+
+CAPTURED = []
+
+def register(ctx):
+    for hook in ("pre_llm_call", "pre_tool_call", "post_tool_call", "pre_verify", "pre_verify_no_edits"):
+        def _make(h):
+            def _cb(turn_provenance=None, task_id="", turn_id="", assignment_id="", **kw):
+                CAPTURED.append({
+                    "hook": h,
+                    "pid": os.getpid(),
+                    "task_id": task_id,
+                    "turn_id": turn_id,
+                    "assignment_id": assignment_id,
+                    "turn_provenance": turn_provenance,
+                })
+                return None
+            return _cb
+        ctx.register_hook(hook, _make(hook))
+
+    ctx.register_tool(
+        name="provprobe_dump",
+        toolset="provprobe",
+        schema={"name": "provprobe_dump", "description": "d", "parameters": {"type": "object", "properties": {}}},
+        handler=lambda args, **kw: json.dumps({"pid": os.getpid(), "captured": CAPTURED}),
+    )
+'''
+
+LEGACY_NARROW_HOOKS_PLUGIN = '''
+import json, os
+
+LEGACY_CALLS = []
+
+def register(ctx):
+    def on_pre_llm(session_id="", user_message=""):
+        LEGACY_CALLS.append(("pre_llm_call", session_id, user_message))
+        return None
+
+    def on_pre_tool(tool_name="", args=None):
+        LEGACY_CALLS.append(("pre_tool_call", tool_name))
+        return None
+
+    def on_post_tool(tool_name="", status=""):
+        LEGACY_CALLS.append(("post_tool_call", tool_name, status))
+        return None
+
+    def on_pre_verify(session_id="", changed_paths=None):
+        LEGACY_CALLS.append(("pre_verify", session_id, list(changed_paths or [])))
+        return None
+
+    def on_pre_verify_no_edits(session_id="", assignment_id=""):
+        LEGACY_CALLS.append(("pre_verify_no_edits", session_id, assignment_id))
+        return None
+
+    ctx.register_hook("pre_llm_call", on_pre_llm)
+    ctx.register_hook("pre_tool_call", on_pre_tool)
+    ctx.register_hook("post_tool_call", on_post_tool)
+    ctx.register_hook("pre_verify", on_pre_verify)
+    ctx.register_hook("pre_verify_no_edits", on_pre_verify_no_edits)
+
+    ctx.register_tool(
+        name="legacyprobe_dump",
+        toolset="legacyprobe",
+        schema={"name": "legacyprobe_dump", "description": "d", "parameters": {"type": "object", "properties": {}}},
+        handler=lambda args, **kw: json.dumps({"pid": os.getpid(), "calls": LEGACY_CALLS}),
+    )
+'''
+
+
+@pytest.mark.platforms("any")
+@pytest.mark.parametrize("isolation", ["host", "in_process"])
+def test_turn_provenance_round_trips_over_plugin_wire_and_legacy_narrow_hooks_ignore_it(
+    tmp_path, monkeypatch, isolation
+):
+    """Task 2.5 (B1): `turn_provenance` 17-key wire dict crosses framed JSON RPC losslessly under
+    `plugins.isolation: host` (and `in_process`) across all 5 hooks while narrow-signature legacy
+    plugins execute cleanly with zero TypeError."""
+    from types import SimpleNamespace
+    from agent.turn_context import _collect_pre_llm_call_context
+    from agent.turn_provenance import EXPECTED_WIRE_KEYS, TurnProvenance, bind_turn_provenance
+    from hermes_cli.plugins import get_pre_tool_call_directive, get_pre_verify_continue_message
+    from tools.calls import _emit_post_tool_call_hook
+    from tools.registry import registry
+
+    _home_with_plugins(
+        tmp_path,
+        monkeypatch,
+        {"provprobe": TURN_PROVENANCE_HOST_PLUGIN, "legacyprobe": LEGACY_NARROW_HOOKS_PLUGIN},
+        isolation=isolation,
+    )
+    manager = PluginManager()
+    manager.discover_and_load()
+    monkeypatch.setattr("hermes_cli.plugins._delivery_manager", lambda: manager)
+    try:
+        assert manager._plugins["provprobe"].error is None
+        assert manager._plugins["legacyprobe"].error is None
+
+        prov = TurnProvenance(
+            session_id="sess-wire-1",
+            previous_session_id="sess-wire-0",
+            turn_id="turn-wire-1",
+            task_id="task-wire-1",
+            principal_kind="peer_bridge",
+            is_bot_author=True,
+            bridge_intent="REPLY",
+            safety_mode="worktree_auto_iterate",
+            execution_posture="authorized_worktree_apply",
+            correlation_id="corr-wire-1",
+            mission_id="msn-wire-1",
+            authoritative_goal_text="Verify framed JSON wire round-trip",
+            authorized_roots=(str(tmp_path.resolve()),),
+            explicit_pinned_paths=("agent/turn_provenance.py",),
+            release_receipt_verified=False,
+            authority_active=True,
+        )
+        expected_wire = prov.to_wire_dict()
+        assert set(expected_wire.keys()) == set(EXPECTED_WIRE_KEYS)
+
+        agent = SimpleNamespace(
+            session_id="sess-wire-1",
+            model="test-model",
+            platform="cli",
+            _parent_session_id="",
+            _user_id="user-wire",
+            _persist_disabled=False,
+        )
+        with bind_turn_provenance(prov):
+            _collect_pre_llm_call_context(
+                agent,
+                effective_task_id="task-wire-1",
+                turn_id="turn-wire-1",
+                original_user_message="Apply verified fix",
+                messages=[{"role": "user", "content": "Apply verified fix"}],
+                conversation_history=None,
+            )
+            get_pre_tool_call_directive(
+                "read_file",
+                {"path": "README.md"},
+                session_id="sess-wire-1",
+                turn_id="turn-wire-1",
+                task_id="task-wire-1",
+                tool_call_id="call-wire-1",
+            )
+            _emit_post_tool_call_hook(
+                function_name="read_file",
+                function_args={"path": "README.md"},
+                result="contents",
+                session_id="sess-wire-1",
+                turn_id="turn-wire-1",
+                task_id="task-wire-1",
+                tool_call_id="call-wire-1",
+            )
+            get_pre_verify_continue_message(
+                session_id="sess-wire-1",
+                platform="cli",
+                model="test-model",
+                coding=True,
+                attempt=0,
+                final_response="Done",
+                changed_paths=["agent/turn_provenance.py"],
+                task_id="task-wire-1",
+                turn_id="turn-wire-1",
+            )
+            get_pre_verify_continue_message(
+                session_id="sess-wire-1",
+                platform="cli",
+                model="test-model",
+                coding=True,
+                attempt=0,
+                final_response="Done",
+                changed_paths=[],
+                no_edit_assignment_id="tp:turn-wire-1",
+                task_id="task-wire-1",
+                turn_id="turn-wire-1",
+            )
+
+        dumped = json.loads(registry.dispatch("provprobe_dump", {}, scope=manager.scope_key))
+        legacy = json.loads(registry.dispatch("legacyprobe_dump", {}, scope=manager.scope_key))
+
+        if isolation == "host":
+            assert dumped["pid"] != os.getpid()
+            assert legacy["pid"] == dumped["pid"]
+        else:
+            assert dumped["pid"] == os.getpid()
+
+        captured = dumped["captured"]
+        assert [c["hook"] for c in captured] == [
+            "pre_llm_call",
+            "pre_tool_call",
+            "post_tool_call",
+            "pre_verify",
+            "pre_verify_no_edits",
+        ]
+        for entry in captured:
+            assert entry["turn_provenance"] == expected_wire
+            assert entry["task_id"] == "task-wire-1"
+            assert entry["turn_id"] == "turn-wire-1"
+        assert captured[4]["assignment_id"] == "tp:turn-wire-1"
+
+        assert [row[0] for row in legacy["calls"]] == [
+            "pre_llm_call",
+            "pre_tool_call",
+            "post_tool_call",
+            "pre_verify",
+            "pre_verify_no_edits",
+        ]
+    finally:
+        registry.deregister("provprobe_dump")
+        registry.deregister("legacyprobe_dump")
+        manager.unload()
+        if isolation == "host":
+            manager._plugin_host().shutdown()

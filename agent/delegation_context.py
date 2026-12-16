@@ -165,6 +165,15 @@ def current_task_intent(actor_session_id: str, parent_session_id: str) -> TaskIn
         return record if record.goal_hash == goal_hash and active == (record, _SCOPE.get()) else None
 
 
+def active_agent_task_intent(agent: object) -> TaskIntent | None:
+    """Resolve active `TaskIntent` for an agent instance (or stand-in) without caller reflection."""
+    actor_sid = str(getattr(agent, "session_id", "") or "")
+    parent_sid = str(getattr(agent, "_parent_session_id", "") or "")
+    if not actor_sid or not parent_sid:
+        return None
+    return current_task_intent(actor_sid, parent_sid)
+
+
 @contextmanager
 def locked_task_intent_scope(record: TaskIntent, actor: str) -> Iterator[tuple[object | None, bool, bool]]:
     """Yield (active scope, fresh, closed) for accounting under the lifecycle lock.

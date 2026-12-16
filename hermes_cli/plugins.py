@@ -1395,6 +1395,7 @@ def _get_pre_tool_call_directive_details(
     tool_name: str, args: Optional[dict[str, Any]], task_id: str = "", session_id: str = "",
     tool_call_id: str = "", turn_id: str = "", api_request_id: str = "",
     middleware_trace: Optional[list[dict[str, Any]]] = None, conversation_id: str = "",
+    turn_provenance: Optional[dict[str, Any]] = None,
 ) -> _PreToolCallDirective:
     """Check ``pre_tool_call`` hooks for ``{"action": "block", "message"}`` (veto; message becomes
     the tool result) or ``{"action": "approve", "message", "rule_key"?}`` (escalate ANY tool to the
@@ -1406,11 +1407,18 @@ def _get_pre_tool_call_directive_details(
     if allowed is not None and tool_name not in allowed:
         fmt = getattr(_thread_tool_whitelist, "fmt", "Tool '{tool_name}' denied")
         return _PreToolCallDirective(action="block", message=fmt.format(tool_name=tool_name))
+    from agent.turn_provenance import get_active_turn_provenance_wire
     from hermes_cli.lifecycle import invoke_hook as invoke_lifecycle_hook
+    eff_provenance = (
+        turn_provenance
+        if turn_provenance is not None
+        else get_active_turn_provenance_wire(session_id=session_id, turn_id=turn_id)
+    )
     hook_results = invoke_lifecycle_hook(
         "pre_tool_call", tool_name=tool_name, args=args if isinstance(args, dict) else {},
         task_id=task_id, session_id=session_id, tool_call_id=tool_call_id, turn_id=turn_id,
         api_request_id=api_request_id, middleware_trace=list(middleware_trace or []), conversation_id=conversation_id,
+        turn_provenance=eff_provenance,
     )
     modified_args: Optional[dict[str, Any]] = None
     first_approve: Optional[tuple[Optional[str], Optional[str]]] = None  # (message, rule_key)
@@ -1517,15 +1525,26 @@ def _dispatch_pre_tool_call_hooks(
 def get_pre_verify_continue_message(
     *, session_id: str = "", platform: str = "", model: str = "", coding: bool = False,
     attempt: int = 0, final_response: str = "", changed_paths: Optional[list[str]] = None,
-    no_edit_assignment_id: Optional[str] = None,
+    no_edit_assignment_id: Optional[str] = None, task_id: str = "", turn_id: str = "",
+    turn_provenance: Optional[dict[str, Any]] = None,
 ) -> Optional[str]:
     """Check ``pre_verify`` hooks for ``{"action": "continue", "message"}`` (or Claude-Code Stop
     ``{"decision": "block", "reason"}``) to keep the turn going; first non-empty message wins, any
     other return lets the turn finish. ``coding``/``attempt`` let hooks scope and self-throttle."""
+    from agent.turn_provenance import get_active_turn_provenance
+    prov = get_active_turn_provenance(session_id=session_id, turn_id=turn_id) if (session_id or turn_id) else None
+    eff_task_id = task_id or (prov.task_id if prov is not None else "")
+    eff_turn_id = turn_id or (prov.turn_id if prov is not None else "")
+    eff_provenance = (
+        turn_provenance
+        if turn_provenance is not None
+        else (prov.to_wire_dict() if prov is not None else None)
+    )
     hook_results = invoke_hook(
         PRE_VERIFY_NO_EDITS if no_edit_assignment_id else "pre_verify",
         session_id=session_id, platform=platform, model=model, coding=coding,
         attempt=attempt, final_response=final_response, changed_paths=list(changed_paths or []),
+        task_id=eff_task_id, turn_id=eff_turn_id, turn_provenance=eff_provenance,
         **({"assignment_id": no_edit_assignment_id} if no_edit_assignment_id else {}),
     )
     for result in hook_results:

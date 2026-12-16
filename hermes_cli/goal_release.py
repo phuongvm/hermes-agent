@@ -188,6 +188,7 @@ class VerificationReceipt:
     proof_output_digest: str = ""
     verification_timestamp: float = 0.0
     governed_artifacts: tuple[str, ...] = ()
+    worktree_content_digest: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -228,9 +229,14 @@ class VerificationReceipt:
             "verification_timestamp",
             float(self.verification_timestamp or 0.0),
         )
+        object.__setattr__(
+            self,
+            "worktree_content_digest",
+            str(self.worktree_content_digest or ""),
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "repo_roots": list(self.repo_roots),
             "commit_shas": dict(self.commit_shas),
             "submodule_shas": dict(self.submodule_shas),
@@ -242,6 +248,9 @@ class VerificationReceipt:
             "verification_timestamp": self.verification_timestamp,
             "governed_artifacts": list(self.governed_artifacts),
         }
+        if self.worktree_content_digest:
+            out["worktree_content_digest"] = self.worktree_content_digest
+        return out
 
     @classmethod
     def from_dict(cls, data: Optional[Mapping[str, Any]]) -> Optional[VerificationReceipt]:
@@ -260,6 +269,7 @@ class VerificationReceipt:
             proof_output_digest=str(data.get("proof_output_digest") or ""),
             verification_timestamp=float(data.get("verification_timestamp") or 0.0),
             governed_artifacts=tuple(str(x) for x in (data.get("governed_artifacts") or ())),
+            worktree_content_digest=str(data.get("worktree_content_digest") or ""),
         )
 
 
@@ -489,6 +499,141 @@ def _normalize_output_digest(raw_digest_or_output: str) -> str:
     return _sha256_bytes(text.encode("utf-8"))
 
 
+def is_linked_git_worktree(repo_root: str | Path) -> bool:
+    """Return True iff `repo_root` is an isolated linked Git worktree (`git_dir != git_common_dir`)."""
+    canonical = _canonical_path(repo_root)
+    root_path = Path(canonical)
+    if not root_path.is_dir():
+        return False
+    rc_gd, out_gd, _ = _run_git(canonical, "rev-parse", "--git-dir")
+    rc_cd, out_cd, _ = _run_git(canonical, "rev-parse", "--git-common-dir")
+    if rc_gd != 0 or rc_cd != 0 or not out_gd.strip() or not out_cd.strip():
+        return False
+    try:
+        resolved_gd = (root_path / Path(out_gd.strip())).resolve()
+        resolved_cd = (root_path / Path(out_cd.strip())).resolve()
+        return resolved_gd != resolved_cd
+    except OSError:
+        return False
+
+
+def _git_hash_objects(repo_root: str, rel_paths: Sequence[str]) -> Optional[dict[str, str]]:
+    """Compute index-compatible Git blob OIDs for `rel_paths` inside `repo_root`."""
+    if not rel_paths:
+        return {}
+    result: dict[str, str] = {}
+    batch: list[str] = [p for p in rel_paths if "\n" not in p and "\r" not in p]
+    special: list[str] = [p for p in rel_paths if "\n" in p or "\r" in p]
+    if batch:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", repo_root, "hash-object", "--stdin-paths"],
+                input=("\n".join(batch) + "\n").encode("utf-8", errors="surrogateescape"),
+                capture_output=True,
+                env=noninteractive_git_env(),
+                timeout=_GIT_PROBE_TIMEOUT_S,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return None
+            lines = (proc.stdout or b"").decode("utf-8", errors="replace").splitlines()
+            if len(lines) != len(batch):
+                return None
+            for rel_p, oid in zip(batch, lines):
+                clean_oid = oid.strip()
+                if len(clean_oid) < 40:
+                    return None
+                result[rel_p] = clean_oid
+        except Exception:
+            return None
+    for rel_p in special:
+        rc, out, _ = _run_git(repo_root, "hash-object", "--", rel_p)
+        clean_oid = out.strip()
+        if rc != 0 or len(clean_oid) < 40:
+            return None
+        result[rel_p] = clean_oid
+    return result
+
+
+def compute_worktree_content_digest(
+    repo_roots: Sequence[str | Path],
+    governed_artifacts: Sequence[str | Path] = (),
+) -> str:
+    """Compute a packaging-invariant content digest across all non-ignored worktree files and artifacts.
+
+    Remains invariant across `dirty/untracked -> git add -> git commit` when zero file bytes change,
+    while changing immediately on any 1-byte file edit, added untracked file, or deleted file.
+    """
+    canonical_roots = sorted({_canonical_path(r) for r in (repo_roots or ()) if str(r).strip()})
+    canonical_artifacts = sorted(
+        {_canonical_path(a) for a in (governed_artifacts or ()) if str(a).strip()}
+    )
+    records: list[dict[str, Any]] = []
+    for root in canonical_roots:
+        root_path = Path(root)
+        if root_path.is_file():
+            records.append({"kind": "artifact_file", "path": root, "sha256": _sha256_file(root_path)})
+            continue
+        if not root_path.exists():
+            records.append({"kind": "missing_root", "path": root, "nonce": f"missing:{time.time_ns()}"})
+            continue
+
+        rc_ls, raw_ls, err_ls = _run_git_bytes(root, "ls-files", "--stage", "-z")
+        rc_st, raw_st, err_st = _run_git_bytes(
+            root, "status", "--porcelain=v2", "--untracked-files=all", "-z"
+        )
+        if rc_ls != 0 or rc_st != 0:
+            records.append(
+                {
+                    "kind": "git_error",
+                    "path": root,
+                    "error": (err_ls or err_st).strip(),
+                    "nonce": f"git_error:{time.time_ns()}",
+                }
+            )
+            continue
+
+        blob_map: dict[str, str] = {}
+        for tok in raw_ls.split(b"\0"):
+            if not tok:
+                continue
+            entry = tok.decode("utf-8", errors="surrogateescape")
+            meta, sep, rel_path = entry.partition("\t")
+            if not sep or not rel_path or meta.startswith("160000 "):
+                continue
+            parts = meta.split()
+            if len(parts) >= 2:
+                blob_map[rel_path] = parts[1]
+
+        _porcelain_lines, dirty_paths = _parse_porcelain_v2_z(raw_st)
+        extant_dirty: list[str] = []
+        for rel_path in dirty_paths:
+            candidate = root_path / rel_path
+            if not candidate.exists() or candidate.is_dir():
+                blob_map.pop(rel_path, None)
+            else:
+                extant_dirty.append(rel_path)
+
+        if extant_dirty:
+            hashed = _git_hash_objects(root, extant_dirty)
+            if hashed is None:
+                records.append(
+                    {"kind": "hash_error", "path": root, "nonce": f"hash_error:{time.time_ns()}"}
+                )
+                continue
+            blob_map.update(hashed)
+
+        records.append({"kind": "git_worktree_content", "repo_root": root, "blobs": blob_map})
+
+    for artifact in canonical_artifacts:
+        if artifact in canonical_roots and Path(artifact).is_file():
+            continue
+        records.append(
+            {"kind": "governed_artifact", "path": artifact, "sha256": _sha256_file(Path(artifact))}
+        )
+    return _sha256_bytes(json.dumps(records, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
 def serialize_verification_receipt(
     repo_roots: Iterable[str | Path],
     proof_command_signature: Iterable[str] = (),
@@ -524,6 +669,7 @@ def serialize_verification_receipt(
         submodule_shas.update(subs)
 
     porcelain_digest = compute_multi_repo_digest(canonical_roots, canonical_artifacts)
+    content_digest = compute_worktree_content_digest(canonical_roots, canonical_artifacts)
     tree_sha = _compute_tree_sha(commit_shas, submodule_shas, porcelain_digest)
     ts = float(time.time() if verification_timestamp is None else verification_timestamp)
 
@@ -538,6 +684,7 @@ def serialize_verification_receipt(
         proof_output_digest=_normalize_output_digest(proof_output_digest),
         verification_timestamp=ts,
         governed_artifacts=canonical_artifacts,
+        worktree_content_digest=content_digest,
     )
 
 
@@ -545,9 +692,11 @@ def verify_receipt_parity(
     receipt: Optional[VerificationReceipt],
     *,
     now: Optional[float] = None,
+    allow_packaging_transition: bool = False,
 ) -> bool:
     """Verify that a VerificationReceipt is non-null, passed (proof_exit_code == 0), is within its
-    3600s TTL, and matches the live multi-repo HEAD SHAs, submodule SHAs, and porcelain digest."""
+    3600s TTL, and matches the live multi-repo HEAD SHAs, submodule SHAs, and porcelain digest
+    (or an authorized linked-worktree packaging transition with zero content drift when enabled)."""
     if receipt is None or not isinstance(receipt, VerificationReceipt):
         return False
     if receipt.proof_exit_code != 0:
@@ -564,14 +713,19 @@ def verify_receipt_parity(
 
     live_commit_shas: dict[str, str] = {}
     live_submodule_shas: dict[str, str] = {}
+    head_advanced = False
     for root in receipt.repo_roots:
         expected_head = receipt.commit_shas.get(root)
         if not expected_head:
             return False
         rc, head_out, _ = _run_git(root, "rev-parse", "HEAD")
         live_head = head_out.strip()
-        if rc != 0 or live_head != expected_head:
+        if rc != 0 or not live_head:
             return False
+        if live_head != expected_head:
+            if not allow_packaging_transition:
+                return False
+            head_advanced = True
         live_commit_shas[root] = live_head
 
         subs = _probe_submodules(root)
@@ -585,13 +739,29 @@ def verify_receipt_parity(
     current_porcelain_digest = compute_multi_repo_digest(
         receipt.repo_roots, receipt.governed_artifacts
     )
-    if current_porcelain_digest != receipt.porcelain_baseline_digest:
+    if not head_advanced and current_porcelain_digest == receipt.porcelain_baseline_digest:
+        expected_tree_sha = _compute_tree_sha(
+            live_commit_shas, live_submodule_shas, current_porcelain_digest
+        )
+        return expected_tree_sha == receipt.tree_sha
+
+    if not allow_packaging_transition or not receipt.worktree_content_digest:
         return False
 
-    expected_tree_sha = _compute_tree_sha(
-        live_commit_shas, live_submodule_shas, current_porcelain_digest
+    for root in receipt.repo_roots:
+        if not is_linked_git_worktree(root):
+            return False
+        expected_head = receipt.commit_shas[root]
+        live_head = live_commit_shas[root]
+        if live_head != expected_head:
+            rc_anc, _, _ = _run_git(root, "merge-base", "--is-ancestor", expected_head, live_head)
+            if rc_anc != 0:
+                return False
+
+    live_content_digest = compute_worktree_content_digest(
+        receipt.repo_roots, receipt.governed_artifacts
     )
-    return expected_tree_sha == receipt.tree_sha
+    return live_content_digest == receipt.worktree_content_digest
 
 
 def _expand_contractions(text: str) -> str:
@@ -718,6 +888,93 @@ def on_new_user_prompt_authorize_release(
     return "RELEASE_READY"
 
 
+def _extract_prompt_text(user_message: Any) -> str:
+    if isinstance(user_message, str):
+        return user_message
+    if isinstance(user_message, (list, tuple)):
+        parts: list[str] = []
+        for item in user_message:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def evaluate_turn_entry_release_attestation(
+    session_id: str,
+    user_message: Any,
+    *,
+    principal_kind: str,
+    authority_active: bool,
+    now: Optional[float] = None,
+) -> bool:
+    """Run turn-entry Step 1 unconditional reset + Step 2 5-gate release promotion (`AGENTS.md §13`, `B5`)."""
+    clean_sid = str(session_id or "").strip()
+    if not clean_sid or principal_kind != "human" or not authority_active:
+        return False
+
+    import hermes_cli.goals as goals_pkg
+
+    state = goals_pkg.load_goal(clean_sid)
+    if state is None or getattr(state, "status", "") != "active":
+        return False
+
+    msg_text = _extract_prompt_text(user_message)
+    if msg_text.lstrip().startswith("[Continuing toward your standing goal]"):
+        if state.phase == "RELEASE_READY" and state.active_verification_receipt is not None:
+            if verify_receipt_parity(state.active_verification_receipt, now=now):
+                return True
+            state.invalidate_verification_receipt()
+            goals_pkg.save_goal(clean_sid, state)
+        return False
+
+    state.reset_stagnation()
+    phase = on_new_user_prompt_authorize_release(state, msg_text, now=now)
+    goals_pkg.save_goal(clean_sid, state)
+    return phase == "RELEASE_READY"
+
+
+def refresh_turn_release_attestation(
+    session_id: str,
+    *,
+    now: Optional[float] = None,
+) -> bool:
+    """Re-verify active `RELEASE_READY` receipt parity prior to stop gates, allowing isolated-worktree packaging (`B5`)."""
+    from agent.turn_provenance import get_active_turn_provenance, update_turn_provenance_release_verified
+
+    clean_sid = str(session_id or "").strip()
+    if not clean_sid:
+        return False
+    prov = get_active_turn_provenance(session_id=clean_sid)
+    if prov is None or prov.principal_kind != "human" or not prov.authority_active or not prov.turn_id:
+        return False
+
+    import hermes_cli.goals as goals_pkg
+
+    state = goals_pkg.load_goal(clean_sid)
+    verified = False
+    if (
+        state is not None
+        and getattr(state, "status", "") == "active"
+        and state.phase == "RELEASE_READY"
+        and state.active_verification_receipt is not None
+    ):
+        if verify_receipt_parity(
+            state.active_verification_receipt,
+            now=now,
+            allow_packaging_transition=True,
+        ):
+            verified = True
+        else:
+            state.invalidate_verification_receipt()
+            goals_pkg.save_goal(clean_sid, state)
+
+    update_turn_provenance_release_verified(clean_sid, prov.turn_id, verified)
+    return verified
+
+
 __all__ = [
     "AFFIRMATIVE_RELEASE_COMMAND_RE",
     "CONTINUATION_PROMPT_RELEASE_READY_TEMPLATE",
@@ -727,7 +984,11 @@ __all__ = [
     "VERIFICATION_RECEIPT_TTL_S",
     "VerificationReceipt",
     "compute_multi_repo_digest",
+    "compute_worktree_content_digest",
+    "evaluate_turn_entry_release_attestation",
+    "is_linked_git_worktree",
     "on_new_user_prompt_authorize_release",
+    "refresh_turn_release_attestation",
     "release_action_message",
     "serialize_verification_receipt",
     "verify_receipt_parity",

@@ -71,6 +71,9 @@ def check_api_turn(authority, ref, payload):
             raise AuthorityRefusal('invalid_params')
         if set(data['settings']) - set(_SETTING_KEYS):
             raise AuthorityRefusal('invalid_params')
+    if 'handoff_provenance_v1' in payload:
+        from gateway.session_operator import restore_handoff_provenance
+        restore_handoff_provenance(payload['handoff_provenance_v1'])
     settings = payload.get('api_turn_v1', {}).get('settings') or api_settings(authority, ref)
     check_api_settings(adapter, settings)
     return adapter

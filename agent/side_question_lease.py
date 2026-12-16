@@ -198,6 +198,10 @@ def redeem_side_question(
     timeout = min(timeout, MAX_TIMEOUT_SECONDS) if timeout > 0 else DEFAULT_TIMEOUT_SECONDS
     # A copy: the captured Context may already be entered elsewhere, and entering one Context
     # on two threads at once raises.
-    return lease.capture.context.copy().run(
-        ask_text_only, lease.capture, prompt, plugin_id=plugin_id, timeout=timeout,
-    )
+    from agent.turn_provenance import masked_turn_provenance
+
+    def _run_masked() -> Optional[str]:
+        with masked_turn_provenance():
+            return ask_text_only(lease.capture, prompt, plugin_id=plugin_id, timeout=timeout)
+
+    return lease.capture.context.copy().run(_run_masked)

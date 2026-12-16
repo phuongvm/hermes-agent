@@ -1853,6 +1853,8 @@ def run_conversation(
                 prelude=prelude,
             )
         finally:
+            from agent.turn_provenance import close_turn_provenance_for_agent
+            close_turn_provenance_for_agent(agent)
             end_voice_turn_route(agent)
             # Every turn exit (early returns included): a machine session stops warming; a chat a
             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).

@@ -1426,19 +1426,25 @@ async def _submit_with_replay_tracking(
     authority: Any,
     actor: SessionActor,
     submission: Submission,
+    *,
+    _handoff_provenance: Mapping[str, Any] | None = None,
 ) -> tuple[AdmissionReceipt, bool]:
     """Submit to `SessionAuthority` while atomically detecting exact `request_id` replays."""
     params = inspect.signature(authority.submit).parameters
-    if "_on_admit_created" in params:
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if "_on_admit_created" in params or accepts_var_kw:
         replayed_box = [False]
 
         def _on_created(created: bool) -> None:
             replayed_box[0] = not created
 
+        extra_kwargs: dict[str, Any] = {"_on_admit_created": _on_created}
+        if _handoff_provenance is not None and ("_handoff_provenance" in params or accepts_var_kw):
+            extra_kwargs["_handoff_provenance"] = _handoff_provenance
         receipt = await authority.submit(
             actor,
             submission,
-            _on_admit_created=_on_created,
+            **extra_kwargs,
         )
         return receipt, replayed_box[0]
 
@@ -1450,8 +1456,12 @@ async def _submit_with_replay_tracking(
         admitted_mem = {}
         authority._handoff_admitted_keys = admitted_mem
 
+    fp_body = {
+        "payload": dict(submission.payload),
+        "handoff_provenance_v1": dict(_handoff_provenance) if _handoff_provenance is not None else None,
+    }
     payload_fp = hashlib.sha256(
-        json.dumps(dict(submission.payload), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        json.dumps(fp_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
     existing = admitted_mem.get(submission.request_id)
     if existing is not None:
@@ -1460,7 +1470,10 @@ async def _submit_with_replay_tracking(
             raise AuthorityRefusal("admission_conflict")
         return prev_receipt, True
 
-    receipt = await authority.submit(actor, submission)
+    if _handoff_provenance is not None and "_handoff_provenance" in params:
+        receipt = await authority.submit(actor, submission, _handoff_provenance=_handoff_provenance)
+    else:
+        receipt = await authority.submit(actor, submission)
     admitted_mem[submission.request_id] = (submission.ref.session_id, payload_fp, receipt)
     return receipt, False
 
@@ -1563,19 +1576,19 @@ def _lookup_principal_message_for_authority(authority: Any, session_id: str) -> 
     return bm.select_principal_from_rows(rows)
 
 
-def _inherit_outbound_bridge_correlation_context_with_audit(
+def _inherit_outbound_bridge_correlation_context_full(
     authority: Any, *, session_id: str, owner_id: str, env: HandoffEnvelope
-) -> tuple[HandoffEnvelope, bool]:
-    """Deterministically inherit outbound REQUEST context onto REPLY envelopes, preferring anchored mission values."""
+) -> tuple[HandoffEnvelope, bool, bool]:
+    """Deterministically inherit outbound REQUEST context onto REPLY envelopes, returning `(env, mismatch, owned)`."""
     if env.intent != "REPLY" or authority is None:
-        return env, False
+        return env, False, False
     from hermes_cli import bridge_mission as bm
     from hermes_cli.bridge_correlations import get_bridge_correlation_for_sessions
 
     eff_home, dedup_sids = _candidate_lineage_sessions(authority, session_id=session_id, owner_id=owner_id)
     orig = get_bridge_correlation_for_sessions(dedup_sids, env.correlation_id, hermes_home=eff_home)
     if orig is None:
-        return env, False
+        return env, False, False
 
     rec_sm = str(orig.get("safety_mode") or "").strip()
     inh_sm = rec_sm if (env.safety_mode == DEFAULT_SAFETY_MODE and rec_sm in WORKTREE_WRITE_SAFETY_MODES) else env.safety_mode
@@ -1602,14 +1615,77 @@ def _inherit_outbound_bridge_correlation_context_with_audit(
             if mview.approved_scope_tier in ALLOWED_SCOPE_TIERS:
                 inh_tier = mview.approved_scope_tier
 
-    return replace(env, safety_mode=inh_sm, workflow_round=inh_round, max_rounds=inh_max, commander_objective=inh_obj, scope_tier=inh_tier), mismatch
+    return (
+        replace(
+            env,
+            safety_mode=inh_sm,
+            workflow_round=inh_round,
+            max_rounds=inh_max,
+            commander_objective=inh_obj,
+            scope_tier=inh_tier,
+        ),
+        mismatch,
+        True,
+    )
+
+
+def _inherit_outbound_bridge_correlation_context_with_audit(
+    authority: Any, *, session_id: str, owner_id: str, env: HandoffEnvelope
+) -> tuple[HandoffEnvelope, bool]:
+    """Deterministically inherit outbound REQUEST context onto REPLY envelopes, preferring anchored mission values."""
+    inherited_env, mismatch, _owned = _inherit_outbound_bridge_correlation_context_full(
+        authority, session_id=session_id, owner_id=owner_id, env=env
+    )
+    return inherited_env, mismatch
 
 
 def _inherit_outbound_bridge_correlation_context(
     authority: Any, *, session_id: str, owner_id: str, env: HandoffEnvelope
 ) -> HandoffEnvelope:
     """Deterministically inherit outbound REQUEST context onto bare REPLY envelopes across replays."""
-    return _inherit_outbound_bridge_correlation_context_with_audit(authority, session_id=session_id, owner_id=owner_id, env=env)[0]
+    return _inherit_outbound_bridge_correlation_context_full(authority, session_id=session_id, owner_id=owner_id, env=env)[0]
+
+
+def compute_handoff_execution_posture(
+    env: HandoffEnvelope, *, mission_snapshot: Any = None, correlation_owned: bool = False
+) -> str:
+    """Compute authoritative host `execution_posture` (`B3`) without parsing peer prose as imperatives."""
+    from gateway.platforms.api_server_handoff_provenance import (
+        compute_handoff_execution_posture as _compute,
+    )
+
+    return _compute(
+        env,
+        mission_snapshot=mission_snapshot,
+        correlation_owned=correlation_owned,
+        validate_delivery_mode_fn=lambda dm, intent: validate_delivery_mode(dm, intent=intent),
+    )
+
+
+def build_handoff_provenance(
+    authority: Any,
+    *,
+    owner_id: str,
+    env: HandoffEnvelope,
+    normalized_author: Mapping[str, Any],
+    mission_snapshot: Any = None,
+    correlation_owned: bool = False,
+    secrets: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Construct server-owned `handoff_provenance_v1` dict (`B1`, `B3`), isolating unbound peer objectives."""
+    from gateway.platforms.api_server_handoff_provenance import build_handoff_provenance as _build
+
+    return _build(
+        authority,
+        owner_id=owner_id,
+        env=env,
+        normalized_author=normalized_author,
+        mission_snapshot=mission_snapshot,
+        correlation_owned=correlation_owned,
+        secrets=secrets,
+        scrub_fn=scrub_secrets,
+        validate_delivery_mode_fn=lambda dm, intent: validate_delivery_mode(dm, intent=intent),
+    )
 
 
 def _reconcile_and_prepare_mission_reply(
@@ -1637,18 +1713,20 @@ async def _admit_validated_handoff(
     eligibility = await asyncio.to_thread(_inspect_session_eligibility, authority, session_id, request_id)
     owner_id = eligibility.owner_id
     commander_objective_mismatch = False
+    correlation_owned = False
     mission_ctx: tuple[str, Path, Any] | None = None
     if env.intent == "REPLY":
         with suppress(Exception):
-            env, commander_objective_mismatch = await asyncio.to_thread(
-                _inherit_outbound_bridge_correlation_context_with_audit, authority, session_id=session_id, owner_id=owner_id, env=env
+            env, commander_objective_mismatch, correlation_owned = await asyncio.to_thread(
+                _inherit_outbound_bridge_correlation_context_full, authority, session_id=session_id, owner_id=owner_id, env=env
             )
         with suppress(Exception):
             mission_ctx = await asyncio.to_thread(
                 _reconcile_and_prepare_mission_reply, authority, session_id=session_id, owner_id=owner_id, env=env
             )
+    mission_snapshot = mission_ctx[2].snapshot if mission_ctx is not None else None
     rendered_text = render_envelope_prompt(
-        env, secrets=secrets, mission_snapshot=(mission_ctx[2].snapshot if mission_ctx is not None else None)
+        env, secrets=secrets, mission_snapshot=mission_snapshot
     )
     profile_id = str(getattr(authority, "profile_id", "default"))
     actor = SessionActor("api-operator", profile_id, frozenset({"session:read", "session:submit", "session:operator"}), f"api-handoff:{env.idempotency_key}")
@@ -1659,7 +1737,22 @@ async def _admit_validated_handoff(
         await run_steps_off_loop(authority, bind_api_steps(authority, owner_id))
     elif eligibility.needs_local_adopt:
         await _adopt_host_owned_local_session(authority, owner_id, session_id=session_id, idempotency_key=env.idempotency_key)
-    receipt, replayed = await _submit_with_replay_tracking(authority, actor, submission)
+    handoff_provenance = await asyncio.to_thread(
+        build_handoff_provenance,
+        authority,
+        owner_id=owner_id,
+        env=env,
+        normalized_author=normalized_author,
+        mission_snapshot=mission_snapshot,
+        correlation_owned=correlation_owned,
+        secrets=secrets,
+    )
+    receipt, replayed = await _submit_with_replay_tracking(
+        authority,
+        actor,
+        submission,
+        _handoff_provenance=handoff_provenance,
+    )
     if mission_ctx is not None:
         with suppress(Exception):
             from hermes_cli import bridge_mission as bm

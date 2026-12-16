@@ -106,3 +106,150 @@ def test_registered_nerve_output_effect(monkeypatch, tmp_path, goal, events, blo
             assert (msg is not None and "Do not claim completion" in msg) if blocked else msg is None
     finally:
         system.configure(enabled=False)
+
+
+def test_pre_verify_and_no_edits_forward_task_id_turn_id_and_turn_provenance_while_preserving_kanban_gate(
+    monkeypatch,
+):
+    from agent.turn_provenance import TurnProvenance, bind_turn_provenance
+    from agent.turn_stop_gates import apply_stop_gates
+
+    manager = PluginManager()
+    seen = []
+
+    def _make_cb(hook_name, action="none"):
+        def _cb(**kwargs):
+            seen.append((hook_name, kwargs))
+            if action == "continue":
+                return {"action": "continue", "message": f"nudge from {hook_name}"}
+            return None
+
+        return _cb
+
+    manager._hooks["pre_verify"] = [_make_cb("pre_verify", action="continue")]
+    manager._hooks["pre_verify_no_edits"] = [_make_cb("pre_verify_no_edits", action="continue")]
+    monkeypatch.setattr("hermes_cli.plugins._delivery_manager", lambda: manager)
+    monkeypatch.setattr("agent.verify_hooks.max_verify_nudges", lambda: 2)
+
+    # 1. Host-trusted human turn with 0 edits routes to pre_verify_no_edits with tp:<turn_id> + turn_provenance
+    human_agent = SimpleNamespace(
+        session_id="sess-pv-human",
+        _parent_session_id="",
+        platform="cli",
+        model="test-model",
+        _resolved_is_coding=True,
+        _turn_file_mutation_paths=set(),
+        _pre_verify_nudges=0,
+        _kanban_stop_nudges=0,
+        _verification_stop_nudges=0,
+        _lsp_turn_end_notes=0,
+        _emit_interim_assistant_message=lambda _m: None,
+        _flush_messages_to_session_db=lambda *_a: None,
+        _interim_content_was_streamed=lambda _t: False,
+    )
+    human_prov = TurnProvenance(
+        session_id="sess-pv-human",
+        turn_id="turn-pv-1",
+        task_id="task-pv-1",
+        principal_kind="human",
+        authority_active=True,
+    )
+    with bind_turn_provenance(human_prov):
+        verdict = apply_stop_gates(
+            human_agent,
+            {"role": "assistant", "content": "All done"},
+            final_response="All done",
+            messages=[{"role": "user", "content": "Write report.md"}],
+            conversation_history=None,
+            pending_verification_response=None,
+            pending_verification_response_previewed=False,
+            effective_task_id="task-pv-1",
+        )
+    assert verdict.continue_turn is True
+    assert len(seen) == 1
+    h_name, h_kw = seen[0]
+    assert h_name == "pre_verify_no_edits"
+    assert h_kw["assignment_id"] == "tp:turn-pv-1"
+    assert h_kw["task_id"] == "task-pv-1"
+    assert h_kw["turn_id"] == "turn-pv-1"
+    assert h_kw["turn_provenance"]["turn_id"] == "turn-pv-1"
+    assert h_kw["turn_provenance"]["principal_kind"] == "human"
+
+    # 2. Edited turn routes to pre_verify with task_id, turn_id, and turn_provenance
+    seen.clear()
+    human_agent._turn_file_mutation_paths = {"src/app.py"}
+    human_agent._pre_verify_nudges = 0
+    with bind_turn_provenance(human_prov):
+        nudge_msg = _pre_verify_nudge(human_agent, "Edited app.py", 0, effective_task_id="task-pv-1")
+    assert nudge_msg == "nudge from pre_verify"
+    assert len(seen) == 1
+    assert seen[0][0] == "pre_verify"
+    assert seen[0][1]["task_id"] == "task-pv-1"
+    assert seen[0][1]["turn_id"] == "turn-pv-1"
+    assert seen[0][1]["turn_provenance"]["session_id"] == "sess-pv-human"
+    assert "assignment_id" not in seen[0][1]
+
+    # 3. Peer bridge turn with 0 edits NEVER triggers pre_verify_no_edits
+    seen.clear()
+    peer_agent = SimpleNamespace(
+        session_id="sess-pv-peer",
+        _parent_session_id="",
+        platform="api_server",
+        model="test-model",
+        _resolved_is_coding=True,
+        _turn_file_mutation_paths=set(),
+    )
+    peer_prov = TurnProvenance(
+        session_id="sess-pv-peer",
+        turn_id="turn-pv-peer",
+        task_id="task-pv-peer",
+        principal_kind="peer_bridge",
+        is_bot_author=True,
+        bridge_intent="REPLY",
+        execution_posture="terminal_or_relay",
+        authority_active=True,
+    )
+    with bind_turn_provenance(peer_prov):
+        assert _pre_verify_nudge(peer_agent, "Relay summary", 0, effective_task_id="task-pv-peer") is None
+    assert seen == []
+
+    # 4. Kanban stop gate remains independent when pre_verify returns None
+    manager._hooks["pre_verify_no_edits"] = [_make_cb("pre_verify_no_edits", action="none")]
+    monkeypatch.setattr("agent.kanban_stop.build_kanban_stop_nudge", lambda **_kw: "Call kanban_complete first.")
+    kb_agent = SimpleNamespace(
+        session_id="sess-pv-kb",
+        _parent_session_id="",
+        platform="cli",
+        model="test-model",
+        _resolved_is_coding=True,
+        _turn_file_mutation_paths=set(),
+        _pre_verify_nudges=0,
+        _kanban_stop_nudges=0,
+        _verification_stop_nudges=0,
+        _lsp_turn_end_notes=0,
+        _emit_interim_assistant_message=lambda _m: None,
+        _flush_messages_to_session_db=lambda *_a: None,
+        _interim_content_was_streamed=lambda _t: False,
+        _emit_diagnostic_status=lambda _s: None,
+    )
+    kb_prov = TurnProvenance(
+        session_id="sess-pv-kb",
+        turn_id="turn-pv-kb",
+        task_id="CARD-99",
+        principal_kind="kanban_worker",
+        authority_active=True,
+    )
+    final_msg = {"role": "assistant", "content": "Finished card"}
+    with bind_turn_provenance(kb_prov):
+        kb_verdict = apply_stop_gates(
+            kb_agent,
+            final_msg,
+            final_response="Finished card",
+            messages=[{"role": "user", "content": "work kanban task CARD-99"}],
+            conversation_history=None,
+            pending_verification_response=None,
+            pending_verification_response_previewed=False,
+            effective_task_id="CARD-99",
+        )
+    assert kb_verdict.continue_turn is True
+    assert final_msg["finish_reason"] == "kanban_terminal_required"

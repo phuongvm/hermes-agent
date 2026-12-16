@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from agent.turn_context import _collect_pre_llm_call_context
-from tools.delegate_tool_child_run import _ChildRun
+from agent.subagents.child_run import _ChildRun
 
 
 @pytest.fixture
@@ -177,7 +177,7 @@ def test_nested_assignments_restore_parent_and_unknown_resume_cannot_mint():
 def test_observers_and_retained_handoff_do_not_survive_invalidation(end):
     from contextvars import copy_context
     from agent import delegation_context as dc
-    from tools.delegate_tool_child_run import _signal_child_stop
+    from agent.subagents.child_run import _signal_child_stop
 
     args: dict[str, Any] = dict(actor_session_id="child", parent_session_id="parent", goal="Write proposal.md.", context=None)
     with dc.native_task_intent(**args) as old:
@@ -210,7 +210,7 @@ def test_native_child_stop_fences_intent_during_startup(stop_at, stop_via, monke
 
     from agent.delegation_context import current_task_intent
     from agent.interrupt_control import InterruptControlMixin
-    from tools import delegate_tool_child_run as runner
+    from agent.subagents import child_run as runner
 
     class Agent(InterruptControlMixin, SimpleNamespace):
         pass
@@ -371,7 +371,7 @@ def test_native_proposal_fixture_selects_only_live_common_catalog(case, tmp_path
         return {"final_response": "offline"}
 
     child.run_conversation = converse
-    from tools.delegate_tool_routes import child_profile_scope
+    from agent.subagents.routes import child_profile_scope
     from tools.terminal_tool import clear_session_cwd, record_session_cwd
 
     run = _ChildRun(child, SimpleNamespace(session_id=parent_id), 0, GOAL, None, None, child_task_id="proposal-child")

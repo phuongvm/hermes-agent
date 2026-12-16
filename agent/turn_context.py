@@ -980,6 +980,7 @@ def _collect_pre_llm_call_context(
     try:
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
         from agent.turn_observer_lifecycle import mark_turn_started
+        from agent.turn_provenance import get_active_turn_provenance_wire
         platform = getattr(agent, "platform", None) or ""
         mark_turn_started(
             agent, session_id=agent.session_id, task_id=effective_task_id, turn_id=turn_id,
@@ -998,6 +999,7 @@ def _collect_pre_llm_call_context(
             parent_session_id=getattr(agent, "_parent_session_id", None) or "",
             sender_id=getattr(agent, "_user_id", None) or "",
             task_intent=current_task_intent(agent.session_id, getattr(agent, "_parent_session_id", None) or ""),
+            turn_provenance=get_active_turn_provenance_wire(agent.session_id, turn_id),
         )
         try:
             # Spill oversized per-hook context to disk so a runaway plugin can't inflate every subsequent
@@ -1337,6 +1339,33 @@ def build_turn_context(
         persist_user_timestamp, persist_user_platform_id,
     )
     _reset_per_turn_agent_state(agent)
+    from agent.delegation_context import active_agent_task_intent
+    from agent.turn_provenance import (
+        derive_and_enter_turn_provenance,
+        update_turn_provenance_release_verified,
+    )
+    _bound_prov = derive_and_enter_turn_provenance(
+        agent,
+        session_id=agent.session_id or "",
+        turn_id=turn_id,
+        task_id=effective_task_id,
+        platform=agent.platform or "",
+        task_intent=active_agent_task_intent(agent),
+        turn_author=turn_author,
+        display_kind=persist_user_display_kind,
+    )
+    if _bound_prov.principal_kind == "human" and _bound_prov.authority_active and _bound_prov.session_id:
+        with suppress(Exception):
+            from hermes_cli.goal_release import evaluate_turn_entry_release_attestation
+
+            _rel_ok = evaluate_turn_entry_release_attestation(
+                _bound_prov.session_id,
+                persist_user_message if persist_user_message is not None else user_message,
+                principal_kind=_bound_prov.principal_kind,
+                authority_active=_bound_prov.authority_active,
+            )
+            if _rel_ok:
+                update_turn_provenance_release_verified(_bound_prov.session_id, turn_id, True)
 
     _preview_text = summarize_user_message_for_log(user_message)
     _msg_preview = _preview_text[:80] + ("..." if len(_preview_text) > 80 else "")

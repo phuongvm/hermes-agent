@@ -6,11 +6,13 @@ from contextlib import suppress
 from typing import Any
 
 from agent.delegation_context import rebind_compressed_task_intent
+from agent.turn_provenance import rebind_compressed_turn_provenance
 
 
 def activate_compressed_segment(agent: Any, old_id: str, new_id: str) -> None:
     """Keep existing assignment provenance when the host accepts a new segment."""
     rebind_compressed_task_intent(old_id, new_id, getattr(agent, "_parent_session_id", None))
+    rebind_compressed_turn_provenance(old_id, new_id)
     agent.session_id = new_id
 
 

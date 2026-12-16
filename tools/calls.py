@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from typing import Any, Optional
 
+from agent.turn_provenance import get_active_turn_provenance_wire
 from tools import context as tool_context, schemas
 from tools.arg_coercion import coerce_tool_args
 from tools.context import CallIds
@@ -116,6 +117,7 @@ def _emit_post_tool_call_hook(
     turn_id: Optional[str] = None, api_request_id: Optional[str] = None, duration_ms: int = 0,
     status: Optional[str] = None, error_type: Optional[str] = None, error_message: Optional[str] = None,
     middleware_trace: Optional[list[dict[str, Any]]] = None, conversation_id: Optional[str] = None,
+    turn_provenance: Optional[dict[str, Any]] = None,
 ) -> None:
     """Emit the ``post_tool_call`` observer hook; gated on has_hook, and ok/error
     fields are derived from the result only past that gate when status is None."""
@@ -133,11 +135,16 @@ def _emit_post_tool_call_hook(
 
             if confirms_foreground_completion(result, (session_id or "", turn_id or "", tool_call_id or "")):
                 completion["terminal_foreground_completed"] = True
+        eff_provenance = (
+            turn_provenance
+            if turn_provenance is not None
+            else get_active_turn_provenance_wire(session_id=session_id, turn_id=turn_id)
+        )
         invoke_hook(
             "post_tool_call", tool_name=function_name, args=function_args, result=result,
             **CallIds(task_id, session_id, tool_call_id, turn_id, api_request_id, conversation_id).hook_kwargs(),
             duration_ms=duration_ms, status=status, error_type=error_type, error_message=error_message,
-            middleware_trace=list(middleware_trace or []), **completion,
+            middleware_trace=list(middleware_trace or []), turn_provenance=eff_provenance, **completion,
         )
     except Exception as _hook_err:
         logger.debug("post_tool_call hook error: %s", _hook_err)

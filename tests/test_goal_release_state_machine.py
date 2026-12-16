@@ -634,3 +634,139 @@ def test_untracked_non_ascii_and_quoted_path_drift_invalidates_receipt_s03(tmp_p
     assert verify_receipt_parity(receipt_quoted) is True
     quoted.write_bytes(b"b\n")
     assert verify_receipt_parity(receipt_quoted) is False
+
+
+def test_linked_worktree_packaging_transition_preserves_release_receipt_verified_while_drift_or_primary_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2.4 (B5): An authorized isolated linked-worktree Git packaging transition
+    (git status -> git add -> git commit advancing HEAD with zero content drift) keeps
+    release_receipt_verified=True on TurnProvenance through stop gates, whereas primary-checkout
+    commits, file byte drift, expired TTL, negated prompts, or peer turns keep it False."""
+    from types import SimpleNamespace
+    import hermes_cli.goals as goals_mod
+    from hermes_cli.goal_release import is_linked_git_worktree
+    from hermes_cli.plugins import PluginManager
+    from agent.turn_provenance import close_turn_provenance_for_agent, get_active_turn_provenance_wire
+    from agent.turn_stop_gates import _pre_verify_nudge
+    from tests.agent.test_turn_context import _FakeAgent, _build
+
+    monkeypatch.setattr("agent.auxiliary_client.set_runtime_main", lambda *a, **k: None)
+
+    # Create primary repo + linked git worktree (`git_dir != git_common_dir`)
+    primary = _init_git_repo(tmp_path, "primary_repo")
+    wt_dir = tmp_path / "wt-isolated-release"
+    _git(primary, "worktree", "add", "-b", "feat/release-pkg", str(wt_dir))
+    _git(wt_dir, "config", "user.email", "test@example.com")
+    _git(wt_dir, "config", "user.name", "Test User")
+    _git(wt_dir, "config", "core.autocrlf", "false")
+
+    assert is_linked_git_worktree(primary) is False
+    assert is_linked_git_worktree(wt_dir) is True
+
+    # Modify tracked file and create new untracked file in linked worktree BEFORE verification receipt
+    (wt_dir / "module.py").write_bytes(b"VALUE = 42\n")
+    (wt_dir / "new_feature.py").write_bytes(b"FEATURE = True\n")
+
+    now_ts = time.time()
+    receipt = serialize_verification_receipt(
+        repo_roots=[str(wt_dir)],
+        proof_command_signature=("pytest -q",),
+        proof_exit_code=0,
+        proof_output_digest="5 passed",
+        verification_timestamp=now_ts,
+    )
+
+    stored_goals: dict[str, GoalState] = {}
+    monkeypatch.setattr(goals_mod, "load_goal", lambda sid: stored_goals.get(sid))
+    monkeypatch.setattr(goals_mod, "save_goal", lambda sid, st: stored_goals.__setitem__(sid, st))
+
+    sid = "sess-rel-b5"
+    mgr = GoalManager(sid)
+    st = mgr.set("Ship verified worktree slice")
+    st.record_verification_receipt(receipt)
+    st.promote_with_receipt(receipt, gates_passed=True, now=now_ts + 1.0)
+    stored_goals[sid] = st
+    assert st.phase == "RELEASE_READY"
+
+    # 1. Peer bridge turn sending "commit and push" NEVER gets release_receipt_verified=True
+    agent = _FakeAgent()
+    agent.session_id = sid
+    try:
+        ctx_peer = _build(
+            agent,
+            user_message="commit and push",
+            turn_author={"id": "antigravity:peer", "name": "Peer", "is_bot": True},
+        )
+        peer_wire = get_active_turn_provenance_wire(sid, ctx_peer.turn_id)
+        assert peer_wire is not None
+        assert peer_wire["release_receipt_verified"] is False
+    finally:
+        close_turn_provenance_for_agent(agent)
+
+    # 2. Negated human prompt resets RELEASE_READY -> ACTIVE and keeps release_receipt_verified=False
+    try:
+        ctx_neg = _build(agent, user_message="do not commit and push")
+        neg_wire = get_active_turn_provenance_wire(sid, ctx_neg.turn_id)
+        assert neg_wire is not None
+        assert neg_wire["release_receipt_verified"] is False
+        assert stored_goals[sid].phase == "ACTIVE"
+    finally:
+        close_turn_provenance_for_agent(agent)
+
+    # 3. Affirmative human release prompt ("commit and push") re-promotes to RELEASE_READY & sets True!
+    seen_verify: list[dict] = []
+    p_mgr = PluginManager()
+    p_mgr._hooks["pre_verify_no_edits"] = [lambda **kw: (seen_verify.append(kw), None)[1]]
+    monkeypatch.setattr("hermes_cli.plugins._delivery_manager", lambda: p_mgr)
+    monkeypatch.setattr("agent.verify_hooks.max_verify_nudges", lambda: 2)
+
+    try:
+        ctx_rel = _build(agent, user_message="commit and push")
+        rel_wire_start = get_active_turn_provenance_wire(sid, ctx_rel.turn_id)
+        assert rel_wire_start is not None
+        assert rel_wire_start["principal_kind"] == "human"
+        assert rel_wire_start["release_receipt_verified"] is True
+        assert stored_goals[sid].phase == "RELEASE_READY"
+
+        # Simulate mid-turn isolated-worktree Git packaging: git add -> git commit (advancing HEAD, 0 content drift)
+        _git(wt_dir, "add", "module.py", "new_feature.py")
+        assert verify_receipt_parity(receipt, allow_packaging_transition=True) is True
+        _git(wt_dir, "commit", "-m", "Package verified feature")
+        assert verify_receipt_parity(receipt, allow_packaging_transition=False) is False
+        assert verify_receipt_parity(receipt, allow_packaging_transition=True) is True
+
+        # Stop-gate pre_verify_no_edits refreshes parity with packaging transition allowed -> still True!
+        stop_agent = SimpleNamespace(
+            session_id=sid,
+            _parent_session_id="",
+            platform="cli",
+            model="test/model",
+            _resolved_is_coding=True,
+            _turn_file_mutation_paths=set(),
+        )
+        _pre_verify_nudge(stop_agent, "Committed and ready.", 0, effective_task_id=ctx_rel.effective_task_id)
+        assert len(seen_verify) == 1
+        assert seen_verify[0]["turn_provenance"]["release_receipt_verified"] is True
+
+        # Unauthorized 1-byte file edit after commit immediately breaks parity & drops release_receipt_verified to False!
+        seen_verify.clear()
+        (wt_dir / "module.py").write_bytes(b"VALUE = 999\n")
+        assert verify_receipt_parity(receipt, allow_packaging_transition=True) is False
+        _pre_verify_nudge(stop_agent, "Edited after commit.", 0, effective_task_id=ctx_rel.effective_task_id)
+        assert len(seen_verify) == 1
+        assert seen_verify[0]["turn_provenance"]["release_receipt_verified"] is False
+    finally:
+        close_turn_provenance_for_agent(agent)
+
+    # 4. Primary checkout HEAD commit is NEVER treated as an authorized packaging transition (§9)
+    primary_receipt = serialize_verification_receipt(
+        repo_roots=[str(primary)],
+        proof_command_signature=("pytest -q",),
+        proof_exit_code=0,
+        proof_output_digest="1 passed",
+        verification_timestamp=now_ts,
+    )
+    (primary / "module.py").write_bytes(b"VALUE = 1\n")
+    _git(primary, "commit", "--allow-empty", "-m", "forbidden primary head advance")
+    assert verify_receipt_parity(primary_receipt, allow_packaging_transition=True) is False

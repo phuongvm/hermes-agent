@@ -51,22 +51,41 @@ def _verify_on_stop_nudge(agent) -> Optional[str]:
     return None
 
 
-def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
+def _pre_verify_nudge(
+    agent, final_response, attempt: int, *, effective_task_id: Optional[str] = None
+) -> Optional[str]:
     """After code edits a registered ``pre_verify`` hook may keep the agent going one
     more turn; no default continuation cost."""
     _edited = sorted(getattr(agent, "_turn_file_mutation_paths", set()) or [])
     try:
+        from contextlib import suppress
+        from agent.turn_provenance import get_active_turn_provenance
         from agent.verify_hooks import max_verify_nudges
         from hermes_cli.lifecycle import has_hook
         from hermes_cli.plugins import PRE_VERIFY_NO_EDITS, get_pre_verify_continue_message
 
-        extra = {}
+        session_id = getattr(agent, "session_id", "") or ""
+        if session_id:
+            with suppress(Exception):
+                from hermes_cli.goal_release import refresh_turn_release_attestation
+
+                refresh_turn_release_attestation(session_id)
+        prov = get_active_turn_provenance(session_id=session_id) if session_id else None
+        extra: dict[str, Any] = {}
         if not _edited:
             from agent.delegation_context import current_task_intent
-            intent = current_task_intent(getattr(agent, "session_id", "") or "", getattr(agent, "_parent_session_id", "") or "")
-            if intent is None:
+            intent = current_task_intent(session_id, getattr(agent, "_parent_session_id", "") or "")
+            if intent is not None:
+                extra["no_edit_assignment_id"] = intent.assignment_id
+            elif (
+                prov is not None
+                and prov.authority_active
+                and prov.turn_id
+                and prov.principal_kind in {"human", "kanban_worker"}
+            ):
+                extra["no_edit_assignment_id"] = f"tp:{prov.turn_id}"
+            else:
                 return None
-            extra["no_edit_assignment_id"] = intent.assignment_id
         if has_hook("pre_verify" if _edited else PRE_VERIFY_NO_EDITS) and attempt < max_verify_nudges():
             # Posture is fixed for the session — resolve once + cache.
             coding = getattr(agent, "_resolved_is_coding", None)
@@ -75,10 +94,17 @@ def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
                 coding = bool(is_coding_context(platform=getattr(agent, "platform", "") or ""))
                 agent._resolved_is_coding = coding
             return get_pre_verify_continue_message(
-                session_id=getattr(agent, "session_id", None) or "",
+                session_id=session_id,
                 platform=getattr(agent, "platform", "") or "",
-                model=getattr(agent, "model", "") or "", coding=coding, attempt=attempt,
-                final_response=final_response, changed_paths=_edited, **extra,
+                model=getattr(agent, "model", "") or "",
+                coding=coding,
+                attempt=attempt,
+                final_response=final_response,
+                changed_paths=_edited,
+                task_id=effective_task_id or (prov.task_id if prov is not None else ""),
+                turn_id=prov.turn_id if prov is not None else "",
+                turn_provenance=prov.to_wire_dict() if prov is not None else None,
+                **extra,
             )
     except Exception:
         logger.debug("pre_verify hook check failed", exc_info=True)
@@ -213,7 +239,9 @@ def apply_stop_gates(
         return verdict
 
     _attempt = getattr(agent, "_pre_verify_nudges", 0)
-    _verify_nudge2 = _pre_verify_nudge(agent, final_response, _attempt)
+    _verify_nudge2 = _pre_verify_nudge(
+        agent, final_response, _attempt, effective_task_id=effective_task_id
+    )
     if _verify_nudge2:
         agent._pre_verify_nudges = _attempt + 1
         final_msg["finish_reason"] = "verify_hook_continue"

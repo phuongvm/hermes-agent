@@ -879,3 +879,167 @@ class TestBridgeCorrelationsMissionPassthrough:
             "## 3. Formal Eligibility / Verdict\nAPPROVED"
         )
         assert bm.parse_formal_verdict(body) == "APPROVED"
+
+
+class TestMissionReplyExecutionPosture:
+    def test_classify_mission_reply_posture_covers_all_phase_and_ceiling_transitions(
+        self, tmp_path: Path
+    ) -> None:
+        from hermes_cli import bridge_mission as bm
+
+        # 1. Multi-phase mission: Phase 1 CHANGES_REQUESTED under worktree_auto_iterate -> authorized_worktree_apply
+        sid_apply = "msn-posture-apply"
+        bm.anchor_mission(
+            sid_apply,
+            origin_message_db_id=10,
+            verbatim_content="Fix bug in isolated worktree and verify in two phases",
+            phases_total=2,
+            approved_scope_tier="BUGFIX_TRACK_B",
+            hermes_home=tmp_path,
+            now=100.0,
+        )
+        bm.bind_request(sid_apply, "corr-p1-cr", phase_index=1, hermes_home=tmp_path, now=101.0)
+        rec_cr = bm.record_reply(
+            sid_apply,
+            "corr-p1-cr",
+            body="Task Outcome: COMPLETE\nVerdict: CHANGES_REQUESTED",
+            idempotency_key="idem-p1-cr",
+            hermes_home=tmp_path,
+            now=102.0,
+        )
+        assert rec_cr is not None
+        assert (
+            bm.classify_mission_reply_posture(
+                rec_cr.snapshot,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=1,
+                max_rounds=3,
+            )
+            == "authorized_worktree_apply"
+        )
+        # Same snapshot under read_only_default -> read_only_review (never authorized_worktree_apply)
+        assert (
+            bm.classify_mission_reply_posture(
+                rec_cr.snapshot,
+                safety_mode="read_only_default",
+                workflow_round=1,
+                max_rounds=3,
+            )
+            == "read_only_review"
+        )
+        # Same snapshot when per-correlation workflow_round hits max_rounds ceiling -> escalation_stop
+        assert (
+            bm.classify_mission_reply_posture(
+                rec_cr.snapshot,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=3,
+                max_rounds=3,
+            )
+            == "escalation_stop"
+        )
+        bm.confirm_reply(sid_apply, "corr-p1-cr", idempotency_key="idem-p1-cr", hermes_home=tmp_path, now=103.0)
+
+        # 2. Phase 1 APPROVED with Phase 2 pending -> continuation_dispatch_only
+        bm.bind_request(sid_apply, "corr-p1-ok", phase_index=1, hermes_home=tmp_path, now=104.0)
+        rec_p1_ok = bm.record_reply(
+            sid_apply,
+            "corr-p1-ok",
+            body="Task Outcome: COMPLETE\nVerdict: APPROVED",
+            idempotency_key="idem-p1-ok",
+            hermes_home=tmp_path,
+            now=105.0,
+        )
+        assert rec_p1_ok is not None
+        assert (
+            bm.classify_mission_reply_posture(
+                rec_p1_ok.snapshot,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=2,
+                max_rounds=3,
+            )
+            == "continuation_dispatch_only"
+        )
+        bm.confirm_reply(sid_apply, "corr-p1-ok", idempotency_key="idem-p1-ok", hermes_home=tmp_path, now=106.0)
+
+        # 3. Phase 2 APPROVED (all phases closed, mission complete) -> terminal_or_relay
+        bm.bind_request(sid_apply, "corr-p2-ok", phase_index=2, hermes_home=tmp_path, now=107.0)
+        rec_p2_ok = bm.record_reply(
+            sid_apply,
+            "corr-p2-ok",
+            body="Task Outcome: COMPLETE\nVerdict: APPROVED",
+            idempotency_key="idem-p2-ok",
+            hermes_home=tmp_path,
+            now=108.0,
+        )
+        assert rec_p2_ok is not None
+        assert (
+            bm.classify_mission_reply_posture(
+                rec_p2_ok.snapshot,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=1,
+                max_rounds=3,
+            )
+            == "terminal_or_relay"
+        )
+
+        # 4. REJECTED: SCOPE_DRIFT -> escalation_stop
+        sid_drift = "msn-posture-drift"
+        bm.anchor_mission(
+            sid_drift,
+            origin_message_db_id=20,
+            verbatim_content="Fix narrow typo only",
+            phases_total=1,
+            approved_scope_tier="BUGFIX_TRACK_B",
+            hermes_home=tmp_path,
+            now=200.0,
+        )
+        bm.bind_request(sid_drift, "corr-drift", phase_index=1, hermes_home=tmp_path, now=201.0)
+        rec_drift = bm.record_reply(
+            sid_drift,
+            "corr-drift",
+            body="Task Outcome: COMPLETE\nVerdict: REJECTED: SCOPE_DRIFT",
+            idempotency_key="idem-drift",
+            hermes_home=tmp_path,
+            now=202.0,
+        )
+        assert rec_drift is not None
+        assert (
+            bm.classify_mission_reply_posture(
+                rec_drift.snapshot,
+                safety_mode="worktree_write",
+                workflow_round=1,
+                max_rounds=3,
+            )
+            == "escalation_stop"
+        )
+
+        # 5. Mission round budget exhausted with open phase -> escalation_stop
+        sid_cap = "msn-posture-cap"
+        bm.anchor_mission(
+            sid_cap,
+            origin_message_db_id=30,
+            verbatim_content="1-round bounded task",
+            phases_total=2,
+            max_mission_rounds=1,
+            hermes_home=tmp_path,
+            now=300.0,
+        )
+        bm.bind_request(sid_cap, "corr-cap", phase_index=1, hermes_home=tmp_path, now=301.0)
+        rec_cap = bm.record_reply(
+            sid_cap,
+            "corr-cap",
+            body="Task Outcome: PARTIAL",
+            idempotency_key="idem-cap",
+            hermes_home=tmp_path,
+            now=302.0,
+        )
+        assert rec_cap is not None
+        assert (
+            bm.classify_mission_reply_posture(
+                rec_cap.snapshot,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=1,
+                max_rounds=3,
+            )
+            == "escalation_stop"
+        )

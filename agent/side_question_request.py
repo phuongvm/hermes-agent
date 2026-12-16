@@ -269,7 +269,9 @@ def ask_text_only(
             audit.outcome = "refused:runtime_changed"
             return None
         # Plugin side questions skip run_conversation(), but still fire auxiliary hooks.
-        with bind_detached_fork_origin(SIDE_QUESTION_ORIGIN):
+        from agent.turn_provenance import masked_turn_provenance
+
+        with bind_detached_fork_origin(SIDE_QUESTION_ORIGIN), masked_turn_provenance():
             assistant_message = _send(fork, capture, prompt, audit)
         if assistant_message is None:
             return None

@@ -982,8 +982,8 @@ class SessionAuthority:
         return results
 
     async def submit(self, actor: SessionActor, request: Submission, *, queue_while_restarting=False,
-                     _kanban_card=None, replaces=None, supersedes=None, api_target=None, hosted=None,
-                     resumes_hold=False, _on_admit_created=None):
+                     _kanban_card=None, _handoff_provenance=None, replaces=None, supersedes=None,
+                     api_target=None, hosted=None, resumes_hold=False, _on_admit_created=None):
         """``queue_while_restarting``: the caller is an interactive client attached to a restart's
         after-turn wait, which commits the input queued for the next owner. Machine callers (a2a,
         kanban, hosted rooms) keep the plain ``runtime_draining`` refusal and retry against the next
@@ -992,6 +992,8 @@ class SessionAuthority:
         ``_kanban_card`` is the Kanban dispatcher's trusted producer marker (``session_kanban.run_task``
         only): committed as ``kanban_card_v1``, it lets a card attempt lost across an owner restart
         settle interrupted (#134889 KB-8). Never a payload field: a client cannot supply it.
+        ``_handoff_provenance`` is the Gateway operator handoff dispatcher's trusted bridge marker,
+        committed as ``handoff_provenance_v1`` and rejected from client ``Submission.payload``.
 
         ``replaces``, ``supersedes``, ``api_target`` and ``hosted`` are the admission's typed write
         checks (``AdmissionRepository.admit``).
@@ -1008,12 +1010,14 @@ class SessionAuthority:
             from gateway.session_ingress_media import capture_lease
             with capture_lease():  # captured bytes are held from capture until commit or refusal
                 return await self._submit(actor, request, queue_only=queue_while_restarting is True,
-                                          _kanban_card=_kanban_card, replaces=replaces, supersedes=supersedes,
+                                          _kanban_card=_kanban_card, _handoff_provenance=_handoff_provenance,
+                                          replaces=replaces, supersedes=supersedes,
                                           api_target=api_target, hosted=hosted, resumes_hold=resumes_hold,
                                           _on_admit_created=_on_admit_created, _trace=received)
 
-    async def _submit(self, actor, request, *, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
-                      api_target=None, hosted=None, resumes_hold=False, _on_admit_created=None, _trace=None):
+    async def _submit(self, actor, request, *, queue_only=False, _kanban_card=None, _handoff_provenance=None,
+                      replaces=None, supersedes=None, api_target=None, hosted=None, resumes_hold=False,
+                      _on_admit_created=None, _trace=None):
         self._require_admission_open(queue_only=queue_only)
         if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'hermes_launched', 'surface', 'voice_context', 'interrupted',
@@ -1038,6 +1042,9 @@ class SessionAuthority:
                    **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
+        if _handoff_provenance is not None:
+            from gateway.session_operator import admit_handoff_provenance
+            payload['handoff_provenance_v1'] = admit_handoff_provenance(_handoff_provenance)
         source = self.sessions[request.ref.session_id].source
         from gateway.owner_identity import same_owner
         if source is not None and not same_owner(source.user_id, actor.subject):

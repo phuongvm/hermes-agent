@@ -1321,6 +1321,33 @@ def render_terminal_closure_directive(*, intent: str, safe_corr: str) -> str:
     )
 
 
+def classify_mission_reply_posture(
+    snapshot: MissionSnapshot,
+    *,
+    safety_mode: str,
+    workflow_round: int = 1,
+    max_rounds: int = 3,
+) -> str:
+    """Classify host `execution_posture` for a mission-bound REPLY from its frozen `MissionSnapshot`."""
+    is_worktree_mode = safety_mode in {"worktree_write", "worktree_auto_iterate"}
+    nxt_pending = snapshot.next_pending()
+    same_phase_wt_ceiling = (
+        is_worktree_mode
+        and workflow_round >= max_rounds
+        and nxt_pending is not None
+        and nxt_pending[0] == snapshot.phase_index
+    )
+    if snapshot.should_escalate() or same_phase_wt_ceiling or snapshot.status == "abandoned":
+        return "escalation_stop"
+    if not snapshot.should_continue() or nxt_pending is None:
+        return "terminal_or_relay"
+    if snapshot.phase_closed or nxt_pending[0] != snapshot.phase_index:
+        return "continuation_dispatch_only"
+    if is_worktree_mode and bool(snapshot.objective_projection and snapshot.objective_projection.strip()):
+        return "authorized_worktree_apply"
+    return "read_only_review"
+
+
 def render_mission_reply_directive(
     snapshot: MissionSnapshot,
     *,

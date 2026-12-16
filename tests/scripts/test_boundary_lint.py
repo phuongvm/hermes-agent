@@ -215,3 +215,19 @@ def test_blindfold_fails_closed_when_no_file_is_turn_runtime(tmp_path, capsys):
     with pytest.raises(SystemExit) as missing:
         lint.blindfold(tmp_path)
     assert missing.value.code == 2 and "TURN_RUNTIME" in capsys.readouterr().err
+
+
+def test_turn_provenance_slice_b_modules_introduce_zero_boundary_or_blindfold_sites():
+    lint = _load()
+    tallied = lint.tally(lint.collect())
+    slice_b_new_prefixes = (
+        "agent/turn_provenance.py ",
+        "gateway/platforms/api_server_handoff_provenance.py ",
+    )
+    offending = [
+        f"{rule}: {key} ({count})"
+        for rule, bucket in tallied.items()
+        for key, count in bucket.items()
+        if key.startswith(slice_b_new_prefixes)
+    ]
+    assert offending == [], f"New Slice B modules introduced boundary/blindfold sites: {offending}"
