@@ -16,11 +16,12 @@ vi.mock('@/lib/desktop-fs', () => ({
 }))
 
 import {
+  decodeRemoteHtml,
   isLoopbackPreviewUrl,
   localPreviewTarget,
   normalizeOrLocalPreviewTarget,
   openPreviewTargetInBrowser,
-  remoteHtmlPreviewDocument,
+  sanitizeRemoteHtml,
   validatedRemoteHtmlDataUrl
 } from './local-preview'
 import { previewArtifactKey } from './preview-targets'
@@ -50,6 +51,13 @@ const remoteTarget = {
   previewKind: 'html' as const,
   source: '/srv/report.html',
   url: 'file:///srv/report.html'
+}
+
+// Static reports retain the original sanitizer independently of the script sandbox.
+function staticPreview(dataUrl: string) {
+  const html = decodeRemoteHtml(dataUrl)
+
+  return html === null ? null : sanitizeRemoteHtml(html)
 }
 
 describe('remote HTML previews', () => {
@@ -82,17 +90,27 @@ describe('remote HTML previews', () => {
     })
   })
 
-  it('rejects malformed base64', () => {
+  it('rejects malformed or non-canonical base64', () => {
+    expect(validatedRemoteHtmlDataUrl('data:text/html;base64,')).toBe('data:text/html;base64,')
     expect(validatedRemoteHtmlDataUrl('data:text/html;base64,SGVsbG8=')).toBe('data:text/html;base64,SGVsbG8=')
+    expect(validatedRemoteHtmlDataUrl('data:text/html;base64,SGVsbG9=')).toBeNull()
     expect(validatedRemoteHtmlDataUrl('data:text/html;base64,SGVsbG8')).toBeNull()
     expect(validatedRemoteHtmlDataUrl('data:text/html;base64,SGVsbG8%3D')).toBeNull()
+  })
+
+  it('validates multi-megabyte remote HTML base64 without regex stack overflow (HADESK-884)', () => {
+    // 9 MiB raw payload -> 12 MiB base64 (would overflow V8 regex stack under `(?:...)*`).
+    const largePayload = 'QUFB'.repeat(3 * 1024 * 1024)
+    const dataUrl = `data:text/html;base64,${largePayload}`
+
+    expect(validatedRemoteHtmlDataUrl(dataUrl)).toBe(dataUrl)
   })
 
   it('wraps remote HTML in a deny-by-default content policy', () => {
     const html =
       '<meta http-equiv="refresh" content="0;url=https://example.test"><a href="https://example.test">remote</a>'
 
-    const document = remoteHtmlPreviewDocument(`data:text/html;base64,${btoa(html)}`)
+    const document = staticPreview(`data:text/html;base64,${btoa(html)}`)
 
     expect(document).toContain(`default-src 'none'`)
     expect(document).toContain(`form-action 'none'`)
@@ -101,11 +119,11 @@ describe('remote HTML previews', () => {
     expect(document).not.toContain('https://example.test')
   })
 
-  it('strips scripts from remote HTML', () => {
+  it('strips scripts in the static sanitizer', () => {
     const html =
       '<p>safe</p><script>document.body.textContent = "SCRIPT-RAN"</script><template><script>TEMPLATE-SCRIPT</script></template>'
 
-    const document = remoteHtmlPreviewDocument(`data:text/html;base64,${btoa(html)}`)
+    const document = staticPreview(`data:text/html;base64,${btoa(html)}`)
 
     expect(document).toContain('<p>safe</p>')
     expect(document).not.toContain('<script')
@@ -116,7 +134,7 @@ describe('remote HTML previews', () => {
   it('does not create scripts when sanitized HTML is reparsed', () => {
     const html = '<form><math><mtext></form><form><mglyph><style></math><script>MUTATION-SCRIPT</script>'
 
-    const sanitized = remoteHtmlPreviewDocument(`data:text/html;base64,${btoa(html)}`)
+    const sanitized = staticPreview(`data:text/html;base64,${btoa(html)}`)
 
     expect(sanitized).not.toContain('<script')
     expect(new DOMParser().parseFromString(sanitized ?? '', 'text/html').querySelector('script')).toBeNull()
@@ -126,7 +144,7 @@ describe('remote HTML previews', () => {
     const html = '<p>café 😀</p>'
     const payload = btoa(String.fromCharCode(...new TextEncoder().encode(html)))
 
-    expect(remoteHtmlPreviewDocument(`data:text/html;base64,${payload}`)).toContain(html)
+    expect(staticPreview(`data:text/html;base64,${payload}`)).toContain(html)
   })
 
   it('preserves inline style blocks with tag-like comments, strings, SVG data URIs, CDO tokens, and compact range queries', () => {
@@ -156,7 +174,7 @@ describe('remote HTML previews', () => {
     ].join('\n')
     const payload = btoa(String.fromCharCode(...new TextEncoder().encode(html)))
 
-    const sanitized = remoteHtmlPreviewDocument(`data:text/html;base64,${payload}`)
+    const sanitized = staticPreview(`data:text/html;base64,${payload}`)
     const parsed = new DOMParser().parseFromString(sanitized ?? '', 'text/html')
     const css = parsed.querySelector('style')?.textContent ?? ''
 
@@ -194,7 +212,7 @@ describe('remote HTML previews', () => {
       '</style></head><body><p class="local">ok</p></body></html>'
     ].join('\n')
 
-    const sanitized = remoteHtmlPreviewDocument(`data:text/html;base64,${btoa(html)}`)
+    const sanitized = staticPreview(`data:text/html;base64,${btoa(html)}`)
     const parsed = new DOMParser().parseFromString(sanitized ?? '', 'text/html')
     const css = parsed.querySelector('style')?.textContent ?? ''
     const csp = parsed.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content') ?? ''
@@ -209,7 +227,7 @@ describe('remote HTML previews', () => {
   it('keeps comments without tag-like sequences intact and leaves global DOMPurify hooks untouched', () => {
     const html =
       '<!doctype html><html><head><style>/* safe comment */ body { color: #111; }</style></head><body></body></html>'
-    const sanitized = remoteHtmlPreviewDocument(`data:text/html;base64,${btoa(html)}`)
+    const sanitized = staticPreview(`data:text/html;base64,${btoa(html)}`)
 
     expect(sanitized).toContain('/* safe comment */ body { color: #111; }')
     expect(
@@ -249,13 +267,13 @@ describe('remote HTML previews', () => {
     try {
       const benignInForm =
         '<!doctype html><html><body><form><style>body { color: red; }</style><input name="parentNode"></form></body></html>'
-      const benignSanitized = remoteHtmlPreviewDocument(`data:text/html;base64,${btoa(benignInForm)}`)
+      const benignSanitized = staticPreview(`data:text/html;base64,${btoa(benignInForm)}`)
 
       expect(benignSanitized).toContain('<style>body { color: red; }</style>')
 
       const mathFormBypass =
         '<!doctype html><html><body><math><mtext><form><style>/* <div> */ body { color: red; }</style><input name="parentNode"><input name="parentNode"></form></mtext></math></body></html>'
-      const mathSanitized = remoteHtmlPreviewDocument(`data:text/html;base64,${btoa(mathFormBypass)}`)
+      const mathSanitized = staticPreview(`data:text/html;base64,${btoa(mathFormBypass)}`)
 
       expect(mathSanitized).not.toContain('<style')
     } finally {
@@ -282,7 +300,7 @@ describe('remote HTML previews', () => {
       '<!doctype html><html><head><style>body{color:red}/*</style><script>alert(1)</script>*/</style></head><body></body></html>'
     ]
   ])('still strips unsafe markup in %s', (_label, html) => {
-    const sanitized = remoteHtmlPreviewDocument(`data:text/html;base64,${btoa(html)}`)
+    const sanitized = staticPreview(`data:text/html;base64,${btoa(html)}`)
     const parsed = new DOMParser().parseFromString(sanitized ?? '', 'text/html')
 
     expect(sanitized).not.toContain('<script')
@@ -338,7 +356,7 @@ describe('remote HTML previews', () => {
       '<!doctype html><html><head><style>a { background: url(data:image/svg+xml,\\3c  <img src=x onerror=alert(1)>) }</style></head><body></body></html>'
     ]
   ])('leaves %s un-neutralized so DOMPurify drops the style block', (_label, html) => {
-    const sanitized = remoteHtmlPreviewDocument(`data:text/html;base64,${btoa(html)}`)
+    const sanitized = staticPreview(`data:text/html;base64,${btoa(html)}`)
 
     expect(sanitized).not.toContain('<style')
     expect(sanitized).not.toContain('onerror')
