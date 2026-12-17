@@ -748,7 +748,20 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
         "gateway_shared_with": [str(p) for p in shared_with] if isinstance(shared_with, list) else None}
 
 
-def _auth_gate_status() -> dict[str, Any]:
+def _auth_registrations() -> dict[str, Any]:
+    """One read of the dashboard-auth registry as ``{registry key: provider}``, in registration
+    order. Both status projections (``auth_providers`` and ``auth_provider_issuers``) come from this
+    single snapshot, keyed by the name ``get_provider`` dispatches on, never by re-reading
+    ``provider.name``: a provider whose name later reports another provider's must not appear twice
+    in one field and under its own key in the other."""
+    try:
+        from hermes_cli.dashboard_auth.registry import list_provider_entries
+        return {entry.name: entry.provider for entry in list_provider_entries()}
+    except Exception:  # health: allow BLE001 -- early startup: the registry is not importable yet
+        return {}
+
+
+def _auth_gate_status(registrations: dict[str, Any]) -> dict[str, Any]:
     """Dashboard auth gate readout: gate engaged, registered providers, and the RFC 8252
     native-app capability advertisement ``auth_flows`` the desktop reads to pick the
     system-browser + loopback + PKCE flow over the embedded-webview cookie flow. "cookie" is
@@ -762,15 +775,13 @@ def _auth_gate_status() -> dict[str, Any]:
     auth_flows: list[str] = []
     peer_access = 0
     try:
-        from hermes_cli.dashboard_auth import (
-            list_interactive_providers as _list_interactive_providers,
-            list_providers as _list_providers)
+        from hermes_cli.dashboard_auth import list_interactive_providers as _list_interactive_providers
         from hermes_cli.dashboard_auth.peer_pass import peer_access_contract
         from hermes_cli.dashboard_auth.redirect_allowlist import (
             PUBLIC_REDIRECT_FLOW_ID,
             resolve_allowed_webapp_redirect_origins,
         )
-        auth_providers = [p.name for p in _list_providers()]
+        auth_providers = list(registrations)
         peer_access = peer_access_contract()
         if auth_required:
             auth_flows.append("cookie")
@@ -783,6 +794,37 @@ def _auth_gate_status() -> dict[str, Any]:
         pass
     return {"auth_required": auth_required, "auth_providers": auth_providers,
             "auth_flows": auth_flows, "peer_access": peer_access}
+
+
+def _provider_issuer_id(key: str, provider) -> Optional[str]:
+    """``provider.issuer_id`` read once; a plugin property that raises reports None rather than
+    failing the public status probe."""
+    try:
+        issuer_id = provider.issuer_id
+    except Exception:  # health: allow BLE001 -- a plugin property must not fail the public probe
+        _log.debug("issuer_id of dashboard auth provider %r failed", key, exc_info=True)
+        return None
+    return issuer_id if isinstance(issuer_id, str) and issuer_id else None
+
+
+def _loopback_gate_snapshot(request: Optional[Request], registrations: dict[str, Any]) -> dict[str, Any]:
+    """What a supervisor on this machine needs to confirm the gate it relies on: the address this
+    listener bound (``bound_host``) and each registered provider's public ``issuer_id`` (the Nous
+    provider's effective client id). Only for a direct local connection
+    (``is_direct_loopback_request``): a tunnel's callers arrive with the public Host or with
+    forwarding headers. A local proxy that rewrites Host and strips those headers still passes,
+    which is acceptable only because both values are public. Empty for any other caller.
+
+    Issuers are keyed like ``auth_providers``, from the same ``_auth_registrations`` snapshot: a
+    provider whose name later reports another provider's must not overwrite that provider's issuer."""
+    from hermes_cli.web_server_boundary import is_direct_loopback_request
+
+    if request is None or not is_direct_loopback_request(request):
+        return {}
+    bound_host = getattr(request.app.state, "bound_host", None)
+    return {"bound_host": bound_host if isinstance(bound_host, str) and bound_host else None,
+            "auth_provider_issuers": {key: _provider_issuer_id(key, provider)
+                                      for key, provider in registrations.items()}}
 
 
 def _nous_session_validity() -> str:
@@ -906,7 +948,7 @@ def _hosted_webapp_move() -> Optional[dict[str, Optional[str]]]:
 #: the profile list there without a session (#60585).
 _WEBAPP_SIGNED_OUT_STATUS_KEYS = frozenset({
     "version", "release_date", "gateway_running", "gateway_state", "overall", "components",
-    "auth_required", "auth_providers", "auth_flows"})
+    "auth_required", "auth_providers", "auth_flows", "bound_host", "auth_provider_issuers"})
 
 
 async def _status_caller_verified(request: Request) -> bool:
@@ -1030,10 +1072,17 @@ async def _collect_canonical_status_snapshot(
     return status
 
 
-def _shape_status_response(canonical: dict[str, Any], signed_out: bool, verified: bool = True) -> dict[str, Any]:
+def _shape_status_response(
+    canonical: dict[str, Any],
+    signed_out: bool,
+    verified: bool = True,
+    request: Optional[Request] = None,
+) -> dict[str, Any]:
     payload = copy.deepcopy(canonical)
-    auth = _auth_gate_status()
+    auth_registrations = _auth_registrations()
+    auth = _auth_gate_status(auth_registrations)
     payload.update(auth)
+    payload.update(_loopback_gate_snapshot(request, auth_registrations))
 
     if not auth["auth_required"]:
         payload.update({
@@ -1202,10 +1251,11 @@ class StatusSnapshotProvider:
         gateway_health_url: str,
         signed_out: bool,
         verified: bool = True,
+        request: Optional[Request] = None,
     ) -> dict[str, Any]:
         if _is_status_runtime_probe_monkeypatched():
             raw = await self._collect_fn(hermes_home, requested_profile, profile_dir, gateway_health_url)
-            return _shape_status_response(raw, signed_out, verified=verified)
+            return _shape_status_response(raw, signed_out, verified=verified, request=request)
 
         key = (str(hermes_home), requested_profile or "")
         entry = self._get_entry(key)
@@ -1220,7 +1270,7 @@ class StatusSnapshotProvider:
             age = (now - entry.ts) if entry.value is not None else float("inf")
 
             if entry.state == "FRESH" and age <= self.ttl_s and entry.value is not None:
-                return _shape_status_response(entry.value, signed_out, verified=verified)
+                return _shape_status_response(entry.value, signed_out, verified=verified, request=request)
 
             # Preserve slot if worker is running: singleflight max_concurrent_workers_per_key == 1
             if entry.fut is not None and not entry.fut.done():
@@ -1282,7 +1332,7 @@ class StatusSnapshotProvider:
                 raise HTTPException(status_code=503, detail="Status probe unavailable")
             try:
                 val = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=self.cold_timeout_s)
-                return _shape_status_response(val, signed_out, verified=verified)
+                return _shape_status_response(val, signed_out, verified=verified, request=request)
             except TimeoutError:
                 with entry.lock:
                     if entry.state == "COMPUTING_COLD" and entry.fut is fut:
@@ -1299,12 +1349,12 @@ class StatusSnapshotProvider:
                     await asyncio.sleep(0.02)
                     with entry.lock:
                         if entry.state == "FRESH" and entry.value is not None:
-                            return _shape_status_response(entry.value, signed_out, verified=verified)
+                            return _shape_status_response(entry.value, signed_out, verified=verified, request=request)
                         next_fut = entry.fut if (entry.fut is not None and not entry.fut.done() and entry.fut is not fut) else None
                     if next_fut is not None:
                         try:
                             val = await asyncio.wait_for(asyncio.wrap_future(next_fut), timeout=max(0.1, t_end - time.time()))
-                            return _shape_status_response(val, signed_out, verified=verified)
+                            return _shape_status_response(val, signed_out, verified=verified, request=request)
                         except (asyncio.CancelledError, concurrent.futures.CancelledError):
                             continue
                         except TimeoutError:
@@ -1317,14 +1367,14 @@ class StatusSnapshotProvider:
             if stale_val is None:
                 raise HTTPException(status_code=503, detail="Status probe unavailable")
             if fut is None:
-                return _shape_status_response(stale_val, signed_out, verified=verified)
+                return _shape_status_response(stale_val, signed_out, verified=verified, request=request)
             try:
                 val = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=self.swr_soft_deadline_s)
-                return _shape_status_response(val, signed_out, verified=verified)
+                return _shape_status_response(val, signed_out, verified=verified, request=request)
             except (TimeoutError, asyncio.CancelledError, concurrent.futures.CancelledError):
-                return _shape_status_response(stale_val, signed_out, verified=verified)
+                return _shape_status_response(stale_val, signed_out, verified=verified, request=request)
             except Exception:
-                return _shape_status_response(stale_val, signed_out, verified=verified)
+                return _shape_status_response(stale_val, signed_out, verified=verified, request=request)
 
 
 STATUS_SNAPSHOT_PROVIDER = StatusSnapshotProvider()
@@ -1371,6 +1421,7 @@ async def get_status(profile: Optional[str] = None,
             gateway_health_url=_GATEWAY_HEALTH_URL,
             signed_out=signed_out,
             verified=verified,
+            request=request,
         )
         if not signed_out:
             status["config_unset"] = [] if is_managed() else [".".join(block) for block in UNSETTABLE_CONFIG_BLOCKS]
