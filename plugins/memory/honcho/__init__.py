@@ -921,14 +921,30 @@ class HonchoMemoryProvider(DialecticMixin, MemoryProvider):
         }
 
     def _tool_profile(self, args: dict) -> str:
-        peer = args.get("peer", "user")
-        if card_update := args.get("card"):
-            if refusal := self._bot_turn_write_refusal():
-                return refusal
+        raw_action = args.get("action")
+        action = raw_action.strip() if isinstance(raw_action, str) else ("" if raw_action is None else None)
+        card_update = args.get("card")
+        if (card_update or action == "set") and (refusal := self._bot_turn_write_refusal()):
+            return refusal
+        if action not in ("", "get", "set"):
+            return tool_error("Invalid action for honcho_profile: expected 'get' or 'set'.")
+        peer = str(args.get("peer") or "user").strip() or "user"
+        if len(peer) > 128:
+            return tool_error(f"Invalid peer for honcho_profile: peer exceeds 128 characters ({len(peer)}).")
+        if card_update:
+            if action != "set":
+                return tool_error(
+                    "Refusing to overwrite peer card without action='set'. "
+                    "Pass action='set' with card to overwrite, or omit card to read."
+                )
+            if not isinstance(card_update, list) or not all(isinstance(item, str) for item in card_update):
+                return tool_error("Invalid card for honcho_profile: card must be a list of strings.")
             result = self._manager.set_peer_card(self._session_key, card_update, peer=peer)
             if result is None:
                 return tool_error("Failed to update peer card.")
             return json.dumps({"result": f"Peer card updated ({len(result)} facts).", "card": result})
+        if action == "set":
+            return tool_error("Missing required parameter for action='set': provide a non-empty card.")
         card = self._manager.get_peer_card(self._session_key, peer=peer)
         return json.dumps({"result": card} if card else self._empty_profile_hint(peer))
 

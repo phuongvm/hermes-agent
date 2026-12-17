@@ -4,12 +4,16 @@ Profile / search / reasoning / context / conclude, exposed via HonchoMemoryProvi
 """
 
 _PEER = {"type": "string",
+         "maxLength": 128,
          "description": "Peer to query. Built-in aliases: 'user' (default), 'ai'. Or pass any peer ID from this workspace."}
 
 
-def _tool(name: str, description: str, properties: dict, required: list) -> dict:
-    return {"name": name, "description": description,
-            "parameters": {"type": "object", "properties": properties, "required": required}}
+def _tool(name: str, description: str, properties: dict, required: list, *, strict: bool | None = None) -> dict:
+    schema = {"name": name, "description": description,
+              "parameters": {"type": "object", "properties": properties, "required": required}}
+    if strict is not None:
+        schema["strict"] = strict
+    return schema
 
 
 PROFILE_SCHEMA = _tool(
@@ -17,7 +21,8 @@ PROFILE_SCHEMA = _tool(
     "Read or write a peer's CARD — a short, curated list of standing facts "
     "about that peer (name, role, preferences, communication style, recurring "
     "patterns). This is the cheapest, fastest Honcho call: no query, no LLM, "
-    "just the current card. Pass `card` to overwrite it; omit `card` to read. "
+    "just the current card. Omit `card` (or pass `action='get'`) to read; "
+    "pass `action='set'` together with `card` to overwrite it. "
     "An empty read returns a `hint` explaining why (observation disabled, fresh "
     "peer, representation still warming up) — that is NOT an error; the card "
     "accumulates over time from observed conversation. "
@@ -26,9 +31,12 @@ PROFILE_SCHEMA = _tool(
     "specific things that were actually said; honcho_reasoning for a "
     "synthesized answer to a question.",
     {"peer": _PEER,
+     "action": {"type": "string", "enum": ["get", "set"],
+                "description": "Operation mode: 'get' (default, read-only) or 'set' (required to overwrite `card`)."},
      "card": {"type": "array", "items": {"type": "string"},
-              "description": "New peer card as a list of fact strings. Omit to read the current card."}},
+              "description": "New peer card as a list of fact strings (requires `action='set'`). Omit to read the current card."}},
     [],
+    strict=False,
 )
 
 SEARCH_SCHEMA = _tool(

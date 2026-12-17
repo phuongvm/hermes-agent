@@ -42,3 +42,66 @@ def test_user_installed_engine_is_selected_by_name(tmp_path: Path, monkeypatch, 
         engine = _select_context_engine({"context": {"engine": "ctx_demo"}})
     assert engine is not None and engine.name == "ctx_demo"
     assert "not found" not in caplog.text
+
+
+def test_general_plugin_manifest_is_skipped_by_passive_discovery_but_kept_for_explicit_load(
+    tmp_path: Path, monkeypatch, caplog
+):
+    """PluginManager-configured packages (e.g. ``nerve`` with ``config_schema``, ``provides_hooks``,
+    or ``provides_tools`` in ``plugin.yaml``) must not be probed by ``discover_context_engines()``
+    via settings-free ``_EngineCollector``, while explicit ``find_engine_dir`` / ``load_context_engine``
+    and explicit ``context.engine: <name>`` selection remain intact for misuse warnings."""
+    import sys
+
+    from plugins.context_engine import discover_context_engines, find_engine_dir, load_context_engine
+
+    nerve_src = dedent('''
+        import logging
+
+        def register(ctx):
+            if not callable(getattr(ctx, "get_config", None)):
+                logging.getLogger("hermes_nerve").warning(
+                    "Nerve loaded without get_config; set context.engine: jev."
+                )
+                return None
+            ctx.register_context_engine(None)
+    ''')
+
+    for idx, manifest_line in enumerate(
+        (
+            "config_schema:\n  context_engine_mode: {type: str, default: shadow}\n",
+            "provides_hooks: [pre_tool_call]\n",
+            "provides_tools: [nerve_decide]\n",
+        )
+    ):
+        home = tmp_path / f"home_{idx}"
+        plugin_dir = home / "plugins" / "nerve"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.yaml").write_text(
+            f"name: nerve\nversion: 0.4.15\ndescription: Nerve plugin\n{manifest_line}"
+        )
+        (plugin_dir / "__init__.py").write_text(nerve_src)
+        (home / "config.yaml").write_text("plugins:\n  enabled:\n    - nerve\n")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="hermes_nerve"):
+            discovered = {name for name, _, _ in discover_context_engines()}
+        assert "nerve" not in discovered
+        assert "set context.engine: jev" not in caplog.text
+
+        # Explicit lookup and load_context_engine("nerve") stay intact so misuse warnings fire.
+        assert find_engine_dir("nerve") == plugin_dir
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="hermes_nerve"):
+            assert load_context_engine("nerve") is None
+        assert "set context.engine: jev" in caplog.text
+
+        # Explicit context.engine: nerve in config.yaml is not filtered out of directory discovery.
+        (home / "config.yaml").write_text(
+            "plugins:\n  enabled:\n    - nerve\ncontext:\n  engine: nerve\n"
+        )
+        assert "nerve" in {name for name, _, _ in discover_context_engines()}
+
+        for mod_name in [m for m in sys.modules if m.startswith("_hermes_user_context_engine.")]:
+            sys.modules.pop(mod_name, None)

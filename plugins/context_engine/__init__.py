@@ -49,14 +49,42 @@ def _is_context_engine_dir(path: Path) -> bool:
     return "register_context_engine" in source or "ContextEngine" in source
 
 
-def _iter_engine_dirs() -> list[tuple[str, Path]]:
+_GENERAL_PLUGIN_MANIFEST_KEYS = ("config_schema", "provides_hooks", "provides_tools")
+
+
+def _declares_general_plugin_manifest(path: Path) -> bool:
+    """True when ``plugin.yaml`` declares general PluginManager keys (``config_schema``,
+    ``provides_hooks``, or ``provides_tools``): those packages register through PluginManager
+    with ``ctx.get_config`` rather than as standalone settings-free context-engine directories."""
+    for filename in ("plugin.yaml", "plugin.yml"):
+        manifest_file = path / filename
+        try:
+            if not manifest_file.exists():
+                continue
+            from utils import fast_safe_load
+
+            with open(manifest_file, encoding="utf-8-sig") as f:
+                meta = fast_safe_load(f)
+            if isinstance(meta, dict):
+                return any(key in meta for key in _GENERAL_PLUGIN_MANIFEST_KEYS)
+        except Exception:
+            return False
+    return False
+
+
+def _iter_engine_dirs(*, selected: str = "") -> list[tuple[str, Path]]:
     """``(name, path)`` for bundled then user engines; bundled wins on collisions."""
     dirs = [(child.name, child) for child in _loader.iter_plugin_dirs(_CONTEXT_ENGINE_PLUGINS_DIR)]
     seen = {name for name, _ in dirs}
     user_dir = _loader.user_plugins_dir()
     if user_dir:
-        dirs.extend((child.name, child) for child in _loader.iter_plugin_dirs(user_dir)
-                    if child.name not in seen and _is_context_engine_dir(child))
+        dirs.extend(
+            (child.name, child)
+            for child in _loader.iter_plugin_dirs(user_dir)
+            if child.name not in seen
+            and _is_context_engine_dir(child)
+            and (child.name == selected or not _declares_general_plugin_manifest(child))
+        )
     return dirs
 
 
@@ -65,7 +93,9 @@ def discover_context_engines() -> list[tuple[str, str, bool]]:
     engine's code runs only when it is turned on (``context.engine`` or ``plugins.enabled``, not
     ``plugins.disabled``); any other is listed from its manifest as not available."""
     choice = _loader.read_plugin_choice("context", "engine", builtin=_BUILTIN_ENGINE_NAMES)
-    return _loader.list_category(_iter_engine_dirs(), choice, _is_bundled, _load_engine_from_dir)
+    return _loader.list_category(
+        _iter_engine_dirs(selected=choice.selected), choice, _is_bundled, _load_engine_from_dir
+    )
 
 
 def _is_bundled(engine_dir: Path) -> bool:
