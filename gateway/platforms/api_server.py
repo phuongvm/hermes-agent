@@ -3820,7 +3820,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             self._track_background_task(asyncio.create_task(self._sweep_orphaned_runs()))
             # Network-accessible + unsandboxed local terminal backend = host-user RCE surface;
             # warn, don't refuse (the operator may have a firewall / strong key).
-            if is_network_accessible(self._host):
+            if await asyncio.to_thread(is_network_accessible, self._host):
                 _backend = "local"
                 with suppress(Exception):
                     from hermes_cli.config import load_config as _load_cfg

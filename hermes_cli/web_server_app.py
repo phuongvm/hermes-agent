@@ -172,6 +172,7 @@ async def standalone_lifespan(app: "FastAPI"):
     from hermes_cli.web_server_session_relay import start_session_relay
 
     session_relay = start_session_relay(app)
+    set_startup_ready(True, app.state)
 
     try:
         yield

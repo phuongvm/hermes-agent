@@ -1126,6 +1126,37 @@ def _plugin_api_name(scope) -> str:
     return parts[3] if path.startswith("/api/plugins/") and len(parts) >= 4 else ""
 
 
+def _try_evaluate_plugin_refused_cached(name: str) -> Optional[bool]:
+    """Non-blocking warm in-memory fast path for launch-profile plugin refusal checks.
+
+    Returns ``True``/``False`` strictly from warm memory caches without touching disk or
+    ``run_in_threadpool``; returns ``None`` whenever either cache is cold/expired or a
+    secondary profile scope is active (falling back to ``_evaluate_plugin_refused_sync``).
+    """
+    from hermes_cli import web_server as ws
+    from hermes_cli.config_backend import config_write_generation
+    from hermes_cli.web_server_plugin_profiles import secondary_profile_home
+    from hermes_constants import get_hermes_home, hermes_home_key
+
+    if secondary_profile_home() is not None:
+        return None
+    plugins_cached = ws._dashboard_plugins_cache
+    if plugins_cached is None:
+        return None
+    cache_key = (hermes_home_key(get_hermes_home()), config_write_generation())
+    now = time.monotonic()
+    with _plugin_consent_cache_lock:
+        cached = _PLUGIN_ENABLE_SETS_CACHE.get(cache_key)
+        if cached is None:
+            return None
+        if cached[2] <= now:
+            _PLUGIN_ENABLE_SETS_CACHE.pop(cache_key, None)
+            return None
+        enabled_set, disabled_set = cached[0], cached[1]
+    plugin = next((p for p in plugins_cached if p.get("name") == name), None)
+    return _plugin_api_mount_skip_reason(plugin or {"name": name, "source": "user"}, enabled_set, disabled_set) is not None
+
+
 def _evaluate_plugin_refused_sync(name: str) -> bool:
     from hermes_cli.web_server import _get_dashboard_plugins
     from hermes_cli.web_server_plugin_profiles import rescanned_plugin, secondary_profile_home
@@ -1143,9 +1174,12 @@ async def _plugin_api_request_refused(name: str) -> bool:
     :func:`_mount_plugin_api_routes` gates at import time; a plugin disabled while the server runs
     keeps its router mounted until restart, so every request is checked again (an updated one is
     remounted: ``web_server_plugin_remount``). An unknown name
-    counts as a user plugin (safe default: refused). Offloaded to AnyIO's worker pool with
-    request ContextVars preserved so slow disk scans or config stats never stall the event loop.
+    counts as a user plugin (safe default: refused). Warm launch-profile hits evaluate in memory;
+    cold misses and secondary-profile rescans offload to AnyIO's worker pool.
     """
+    cached = _try_evaluate_plugin_refused_cached(name)
+    if cached is not None:
+        return cached
     return await run_in_threadpool(_evaluate_plugin_refused_sync, name)
 
 

@@ -189,9 +189,18 @@ async function withRetry(makeAttempt, options: any = {}) {
   throw lastError
 }
 
+export type RequestTimeoutPhase = 'queue_wait' | 'connect' | 'response_wait'
+
+interface DeadlineSocket {
+  connecting?: boolean
+  once?(event: 'connect' | 'secureConnect', listener: () => void): unknown
+}
+
 /** The slice of a `ClientRequest` a wall-clock deadline needs. */
 interface DeadlineRequest {
   destroy(error?: Error): void
+  on?(event: 'response' | 'socket', listener: (...args: any[]) => void): unknown
+  socket?: DeadlineSocket | null
 }
 
 interface RequestSettlers<T> {
@@ -222,6 +231,43 @@ function withRequestDeadline<T>(
 ): RequestSettlers<T> {
   let settled = false
   let timer: ReturnType<typeof setTimeout> | null = null
+  let phase: RequestTimeoutPhase = 'queue_wait'
+
+  const trackSocket = (sock?: DeadlineSocket | null) => {
+    if (!sock) {
+      return
+    }
+
+    if (sock.connecting === false) {
+      phase = 'response_wait'
+
+      return
+    }
+
+    if (phase === 'queue_wait') {
+      phase = 'connect'
+    }
+
+    sock.once?.('connect', () => {
+      if (phase === 'connect') {
+        phase = 'response_wait'
+      }
+    })
+    sock.once?.('secureConnect', () => {
+      phase = 'response_wait'
+    })
+  }
+
+  if (req.socket) {
+    trackSocket(req.socket)
+  }
+
+  req.on?.('socket', (sock: DeadlineSocket) => {
+    trackSocket(sock)
+  })
+  req.on?.('response', () => {
+    phase = 'response_wait'
+  })
 
   const settle =
     <V>(fn: (value: V) => void) =>
@@ -246,7 +292,7 @@ function withRequestDeadline<T>(
     // Worded "connecting" on purpose: isCloudColdStart reads this exact prefix
     // off the IPC-crossed message to park a sleeping Cloud machine instead of
     // reporting a failed dial (cloud-cold-start.ts).
-    const error = new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`)
+    const error = new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms (phase=${phase})`)
 
     req.destroy(error)
     fail(error)
@@ -357,9 +403,70 @@ function isSchemeOrSlashRedirect(requestUrl: string, location: null | string): b
   }
 }
 
+function createUpdateCheckDeduper() {
+  const inflight = new Map<string, Promise<unknown>>()
+
+  return function dedupeUpdateCheck<T>(
+    method: string | undefined,
+    url: string,
+    scopeKey: string,
+    execute: () => Promise<T>
+  ): Promise<T> {
+    const verb = String(method || 'GET').toUpperCase()
+
+    if (verb !== 'GET') {
+      return execute()
+    }
+
+    let keyUrl = ''
+
+    try {
+      const parsed = new URL(url, 'http://hermes.local')
+
+      if (parsed.pathname !== '/api/hermes/update/check' || parsed.searchParams.get('force') === 'true') {
+        return execute()
+      }
+
+      keyUrl = `${parsed.origin}${parsed.pathname}${parsed.search}`
+    } catch {
+      return execute()
+    }
+
+    const key = `${verb} ${keyUrl}::${scopeKey}`
+    const existing = inflight.get(key)
+
+    if (existing !== undefined) {
+      return existing as Promise<T>
+    }
+
+    let pending: Promise<T>
+    const start = (): Promise<T> => {
+      try {
+        return Promise.resolve(execute())
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    }
+
+    pending = start().finally(() => {
+      if (inflight.get(key) === pending) {
+        inflight.delete(key)
+      }
+    })
+
+    inflight.set(key, pending)
+
+    return pending
+  }
+}
+
+const dedupeInflightUpdateCheck = createUpdateCheckDeduper()
+
 export type { BackendFetchOptions }
 
 export {
+  createUpdateCheckDeduper,
+  dedupeInflightUpdateCheck,
   destroyKeepaliveAgents,
   downloadAgentFor,
   htmlResponseError,

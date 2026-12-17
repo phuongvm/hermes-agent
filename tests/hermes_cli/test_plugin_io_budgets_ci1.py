@@ -52,37 +52,7 @@ EXTERNAL_PLUGIN_CANDIDATES: dict[str, tuple[str, Path]] = {
 # ---------------------------------------------------------------------------
 
 
-class _WinIoCounters(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_ulonglong),
-        ("WriteOperationCount", ctypes.c_ulonglong),
-        ("OtherOperationCount", ctypes.c_ulonglong),
-        ("ReadTransferCount", ctypes.c_ulonglong),
-        ("WriteTransferCount", ctypes.c_ulonglong),
-        ("OtherTransferCount", ctypes.c_ulonglong),
-    ]
-
-
-def read_process_io_counters() -> tuple[int, int]:
-    """Return ``(read_ops, read_bytes)`` for the current process."""
-    if sys.platform == "win32":
-        counters = _WinIoCounters()
-        kernel32 = ctypes.windll.kernel32
-        ok = kernel32.GetProcessIoCounters(kernel32.GetCurrentProcess(), ctypes.byref(counters))
-        if ok:
-            return int(counters.ReadOperationCount), int(counters.ReadTransferCount)
-        return 0, 0
-    proc_io = Path("/proc/self/io")
-    if proc_io.is_file():
-        read_ops = 0
-        read_bytes = 0
-        for line in proc_io.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("syscr:"):
-                read_ops = int(line.split(":", 1)[1].strip())
-            elif line.startswith("read_bytes:"):
-                read_bytes = int(line.split(":", 1)[1].strip())
-        return read_ops, read_bytes
-    return 0, 0
+from hermes_cli.web_server import read_process_io_counters
 
 
 # ---------------------------------------------------------------------------
@@ -532,6 +502,248 @@ def test_plugin_api_budget_middleware_emits_warning_on_latency_or_read_bytes_bre
     assert r4.status_code == 200
     warnings_3 = [rec.getMessage() for rec in caplog.records if "[PLUGIN_BUDGET_EXCEEDED]" in rec.getMessage()]
     assert warnings_3 == []
+
+
+def test_real_process_io_counters_and_rate_limited_failure_warning(tmp_path, monkeypatch, caplog):
+    """Task 1.1 / 1.3: Typed Win64 GetProcessIoCounters returns (>0, >0) and rate-limits probe failures."""
+    from hermes_cli import web_server as ws
+
+    sample = tmp_path / "io_probe_sample.bin"
+    sample.write_bytes(b"x" * 65536)
+    _ = sample.read_bytes()
+
+    ops, read_bytes = ws.read_process_io_counters()
+    if sys.platform == "win32" or Path("/proc/self/io").is_file():
+        assert ops > 0, f"Expected positive read_ops, got {ops}"
+        assert read_bytes > 0, f"Expected positive read_bytes, got {read_bytes}"
+        assert ws._process_read_bytes() >= read_bytes
+
+    ws._reset_io_counter_warn_for_tests()
+    monkeypatch.setattr(ws, "_raw_read_process_io_counters", lambda: (_ for _ in ()).throw(OSError("boom-io")))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(5):
+            assert ws.read_process_io_counters() == (0, 0)
+    warns = [r.getMessage() for r in caplog.records if "read_process_io_counters" in r.getMessage()]
+    assert len(warns) == 1
+    assert "OSError" in warns[0]
+    ws._reset_io_counter_warn_for_tests()
+
+
+def test_plugin_budget_middleware_staged_outcome_classes_and_route_class_budgets(caplog):
+    """Task 1.2 / 1.3: Stage attribution, outcome_class taxonomy, and 250ms GET vs 5000ms POST budgets."""
+    from fastapi.responses import JSONResponse
+    from hermes_cli.web_server import PluginApiBudgetMiddleware
+
+    ticks = iter(
+        [
+            # 1) Slow 304 with loop_lag_ms=340.0, gate_ms=38.0 -> handler_ms=2.0, slow_cache_hit
+            0.0,
+            0.380,
+            # 2) Disabled plugin 404 flagged by gate -> disabled_plugin_404
+            10.0,
+            10.300,
+            # 3) Plugin host 502 -> upstream_failure
+            20.0,
+            20.300,
+            # 4) Cold scan 504 -> handler_timeout
+            30.0,
+            30.400,
+            # 5) >5 MB read on fast 200 -> io_budget_exceeded
+            40.0,
+            40.020,
+            # 6) POST action taking 1200ms (<= 5000ms budget) -> NO warning
+            50.0,
+            51.200,
+            # 7) POST action taking 5500ms (> 5000ms budget) -> slow_ok with budget_ms=5000.0
+            60.0,
+            65.500,
+        ]
+    )
+    io_pairs = iter(
+        [
+            (10, 1000),
+            (11, 1000),  # 1) 304
+            (11, 1000),
+            (11, 1000),  # 2) 404
+            (11, 1000),
+            (12, 1200),  # 3) 502
+            (12, 1200),
+            (15, 2000),  # 4) 504
+            (15, 2000),
+            (95, 2000 + 6 * 1024 * 1024),  # 5) >5MB
+            (95, 7_000_000),
+            (100, 7_010_000),  # 6) POST 1200ms
+            (100, 7_010_000),
+            (110, 7_020_000),  # 7) POST 5500ms
+        ]
+    )
+    lag_values = iter([340.0, 295.0, 5.0, 0.0, 0.0, 0.0, 10.0])
+
+    app = FastAPI()
+    app.add_middleware(
+        PluginApiBudgetMiddleware,
+        clock=lambda: next(ticks),
+        io_counters_reader=lambda: next(io_pairs),
+        loop_lag_probe=lambda: next(lag_values),
+    )
+
+    @app.get("/api/plugins/openspec/sources")
+    async def get_sources(request: Request):
+        mode = request.query_params.get("mode", "304")
+        trace = request.scope.get("_plugin_budget_trace")
+        if mode == "304":
+            if isinstance(trace, dict):
+                trace["gate_ms"] = 38.0
+                trace["handler_ms"] = 2.0
+            return Response(status_code=304)
+        if mode == "404":
+            if isinstance(trace, dict):
+                trace["gate_ms"] = 3.0
+                trace["gate_refused"] = True
+            return JSONResponse(status_code=404, content={"detail": "Plugin not found"})
+        if mode == "502":
+            return JSONResponse(status_code=502, content={"detail": "host down"})
+        if mode == "504":
+            return JSONResponse(status_code=504, content={"detail": "timeout"})
+        return JSONResponse(status_code=200, content={"sources": []})
+
+    @app.post("/api/plugins/radar/security/evaluate")
+    async def post_evaluate():
+        return {"ok": True}
+
+    client = TestClient(app)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert client.get("/api/plugins/openspec/sources?mode=304").status_code == 304
+        assert client.get("/api/plugins/openspec/sources?mode=404").status_code == 404
+        assert client.get("/api/plugins/openspec/sources?mode=502").status_code == 502
+        assert client.get("/api/plugins/openspec/sources?mode=504").status_code == 504
+        assert client.get("/api/plugins/openspec/sources?mode=heavy").status_code == 200
+        # 1200ms POST must NOT warn under 5000ms action budget:
+        assert client.post("/api/plugins/radar/security/evaluate").status_code == 200
+        # 5500ms POST MUST warn with budget_ms=5000.0:
+        assert client.post("/api/plugins/radar/security/evaluate").status_code == 200
+
+    msgs = [r.getMessage() for r in caplog.records if "[PLUGIN_BUDGET_EXCEEDED]" in r.getMessage()]
+    assert len(msgs) == 6, msgs
+
+    assert "status=304" in msgs[0]
+    assert "handler_ms=2.00" in msgs[0]
+    assert "loop_lag_ms=340.00" in msgs[0]
+    assert "cache_status=not-modified" in msgs[0]
+    assert "outcome_class=slow_cache_hit" in msgs[0]
+
+    assert "status=404" in msgs[1] and "outcome_class=disabled_plugin_404" in msgs[1]
+    assert "status=502" in msgs[2] and "outcome_class=upstream_failure" in msgs[2]
+    assert "status=504" in msgs[3] and "outcome_class=handler_timeout" in msgs[3]
+    assert "status=200" in msgs[4] and "outcome_class=io_budget_exceeded" in msgs[4] and "proc_read_ops_delta=80" in msgs[4]
+    assert (
+        "plugin=radar" in msgs[5]
+        and "method=POST" in msgs[5]
+        and "budget_ms=5000.0" in msgs[5]
+        and "outcome_class=slow_ok" in msgs[5]
+    )
+
+
+def test_warm_disabled_crew_404_runtime_gate_bypasses_threadpool_and_tags_outcome(
+    tmp_path, monkeypatch, caplog
+):
+    """Task 2.1 / 2.2: Warm disabled-plugin 404 skips run_in_threadpool (<5ms) and stamps gate_refused."""
+    import asyncio
+    from hermes_cli import web_server as ws, web_server_dashboard as wsd
+    from hermes_cli.config_backend import config_write_generation
+    from hermes_constants import get_hermes_home, hermes_home_key
+
+    monkeypatch.setattr(ws, "_dashboard_plugins_cache", [{"name": "crew", "source": "user", "_dir": str(tmp_path)}])
+    home_key = hermes_home_key(get_hermes_home())
+    cache_key = (home_key, config_write_generation())
+    wsd.invalidate_plugin_consent_cache()
+    with wsd._plugin_consent_cache_lock:
+        wsd._PLUGIN_ENABLE_SETS_CACHE[cache_key] = (
+            frozenset(),
+            frozenset({"crew"}),
+            time.monotonic() + 60.0,
+        )
+
+    def _forbid_threadpool(*_a, **_kw):
+        raise AssertionError("run_in_threadpool must not be called on warm launch-profile gate hit")
+
+    monkeypatch.setattr(wsd, "run_in_threadpool", _forbid_threadpool)
+    try:
+        t0 = time.perf_counter()
+        refused = asyncio.run(wsd._plugin_api_request_refused("crew"))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert refused is True
+        assert elapsed_ms < 5.0, elapsed_ms
+
+        client = TestClient(ws.app, raise_server_exceptions=False)
+        client.headers[ws._SESSION_HEADER_NAME] = ws._SESSION_TOKEN
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            resp = client.get("/api/plugins/crew/board.json")
+        assert resp.status_code == 404
+        warns = [r.getMessage() for r in caplog.records if "[PLUGIN_BUDGET_EXCEEDED]" in r.getMessage()]
+        assert warns == []
+
+        # End-to-end _plugin_api_runtime_gate -> PluginApiBudgetMiddleware under simulated loop lag:
+        lagged_ticks = iter([100.0, 100.320])
+        gated_app = FastAPI()
+        gated_app.middleware("http")(ws._plugin_api_runtime_gate)
+        gated_app.add_middleware(
+            ws.PluginApiBudgetMiddleware,
+            clock=lambda: next(lagged_ticks),
+            loop_lag_probe=lambda: 318.0,
+        )
+        gated_client = TestClient(gated_app, raise_server_exceptions=False)
+        gated_client.headers[ws._SESSION_HEADER_NAME] = ws._SESSION_TOKEN
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            r_lag = gated_client.get("/api/plugins/crew/board.json")
+        assert r_lag.status_code == 404
+        lag_warns = [r.getMessage() for r in caplog.records if "[PLUGIN_BUDGET_EXCEEDED]" in r.getMessage()]
+        assert len(lag_warns) == 1
+        assert "plugin=crew" in lag_warns[0]
+        assert "outcome_class=disabled_plugin_404" in lag_warns[0]
+    finally:
+        wsd.invalidate_plugin_consent_cache()
+
+
+def test_api_slow_route_middleware_logs_non_plugin_api_over_2000ms_and_skips_sse(caplog):
+    """W2.3: Non-plugin /api/* routes >2000ms emit [API_ROUTE_SLOW], while SSE streams are skipped."""
+    from fastapi.responses import StreamingResponse
+    from hermes_cli.web_server import ApiSlowRouteMiddleware
+
+    ticks = iter([0.0, 0.500, 10.0, 12.450, 20.0, 25.000])
+    app = FastAPI()
+    app.add_middleware(ApiSlowRouteMiddleware, clock=lambda: next(ticks), loop_lag_probe=lambda: 12.5)
+
+    @app.get("/api/fast")
+    async def fast_route():
+        return {"ok": True}
+
+    @app.get("/api/hermes/update/check")
+    async def slow_route():
+        return {"ok": True}
+
+    @app.get("/api/events")
+    async def sse_route():
+        return StreamingResponse(iter([b"data: ok\n\n"]), media_type="text/event-stream")
+
+    client = TestClient(app)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert client.get("/api/fast").status_code == 200
+        assert client.get("/api/hermes/update/check").status_code == 200
+        assert client.get("/api/events").status_code == 200
+
+    slow_logs = [r.getMessage() for r in caplog.records if "[API_ROUTE_SLOW]" in r.getMessage()]
+    assert len(slow_logs) == 1
+    assert "path=/api/hermes/update/check" in slow_logs[0]
+    assert "elapsed_ms=2450.00" in slow_logs[0]
+    assert "loop_lag_ms=12.50" in slow_logs[0]
+
 
 
 def test_plugin_api_budget_middleware_registered_inside_cors_and_ip_policy_on_web_server_app():

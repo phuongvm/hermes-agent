@@ -17,6 +17,7 @@ import type { AddressInfo } from 'node:net'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 
 import {
+  createUpdateCheckDeduper,
   destroyKeepaliveAgents,
   htmlResponseError,
   httpStatusError,
@@ -481,7 +482,7 @@ describe('withRequestDeadline', () => {
       await vi.advanceTimersByTimeAsync(1)
 
       expect(destroyed).toHaveLength(1)
-      expect(destroyed[0].message).toBe('Timed out connecting to Hermes backend after 250ms')
+      expect(destroyed[0].message).toBe('Timed out connecting to Hermes backend after 250ms (phase=queue_wait)')
       expect(reject).toHaveBeenCalledTimes(1)
       expect(reject).toHaveBeenCalledWith(destroyed[0])
       // Fired timer is gone, and the loser (a destroyed request's 'error'
@@ -545,7 +546,7 @@ describe('withRequestDeadline', () => {
       })
 
     try {
-      await expect(queued()).rejects.toThrow('Timed out connecting to Hermes backend after 100ms')
+      await expect(queued()).rejects.toThrow('Timed out connecting to Hermes backend after 100ms (phase=queue_wait)')
       // The deadline dropped the queued request, not the stalled one.
       expect(hung.destroyed).toBe(false)
     } finally {
@@ -554,4 +555,96 @@ describe('withRequestDeadline', () => {
       server.close()
     }
   }, 10_000)
+
+  it('attributes connect vs response_wait timeout phases while keeping cold-start prefix', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const listeners: Record<string, ((...args: any[]) => void)[]> = {}
+      const sockListeners: Record<string, (() => void)[]> = {}
+      const fakeSocket = {
+        connecting: true,
+        once(event: 'connect' | 'secureConnect', fn: () => void) {
+          ;(sockListeners[event] ||= []).push(fn)
+        }
+      }
+      const destroyedConnect: Error[] = []
+      const reqConnect = {
+        destroy(err?: Error) {
+          destroyedConnect.push(err as Error)
+        },
+        on(event: 'response' | 'socket', fn: (...args: any[]) => void) {
+          ;(listeners[event] ||= []).push(fn)
+        }
+      }
+
+      withRequestDeadline(reqConnect, 200, vi.fn(), vi.fn())
+      listeners.socket?.forEach(fn => fn(fakeSocket))
+      await vi.advanceTimersByTimeAsync(200)
+      expect(destroyedConnect[0].message).toBe('Timed out connecting to Hermes backend after 200ms (phase=connect)')
+
+      const listeners2: Record<string, ((...args: any[]) => void)[]> = {}
+      const sockListeners2: Record<string, (() => void)[]> = {}
+      const fakeSocket2 = {
+        connecting: true,
+        once(event: 'connect' | 'secureConnect', fn: () => void) {
+          ;(sockListeners2[event] ||= []).push(fn)
+        }
+      }
+      const destroyedResp: Error[] = []
+      const reqResp = {
+        destroy(err?: Error) {
+          destroyedResp.push(err as Error)
+        },
+        on(event: 'response' | 'socket', fn: (...args: any[]) => void) {
+          ;(listeners2[event] ||= []).push(fn)
+        }
+      }
+
+      withRequestDeadline(reqResp, 300, vi.fn(), vi.fn())
+      listeners2.socket?.forEach(fn => fn(fakeSocket2))
+      sockListeners2.connect?.forEach(fn => fn())
+      await vi.advanceTimersByTimeAsync(300)
+      expect(destroyedResp[0].message).toBe('Timed out connecting to Hermes backend after 300ms (phase=response_wait)')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('createUpdateCheckDeduper', () => {
+  it('coalesces concurrent identical GET /api/hermes/update/check polls and skips force=true', async () => {
+    const dedupe = createUpdateCheckDeduper()
+    let calls = 0
+    let release!: () => void
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+
+    const run = () => {
+      const mySeq = ++calls
+
+      return gate.then(() => ({ behind: 0, seq: mySeq }))
+    }
+
+    const p1 = dedupe('GET', 'http://127.0.0.1:8642/api/hermes/update/check?profile=default', 'tok1', run)
+    const p2 = dedupe('GET', 'http://127.0.0.1:8642/api/hermes/update/check?profile=default', 'tok1', run)
+    const pForced = dedupe('GET', 'http://127.0.0.1:8642/api/hermes/update/check?force=true', 'tok1', run)
+
+    expect(p1).toBe(p2)
+    expect(pForced).not.toBe(p1)
+    expect(calls).toBe(2)
+
+    release()
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1).toEqual({ behind: 0, seq: 1 })
+    expect(r2).toEqual({ behind: 0, seq: 1 })
+
+    const r3 = await dedupe('GET', 'http://127.0.0.1:8642/api/hermes/update/check?profile=default', 'tok1', async () => ({
+      behind: 1,
+      seq: ++calls
+    }))
+    expect(r3.behind).toBe(1)
+    expect(calls).toBe(3)
+  })
 })

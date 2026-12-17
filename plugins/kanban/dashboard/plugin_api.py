@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import hashlib
 import importlib
 import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -25,9 +27,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from fastapi import (
-    APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
+    APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.requests import HTTPConnection
 
 from hermes_cli import kanban_db
 from hermes_cli import kanban_workflow
@@ -41,7 +44,109 @@ from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_pa
 
 log = logging.getLogger(__name__)
 
-router = APIRouter()
+_BOARD_WORKSPACE_KIND_TTL_S = 60.0
+_BOARDS_LIST_CACHE_TTL_S = 5.0
+_BOARD_SNAPSHOT_CACHE_TTL_S = 15.0
+_kanban_cache_clock = time.monotonic
+_KANBAN_CACHE_LOCK = threading.Lock()
+_WORKSPACE_KIND_LOCK = threading.Lock()
+# workdir -> (mono_ts, dir_stat_sig, kind)
+_WORKSPACE_KIND_CACHE: dict[str, tuple[float, tuple[int, int], str]] = {}
+# (kanban_home, include_archived) -> (mono_ts, body_bytes, etag)
+_BOARDS_LIST_CACHE: dict[tuple[str, bool], tuple[float, bytes, str]] = {}
+# (kanban_home, board_slug, tenant, include_archived, wf_tpl, step_key) -> (mono_ts, db_sig, body_bytes, etag)
+_BOARD_SNAPSHOT_CACHE: dict[tuple[Any, ...], tuple[float, tuple[Any, ...], bytes, str]] = {}
+
+
+def invalidate_boards_list_cache() -> None:
+    """Invalidate cached `/boards` and `/board` HTTP snapshots on Kanban mutations."""
+    with _KANBAN_CACHE_LOCK:
+        _BOARDS_LIST_CACHE.clear()
+        _BOARD_SNAPSHOT_CACHE.clear()
+
+
+def reset_kanban_api_caches_for_tests() -> None:
+    """Clear all Kanban dashboard caches including the 60s workspace-kind cache."""
+    invalidate_boards_list_cache()
+    with _WORKSPACE_KIND_LOCK:
+        _WORKSPACE_KIND_CACHE.clear()
+
+
+def _stat_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return -1, -1
+
+
+def _sqlite_header_token(db_path: Path) -> bytes:
+    """Read WAL-index header (48 B) or SQLite header change counter (16 B) so sub-millisecond commits miss."""
+    shm_path = Path(f"{db_path}-shm")
+    try:
+        with shm_path.open("rb") as fh:
+            data = fh.read(48)
+            if data:
+                return data
+    except OSError:
+        pass
+    try:
+        with db_path.open("rb") as fh:
+            fh.seek(24)
+            return fh.read(16)
+    except OSError:
+        return b""
+
+
+def _board_db_signature(home: Path, resolved_board: Optional[str]) -> tuple[Any, ...]:
+    db_path = kanban_db.kanban_db_path(board=resolved_board)
+    return (
+        _stat_sig(db_path),
+        _stat_sig(Path(f"{db_path}-wal")),
+        _stat_sig(home / "profiles"),
+        _stat_sig(home / "kanban" / "current"),
+        _sqlite_header_token(db_path),
+    )
+
+
+def _encode_json_etag(payload: Any) -> tuple[bytes, str]:
+    body_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    digest = hashlib.sha256(body_bytes).hexdigest()[:24]
+    return body_bytes, f'"{digest}"'
+
+
+def _if_none_match_hit(if_none_match: Optional[str], etag: str) -> bool:
+    if not if_none_match or not etag:
+        return False
+    raw = if_none_match.strip()
+    if raw == "*":
+        return True
+    norm_target = etag[2:] if etag.startswith("W/") else etag
+    for token in raw.split(","):
+        cand = token.strip()
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == norm_target:
+            return True
+    return False
+
+
+def _invalidate_on_mutation_dep(conn: HTTPConnection):
+    if conn.scope.get("type") == "http" and str(conn.scope.get("method") or "").upper() in {
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+    }:
+        try:
+            yield
+        finally:
+            invalidate_boards_list_cache()
+    else:
+        yield
+
+
+router = APIRouter(dependencies=[Depends(_invalidate_on_mutation_dep)])
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 
@@ -401,22 +506,73 @@ def get_board(
 _read_board = coalesced_read(get_board)
 
 
+def _read_board_with_cache(
+    *,
+    tenant: Optional[str],
+    include_archived: bool,
+    board: Optional[str],
+    workflow_template_id: Optional[str],
+    current_step_key: Optional[str],
+) -> tuple[bytes, str, bool]:
+    """Worker-thread board reader: resolves default board off-loop and checks DB-signature cache."""
+    resolved_board = board or kanban_db.get_current_board()
+    home = kanban_db.kanban_home()
+    cache_key = (
+        str(home),
+        resolved_board,
+        tenant,
+        bool(include_archived),
+        workflow_template_id,
+        current_step_key,
+    )
+    sig = _board_db_signature(home, resolved_board)
+    now = _kanban_cache_clock()
+    with _KANBAN_CACHE_LOCK:
+        cached = _BOARD_SNAPSHOT_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and (now - cached[0]) < _BOARD_SNAPSHOT_CACHE_TTL_S
+            and cached[1] == sig
+        ):
+            return cached[2], cached[3], True
+
+    payload = get_board(
+        tenant=tenant,
+        include_archived=include_archived,
+        board=resolved_board,
+        workflow_template_id=workflow_template_id,
+        current_step_key=current_step_key,
+    )
+    body_bytes, etag = _encode_json_etag(payload)
+    post_sig = _board_db_signature(home, resolved_board)
+    with _KANBAN_CACHE_LOCK:
+        _BOARD_SNAPSHOT_CACHE[cache_key] = (_kanban_cache_clock(), post_sig, body_bytes, etag)
+    return body_bytes, etag, False
+
+
+_read_board_cached = coalesced_read(_read_board_with_cache)
+
+
 @router.get("/board")
 async def get_board_endpoint(
+    request: Request,
     tenant: Optional[str] = Query(None, description="Filter to a single tenant"),
     include_archived: bool = Query(False),
     board: Optional[str] = _BOARD_Q,
     workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
     current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
 ):
-    # Resolve selection before keying so a board switch cannot join an older read.
-    return await _read_board(
+    body_bytes, etag, cache_hit = await _read_board_cached(
         tenant=tenant,
         include_archived=include_archived,
-        board=board or kanban_db.get_current_board(),
+        board=board,
         workflow_template_id=workflow_template_id,
         current_step_key=current_step_key,
     )
+    headers = {"ETag": etag, "X-Cache": "hit" if cache_hit else "miss"}
+    if _if_none_match_hit(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=body_bytes, media_type="application/json", headers=headers)
 
 
 # --- GET /tasks/:id ---------------------------------------------------------
@@ -1453,14 +1609,24 @@ def _board_counts(slug: str) -> dict[str, int]:
 
 
 def _default_workspace_kind(board: dict[str, Any]) -> str:
-    """Recommend a non-destructive task workspace from board metadata."""
+    """Recommend a non-destructive task workspace from board metadata (cached 60s per stat sig)."""
     workdir = str(board.get("default_workdir") or "").strip()
     if not workdir:
         return "scratch"
+    p = Path(workdir)
+    sig = _stat_sig(p)
+    now = _kanban_cache_clock()
+    with _WORKSPACE_KIND_LOCK:
+        cached = _WORKSPACE_KIND_CACHE.get(workdir)
+        if cached is not None and (now - cached[0]) < _BOARD_WORKSPACE_KIND_TTL_S and cached[1] == sig:
+            return cached[2]
     try:
-        return "worktree" if kbw._git_toplevel(Path(workdir)) else "dir"
+        kind = "worktree" if kbw._git_toplevel(p) else "dir"
     except (OSError, ValueError):
-        return "dir"
+        kind = "dir"
+    with _WORKSPACE_KIND_LOCK:
+        _WORKSPACE_KIND_CACHE[workdir] = (_kanban_cache_clock(), sig, kind)
+    return kind
 
 
 def _annotate_board_meta(meta: dict) -> dict:
@@ -1489,9 +1655,7 @@ def list_kanban_projects(all_agents: bool = Query(False)):
         for p in projects]}
 
 
-@router.get("/boards")
-def list_boards(include_archived: bool = Query(False)):
-    """Every board on disk with task counts and the active slug."""
+def _compute_boards_list_snapshot(include_archived: bool = False) -> tuple[bytes, str]:
     boards = kanban_db.list_boards(include_archived=include_archived)
     current = kanban_db.get_current_board()
     project_name = _project_names()
@@ -1504,7 +1668,36 @@ def list_boards(include_archived: bool = Query(False)):
         b["default_workspace_kind"] = _default_workspace_kind(b)
         pid = b["project_id"] = b.get("project_id") or None
         b["project_name"], b["project_owner_missing"] = project_name(pid, b.get("project_profile"))
-    return {"boards": boards, "current": current}
+    payload = {"boards": boards, "current": current}
+    body_bytes, etag = _encode_json_etag(payload)
+    cache_key = (str(kanban_db.kanban_home()), bool(include_archived))
+    with _KANBAN_CACHE_LOCK:
+        _BOARDS_LIST_CACHE[cache_key] = (_kanban_cache_clock(), body_bytes, etag)
+    return body_bytes, etag
+
+
+_read_boards_list = coalesced_read(_compute_boards_list_snapshot)
+
+
+@router.get("/boards")
+async def list_boards(request: Request, include_archived: bool = Query(False)):
+    """Every board on disk with task counts and the active slug (5s TTL + ETag/304)."""
+    cache_key = (str(kanban_db.kanban_home()), bool(include_archived))
+    now = _kanban_cache_clock()
+    hit = False
+    body_bytes = b""
+    etag = ""
+    with _KANBAN_CACHE_LOCK:
+        cached = _BOARDS_LIST_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _BOARDS_LIST_CACHE_TTL_S:
+            _, body_bytes, etag = cached
+            hit = True
+    if not hit:
+        body_bytes, etag = await _read_boards_list(include_archived=bool(include_archived))
+    headers = {"ETag": etag, "X-Cache": "hit" if hit else "miss"}
+    if _if_none_match_hit(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=body_bytes, media_type="application/json", headers=headers)
 
 
 def _validate_workdir(raw: str) -> str:

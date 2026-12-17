@@ -514,13 +514,31 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
         or _has_valid_session_token(request)
         or _has_valid_query_token(request, path)
     ):
-        async with async_plugin_request_scope(request.scope):  # a secondary profile's plugins run in its host
-            if await _plugin_api_request_refused(plugin_name):
-                return JSONResponse(status_code=404, content={"detail": "Plugin not found"})
-            hosted = await forward_secondary_plugin_request(request, plugin_name)
+        trace = request.scope.get("_plugin_budget_trace")
+        t_gate = time.perf_counter()
+        refused = False
+        hosted = None
+        try:
+            async with async_plugin_request_scope(request.scope):  # a secondary profile's plugins run in its host
+                refused = await _plugin_api_request_refused(plugin_name)
+                if not refused:
+                    hosted = await forward_secondary_plugin_request(request, plugin_name)
+        finally:
+            if isinstance(trace, dict):
+                trace["gate_ms"] = max(0.0, (time.perf_counter() - t_gate) * 1000.0)
+                if refused:
+                    trace["gate_refused"] = True
+        if refused:
+            return JSONResponse(status_code=404, content={"detail": "Plugin not found"})
         if hosted is not None:
             return hosted
-    return await call_next(request)
+    trace = request.scope.get("_plugin_budget_trace")
+    t_handler = time.perf_counter()
+    try:
+        return await call_next(request)
+    finally:
+        if isinstance(trace, dict) and trace.get("handler_ms") is None:
+            trace["handler_ms"] = max(0.0, (time.perf_counter() - t_handler) * 1000.0)
 
 
 # The same gate for WebSocket upgrades: ``@app.middleware("http")`` passes those through untouched.
@@ -668,40 +686,186 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
 
 _PLUGIN_BUDGET_PREFIX = "/api/plugins/"
 _PLUGIN_BUDGET_MAX_ELAPSED_MS = 250.0
+_PLUGIN_BUDGET_ACTION_ELAPSED_MS = 5000.0
 _PLUGIN_BUDGET_MAX_READ_BYTES = 5 * 1024 * 1024
+_API_ROUTE_SLOW_THRESHOLD_MS = 2000.0
+_ACTION_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+_IO_COUNTER_WARN_INTERVAL_S = 300.0
+_io_counter_warn_lock = threading.Lock()
+_io_counter_last_warn_mono: float = 0.0
+_win_io_lock = threading.Lock()
+_win_io_bindings: Optional[Tuple[Any, Any, Any]] = None
+
+
+def _reset_io_counter_warn_for_tests() -> None:
+    global _io_counter_last_warn_mono
+    with _io_counter_warn_lock:
+        _io_counter_last_warn_mono = 0.0
+
+
+def _warn_io_counter_failure_once(detail: str) -> None:
+    global _io_counter_last_warn_mono
+    now = time.monotonic()
+    with _io_counter_warn_lock:
+        if _io_counter_last_warn_mono > 0.0 and (now - _io_counter_last_warn_mono) < _IO_COUNTER_WARN_INTERVAL_S:
+            return
+        _io_counter_last_warn_mono = now
+    _log.warning("read_process_io_counters probe failed (rate-limited 300s): %s", detail)
+
+
+def _get_win32_io_bindings():
+    """Lazily initialize typed Win64 GetCurrentProcess / GetProcessIoCounters bindings."""
+    global _win_io_bindings
+    if _win_io_bindings is not None:
+        return _win_io_bindings
+    with _win_io_lock:
+        if _win_io_bindings is not None:
+            return _win_io_bindings
+        import ctypes
+        from ctypes import wintypes
+
+        class _WinIoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_current_process = kernel32.GetCurrentProcess
+        get_current_process.argtypes = []
+        get_current_process.restype = wintypes.HANDLE
+        get_process_io_counters = kernel32.GetProcessIoCounters
+        get_process_io_counters.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WinIoCounters)]
+        get_process_io_counters.restype = wintypes.BOOL
+        _win_io_bindings = (_WinIoCounters, get_current_process, get_process_io_counters)
+        return _win_io_bindings
+
+
+def _raw_read_process_io_counters() -> tuple[int, int]:
+    if sys.platform == "win32":
+        import ctypes
+
+        struct_cls, get_cur, get_io = _get_win32_io_bindings()
+        counters = struct_cls()
+        if not get_io(get_cur(), ctypes.byref(counters)):
+            err = ctypes.get_last_error()
+            raise OSError(err, f"GetProcessIoCounters returned FALSE (winerror={err})")
+        return int(counters.ReadOperationCount), int(counters.ReadTransferCount)
+
+    proc_io = Path("/proc/self/io")
+    if proc_io.is_file():
+        read_ops = 0
+        read_bytes = 0
+        for line in proc_io.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("syscr:"):
+                read_ops = int(line.split(":", 1)[1].strip())
+            elif line.startswith("read_bytes:"):
+                read_bytes = int(line.split(":", 1)[1].strip())
+        return read_ops, read_bytes
+    import resource  # type: ignore[import-not-found]
+
+    return 0, int(getattr(resource.getrusage(resource.RUSAGE_SELF), "ru_inblock", 0)) * 512
+
+
+def read_process_io_counters() -> tuple[int, int]:
+    """Return ``(read_ops, read_bytes)`` for the current process with typed Win64/POSIX probing."""
+    try:
+        return _raw_read_process_io_counters()
+    except Exception as exc:
+        _warn_io_counter_failure_once(f"{type(exc).__name__}: {exc}")
+        return 0, 0
 
 
 def _process_read_bytes() -> int:
-    """Best-effort current-process cumulative disk read bytes (Windows GetProcessIoCounters / POSIX fallback)."""
-    try:
-        if sys.platform == "win32":
-            import ctypes
+    """Best-effort current-process cumulative disk read bytes."""
+    return read_process_io_counters()[1]
 
-            class _IoCounters(ctypes.Structure):
-                _fields_ = [
-                    ("ReadOperationCount", ctypes.c_ulonglong),
-                    ("WriteOperationCount", ctypes.c_ulonglong),
-                    ("OtherOperationCount", ctypes.c_ulonglong),
-                    ("ReadTransferCount", ctypes.c_ulonglong),
-                    ("WriteTransferCount", ctypes.c_ulonglong),
-                    ("OtherTransferCount", ctypes.c_ulonglong),
-                ]
 
-            counters = _IoCounters()
-            kernel32 = ctypes.windll.kernel32
-            if kernel32.GetProcessIoCounters(kernel32.GetCurrentProcess(), ctypes.byref(counters)):
-                return int(counters.ReadTransferCount)
-            return 0
-        proc_io = Path("/proc/self/io")
-        if proc_io.is_file():
-            for line in proc_io.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.startswith("read_bytes:"):
-                    return int(line.split(":", 1)[1].strip())
-        import resource  # type: ignore[import-not-found]
+async def _eval_loop_lag_ms(probe) -> float:
+    if probe is not None:
+        val = probe()
+        if asyncio.iscoroutine(val):
+            val = await val
+        return max(0.0, float(val))
+    t_yield = time.perf_counter()
+    await asyncio.sleep(0)
+    return max(0.0, (time.perf_counter() - t_yield) * 1000.0)
 
-        return int(getattr(resource.getrusage(resource.RUSAGE_SELF), "ru_inblock", 0)) * 512
-    except Exception:
-        return 0
+
+def _extract_response_header(headers, target_lower: bytes) -> str:
+    for raw_k, raw_v in headers or ():
+        k = raw_k.lower() if isinstance(raw_k, (bytes, bytearray)) else str(raw_k).encode("latin-1", "ignore").lower()
+        if k == target_lower:
+            return (
+                raw_v.decode("latin-1", "replace")
+                if isinstance(raw_v, (bytes, bytearray))
+                else str(raw_v)
+            ).strip()
+    return ""
+
+
+class ApiSlowRouteMiddleware:
+    """Pure-ASGI telemetry middleware emitting [API_ROUTE_SLOW] on non-plugin /api/* routes >2000ms."""
+
+    def __init__(
+        self,
+        asgi_app,
+        *,
+        threshold_ms: float = _API_ROUTE_SLOW_THRESHOLD_MS,
+        clock=time.perf_counter,
+        loop_lag_probe=None,
+        logger=None,
+    ) -> None:
+        self.app = asgi_app
+        self.threshold_ms = float(threshold_ms)
+        self._clock = clock
+        self._loop_lag_probe = loop_lag_probe
+        self._logger = logger
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        if not path.startswith("/api/") or path.startswith(_PLUGIN_BUDGET_PREFIX):
+            await self.app(scope, receive, send)
+            return
+
+        method = str(scope.get("method") or "GET")
+        status_code = 500
+        is_sse = False
+
+        async def _tracking_send(message) -> None:
+            nonlocal status_code, is_sse
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 200))
+                ctype = _extract_response_header(message.get("headers"), b"content-type").lower()
+                if ctype.startswith("text/event-stream"):
+                    is_sse = True
+            await send(message)
+
+        t0 = self._clock()
+        try:
+            await self.app(scope, receive, _tracking_send)
+        finally:
+            elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
+            if not is_sse and elapsed_ms > self.threshold_ms:
+                loop_lag_ms = await _eval_loop_lag_ms(self._loop_lag_probe)
+                (self._logger or _log).warning(
+                    "[API_ROUTE_SLOW] method=%s path=%s elapsed_ms=%.2f status=%d "
+                    "loop_lag_ms=%.2f threshold_ms=%.1f",
+                    method,
+                    path,
+                    elapsed_ms,
+                    status_code,
+                    loop_lag_ms,
+                    self.threshold_ms,
+                )
 
 
 class PluginApiBudgetMiddleware:
@@ -712,17 +876,50 @@ class PluginApiBudgetMiddleware:
         asgi_app,
         *,
         max_elapsed_ms: float = _PLUGIN_BUDGET_MAX_ELAPSED_MS,
+        max_action_elapsed_ms: float = _PLUGIN_BUDGET_ACTION_ELAPSED_MS,
         max_read_bytes: int = _PLUGIN_BUDGET_MAX_READ_BYTES,
         clock=time.perf_counter,
-        read_bytes_reader=_process_read_bytes,
+        read_bytes_reader=None,
+        io_counters_reader=read_process_io_counters,
+        loop_lag_probe=None,
         logger=None,
     ) -> None:
         self.app = asgi_app
         self.max_elapsed_ms = float(max_elapsed_ms)
+        self.max_action_elapsed_ms = float(max_action_elapsed_ms)
         self.max_read_bytes = int(max_read_bytes)
         self._clock = clock
         self._read_bytes_reader = read_bytes_reader
+        self._io_counters_reader = io_counters_reader
+        self._loop_lag_probe = loop_lag_probe
         self._logger = logger
+
+    def _read_counters(self) -> tuple[int, int]:
+        if self._read_bytes_reader is not None:
+            return 0, int(self._read_bytes_reader())
+        ops, rbytes = self._io_counters_reader()
+        return int(ops), int(rbytes)
+
+    @staticmethod
+    def _classify_outcome(
+        *,
+        status_code: int,
+        gate_refused: bool,
+        read_bytes_delta: int,
+        max_read_bytes: int,
+        cache_status: str,
+    ) -> str:
+        if gate_refused and status_code == 404:
+            return "disabled_plugin_404"
+        if status_code == 504:
+            return "handler_timeout"
+        if status_code in (500, 502, 503):
+            return "upstream_failure"
+        if read_bytes_delta > max_read_bytes:
+            return "io_budget_exceeded"
+        if status_code == 304 or cache_status in ("hit", "stale-revalidating", "warming", "not-modified"):
+            return "slow_cache_hit"
+        return "slow_ok"
 
     async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") != "http":
@@ -736,25 +933,55 @@ class PluginApiBudgetMiddleware:
         parts = path.split("/")
         plugin_name = parts[3] if len(parts) > 3 and parts[3] else "unknown"
         method = str(scope.get("method") or "GET")
+        budget_ms = (
+            self.max_action_elapsed_ms
+            if method.upper() in _ACTION_HTTP_METHODS
+            else self.max_elapsed_ms
+        )
         status_code = 500
+        x_cache_header = ""
+        trace: dict[str, Any] = {"gate_ms": 0.0, "gate_refused": False, "handler_ms": None}
+        scope["_plugin_budget_trace"] = trace
 
         async def _tracking_send(message) -> None:
-            nonlocal status_code
+            nonlocal status_code, x_cache_header
             if message.get("type") == "http.response.start":
                 status_code = int(message.get("status", 200))
+                x_cache_header = _extract_response_header(message.get("headers"), b"x-cache").lower()
             await send(message)
 
         t0 = self._clock()
-        bytes_before = int(self._read_bytes_reader())
+        ops_before, bytes_before = self._read_counters()
         try:
             await self.app(scope, receive, _tracking_send)
         finally:
             elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
-            read_bytes_delta = max(0, int(self._read_bytes_reader()) - bytes_before)
-            if elapsed_ms > self.max_elapsed_ms or read_bytes_delta > self.max_read_bytes:
+            ops_after, bytes_after = self._read_counters()
+            scope.pop("_plugin_budget_trace", None)
+            read_ops_delta = max(0, ops_after - ops_before)
+            read_bytes_delta = max(0, bytes_after - bytes_before)
+            if elapsed_ms > budget_ms or read_bytes_delta > self.max_read_bytes:
+                loop_lag_ms = await _eval_loop_lag_ms(self._loop_lag_probe)
+                gate_ms = max(0.0, float(trace.get("gate_ms") or 0.0))
+                raw_handler_ms = trace.get("handler_ms")
+                handler_ms = (
+                    max(0.0, float(raw_handler_ms))
+                    if raw_handler_ms is not None
+                    else max(0.0, elapsed_ms - gate_ms - loop_lag_ms)
+                )
+                cache_status = "not-modified" if status_code == 304 else (x_cache_header or "miss")
+                outcome_class = self._classify_outcome(
+                    status_code=status_code,
+                    gate_refused=bool(trace.get("gate_refused")),
+                    read_bytes_delta=read_bytes_delta,
+                    max_read_bytes=self.max_read_bytes,
+                    cache_status=cache_status,
+                )
                 (self._logger or _log).warning(
                     "[PLUGIN_BUDGET_EXCEEDED] plugin=%s method=%s path=%s "
-                    "elapsed_ms=%.2f read_bytes_delta=%d read_bytes=%d status=%d",
+                    "elapsed_ms=%.2f read_bytes_delta=%d read_bytes=%d status=%d "
+                    "proc_read_ops_delta=%d gate_ms=%.2f handler_ms=%.2f loop_lag_ms=%.2f "
+                    "cache_status=%s outcome_class=%s budget_ms=%.1f",
                     plugin_name,
                     method,
                     path,
@@ -762,11 +989,19 @@ class PluginApiBudgetMiddleware:
                     read_bytes_delta,
                     read_bytes_delta,
                     status_code,
+                    read_ops_delta,
+                    gate_ms,
+                    handler_ms,
+                    loop_lag_ms,
+                    cache_status,
+                    outcome_class,
+                    budget_ms,
                 )
 
 
 # Registered inside _LocalOriginCORSMiddleware and RadarIpPolicyMiddleware so CORS preflights
 # and IP-policy denies remain outermost (Starlette runs last-added middleware first).
+app.add_middleware(ApiSlowRouteMiddleware)
 app.add_middleware(PluginApiBudgetMiddleware)
 
 # CORS: the trusted loopback origins only (web_server_boundary.is_trusted_local_origin, the same

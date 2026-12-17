@@ -275,4 +275,3 @@ def test_locked_boot_multiplex_self_heals_via_hydrate_profile_secret_sources(
         assert secret_source_health.health(home)["status"] == "ok"
     finally:
         secret_scope.set_multiplex_active(was_active)
-

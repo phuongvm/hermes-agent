@@ -1,4 +1,4 @@
-import type { BackendFetchOptions } from './api-transport'
+import { createUpdateCheckDeduper, type BackendFetchOptions } from './api-transport'
 import { joinBackendApiUrl } from './backend-api-url'
 import { requestWithOauthFallback } from './oauth-rest-request'
 import {
@@ -69,12 +69,17 @@ async function checkPausedRoute(path: string, read: (path: string) => Promise<un
  * bearer and cookie legs of OAuth fallback (#112072).
  */
 export function createBackendJsonFetcher(deps: BackendJsonTransportDeps) {
+  const dedupeUpdateCheck = createUpdateCheckDeduper()
+
   async function fetchJsonForBackend(
     descriptor: any,
     path: string,
     opts: BackendFetchOptions = {}
   ): Promise<any> {
     const url = joinBackendApiUrl(descriptor.baseUrl, path)
+    const scopeKey = `${String(descriptor.authMode || 'token')}:${String(descriptor.token || '')}`
+
+    return dedupeUpdateCheck(opts.method, url, scopeKey, async () => {
 
     if (opts.method === 'POST' && path.startsWith('/api/cron/jobs/paused/')) {
       await checkPausedRoute(path, probe => fetchJsonForBackend(descriptor, probe, { timeoutMs: opts.timeoutMs }))
@@ -128,14 +133,15 @@ export function createBackendJsonFetcher(deps: BackendJsonTransportDeps) {
       })
     }
 
-    return deps.fetchJson(url, descriptor.token, {
-      body: opts.body,
-      freshSocket: opts.freshSocket,
-      gatewayDescriptor: descriptor.gatewayEndpoint ? descriptor : undefined,
-      headers: descriptor.headers,
-      method: opts.method,
-      timeoutMs: opts.timeoutMs,
-      upload: opts.upload
+      return deps.fetchJson(url, descriptor.token, {
+        body: opts.body,
+        freshSocket: opts.freshSocket,
+        gatewayDescriptor: descriptor.gatewayEndpoint ? descriptor : undefined,
+        headers: descriptor.headers,
+        method: opts.method,
+        timeoutMs: opts.timeoutMs,
+        upload: opts.upload
+      })
     })
   }
 

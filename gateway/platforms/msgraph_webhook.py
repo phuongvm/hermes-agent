@@ -143,7 +143,7 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
         if self._client_state is None:
             logger.error("[msgraph_webhook] Refusing to start without extra.client_state configured")
             return False
-        if self._source_allowlist_required_but_missing():
+        if await asyncio.to_thread(self._source_allowlist_required_but_missing):
             logger.error("[msgraph_webhook] Refusing to start: binding to %s requires extra.allowed_source_cidrs. "
                          "Configure the Microsoft Graph source CIDRs or bind to loopback (127.0.0.1/::1) behind a "
                          "tunnel or reverse proxy.", self._host)
@@ -265,7 +265,7 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
     def _source_ip_allowed(self, request: web.Request) -> bool:
         """Loopback-only binds may omit ``allowed_source_cidrs`` (local proxies, dev tunnels);
         network-accessible binds fail closed without one."""
-        if self._source_allowlist_required_but_missing():
+        if await asyncio.to_thread(self._source_allowlist_required_but_missing):
             return False
         if not self._allowed_source_networks:
             return True

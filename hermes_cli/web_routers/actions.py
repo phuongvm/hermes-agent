@@ -7,9 +7,11 @@ Extracted from ``hermes_cli.web_server``; helpers/state that tests monkeypatch o
 import asyncio
 import contextlib
 import logging
+import os
 import re
 import secrets
 import subprocess
+import threading
 import time
 import weakref
 from functools import partial
@@ -17,10 +19,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 from gateway.action_handoff import restart_successor_result
 from hermes_cli.config import format_docker_update_message, recommended_update_command_for_method
 from hermes_cli.config_backend import ConfigBackendUnavailable
+from hermes_cli.swr_cache import SingleflightSWRCache
 from hermes_cli.update_contract import COMMIT_BUILD_UPDATE_MESSAGE, is_commit_build
 from hermes_cli.version_info import get_version_info
 from hermes_cli.web_deps import LateState, late
@@ -499,56 +503,108 @@ def _backend_channel_selectable(root: Path, install_method: str) -> bool:
     return not _update_channel_config_locked(root)
 
 
-async def _build_update_check_payload(*, force: bool, profile: Optional[str]) -> dict[str, Any]:
+_UPDATE_CHECK_DEADLINE_S = 20.0
+_UPDATE_CHECK_SWR_CACHE: SingleflightSWRCache[dict[str, Any]] = SingleflightSWRCache(
+    name="hermes-update-check",
+    ttl_s=60.0,
+    swr_soft_deadline_s=0.25,
+    cold_timeout_s=_UPDATE_CHECK_DEADLINE_S,
+    max_stale_s=1800.0,
+    max_workers=4,
+)
+
+
+def reset_update_check_cache_for_tests() -> None:
+    _UPDATE_CHECK_SWR_CACHE.invalidate()
+
+
+def _prepare_local_update_check_base() -> tuple[Path, dict[str, Any], bool]:
+    """Run local install-method and admission probes off-loop; returns ``(root, payload, done)``."""
     root = _server_path("PROJECT_ROOT")
     if is_commit_build(root):
-        return {
-            "install_method": "desktop-app",
-            "current_version": get_version_info().derived_version,
-            "behind": None, "update_available": False, "can_apply": False,
-            "channel_selectable": False,
-            "update_command": "", "message": COMMIT_BUILD_UPDATE_MESSAGE,
-        }
+        return (
+            root,
+            {
+                "install_method": "desktop-app",
+                "current_version": get_version_info().derived_version,
+                "behind": None,
+                "update_available": False,
+                "can_apply": False,
+                "channel_selectable": False,
+                "update_command": "",
+                "message": COMMIT_BUILD_UPDATE_MESSAGE,
+            },
+            True,
+        )
 
     if _dashboard_local_update_managed_externally():
-        return {
-            "install_method": "managed-runtime",
-            "current_version": get_version_info().derived_version,
-            "behind": None,
-            "update_available": False, "can_apply": False,
-            "channel_selectable": False,
-            "update_command": "", "message": _MANAGED_EXTERNALLY_MESSAGE,
-        }
+        return (
+            root,
+            {
+                "install_method": "managed-runtime",
+                "current_version": get_version_info().derived_version,
+                "behind": None,
+                "update_available": False,
+                "can_apply": False,
+                "channel_selectable": False,
+                "update_command": "",
+                "message": _MANAGED_EXTERNALLY_MESSAGE,
+            },
+            True,
+        )
 
     # The apply route refuses it (update_contract.evaluate_update_admission); offer no Update button.
     from hermes_cli.update_contract import evaluate_update_admission
 
     refusal = evaluate_update_admission(root)
     if refusal is not None and refusal.code == "launcher-environment":
-        return {
-            "install_method": "launcher-environment",
-            "current_version": get_version_info().derived_version,
-            "behind": None,
-            "update_available": False, "can_apply": False,
-            "channel_selectable": False,
-            "update_command": "", "message": refusal.message,
-        }
+        return (
+            root,
+            {
+                "install_method": "launcher-environment",
+                "current_version": get_version_info().derived_version,
+                "behind": None,
+                "update_available": False,
+                "can_apply": False,
+                "channel_selectable": False,
+                "update_command": "",
+                "message": refusal.message,
+            },
+            True,
+        )
 
     install_method = detect_install_method(root)
     payload: dict[str, Any] = {
         "install_method": install_method,
         "current_version": get_version_info().derived_version,
         "behind": None,
-        "update_available": False, "can_apply": install_method == "git",
+        "update_available": False,
+        "can_apply": install_method == "git",
         "channel_selectable": False,
-        "update_command": recommended_update_command_for_method(install_method), "message": None,
+        "update_command": recommended_update_command_for_method(install_method),
+        "message": None,
     }
     non_applyable = _NON_APPLYABLE_MESSAGES.get(install_method)
     if non_applyable is not None:
         payload["message"] = non_applyable()
-        return payload
+        return root, payload, True
 
     payload["channel_selectable"] = _backend_channel_selectable(root, install_method)
+    return root, payload, False
+
+
+def _compute_update_check_payload_sync(
+    *,
+    force: bool,
+    profile: Optional[str],
+    skip_remote: bool = False,
+) -> dict[str, Any]:
+    _root, payload, done = _prepare_local_update_check_base()
+    if done:
+        return payload
+    if skip_remote:
+        payload["message"] = "Couldn't reach the update source — try again later."
+        return payload
 
     # source_check.check_for_updates() handles git / nix-revision paths through the GitHub API and
     # caches the result for 24h. ``force`` busts the cache so "Check now" reflects reality.
@@ -556,8 +612,8 @@ async def _build_update_check_payload(*, force: bool, profile: Optional[str]) ->
     try:
         from hermes_cli.source_check import check_for_updates
 
-        async with async_config_profile_scope(profile):
-            status = await asyncio.to_thread(check_for_updates, force=force)
+        with _config_profile_scope(profile):
+            status = check_for_updates(force=force)
         behind = status.get("behind")
     except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a failed check answers behind: null (the outage is a SystemExit)
         _log.exception("Update check failed")
@@ -594,6 +650,69 @@ async def _build_update_check_payload(*, force: bool, profile: Optional[str]) ->
             payload["commits"] = [{**row, "sha": row["sha"][:7], "at": row["at"] // 1000}
                                   for row in status.get("commits", [])[:20]]
     return payload
+
+
+def _update_check_cache_key(profile: Optional[str]) -> tuple[str, str, str, str]:
+    from hermes_constants import hermes_home_key
+
+    try:
+        home_key = hermes_home_key(get_hermes_home())
+    except Exception:
+        home_key = "<default>"
+    return (
+        os.environ.get("PYTEST_CURRENT_TEST", ""),
+        str(_server_path("PROJECT_ROOT")),
+        home_key,
+        str(profile or ""),
+    )
+
+
+async def _build_update_check_payload(*, force: bool, profile: Optional[str]) -> dict[str, Any]:
+    cache_key = _update_check_cache_key(profile)
+    deadline_s = float(_UPDATE_CHECK_DEADLINE_S)
+    if force:
+        _UPDATE_CHECK_SWR_CACHE.invalidate()
+        try:
+            return await asyncio.wait_for(
+                run_in_threadpool(
+                    partial(_compute_update_check_payload_sync, force=True, profile=profile)
+                ),
+                timeout=deadline_s,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            _log.warning("Forced update check timed out after %.1fs", deadline_s)
+            return await run_in_threadpool(
+                partial(
+                    _compute_update_check_payload_sync,
+                    force=False,
+                    profile=profile,
+                    skip_remote=True,
+                )
+            )
+
+    try:
+        task = asyncio.create_task(
+            run_in_threadpool(
+                partial(
+                    _UPDATE_CHECK_SWR_CACHE.get_or_compute,
+                    cache_key,
+                    lambda _cancel: _compute_update_check_payload_sync(force=False, profile=profile),
+                    cold_timeout_s=deadline_s,
+                )
+            )
+        )
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(task)
+    except TimeoutError:
+        _log.warning("Update check cold refresh timed out after %.1fs; returning bounded fallback", deadline_s)
+        return await run_in_threadpool(
+            partial(
+                _compute_update_check_payload_sync,
+                force=False,
+                profile=profile,
+                skip_remote=True,
+            )
+        )
 
 
 @router.get("/api/hermes/update/check")

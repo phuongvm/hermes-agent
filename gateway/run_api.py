@@ -308,9 +308,14 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
     # Lifespan off: the dashboard's own lifespan runs when it is mounted (GatewayDashboardMount).
     config, server = build_listener_server(mount, host, port, auth_required=state.auth_required,
                                            timeout_graceful_shutdown=5, lifespan="off")
-    family, kind, proto, _, address = socket.getaddrinfo(
-        host, port, type=socket.SOCK_STREAM,
-    )[0]
+    addrinfos = await asyncio.to_thread(
+        socket.getaddrinfo,
+        host,
+        port,
+        0,
+        socket.SOCK_STREAM,
+    )
+    family, kind, proto, _, address = addrinfos[0]
     listener = _listener_socket(family, kind, proto, port,
                                 dual_stack=family == socket.AF_INET6 and address[0] == "::")
     _ACTIVE_RUNNER = runner

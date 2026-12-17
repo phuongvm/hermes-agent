@@ -8,11 +8,14 @@ seam so ``monkeypatch.setattr(<owning module>, ...)`` keeps working.
 """
 
 import asyncio
-from typing import Optional
+from functools import partial
+import os
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException
 from starlette.concurrency import run_in_threadpool
 
+from hermes_cli.swr_cache import SingleflightSWRCache
 from hermes_cli.web_read_coalescing import coalesced_read
 
 from hermes_cli.web_deps import late
@@ -100,6 +103,7 @@ def _clear_skills_prompt_cache() -> None:
 async def install_skill_hub(body: SkillInstallRequest, profile: Optional[str] = None):
     identifier = require(body.identifier, "identifier is required")
     target_profile = body.profile or profile
+    _SKILL_HUB_UPDATES_SWR_CACHE.invalidate()
     return spawn_profile_action(
         target_profile, ["skills", "install", identifier, "--yes"],
         _hub_action_name("install", identifier, target_profile), log_msg="Failed to spawn skills install",
@@ -110,6 +114,7 @@ async def install_skill_hub(body: SkillInstallRequest, profile: Optional[str] = 
 async def uninstall_skill_hub(body: SkillUninstallRequest, profile: Optional[str] = None):
     name = require(body.name, "name is required")
     target_profile = body.profile or profile
+    _SKILL_HUB_UPDATES_SWR_CACHE.invalidate()
     return spawn_profile_action(
         target_profile, ["skills", "uninstall", name, "--yes"],
         _hub_action_name("uninstall", name, target_profile), log_msg="Failed to spawn skills uninstall",
@@ -119,12 +124,42 @@ async def uninstall_skill_hub(body: SkillUninstallRequest, profile: Optional[str
 @hub_router.post("/api/skills/hub/update")
 async def update_skills_hub(
     body: Optional[SkillsUpdateRequest] = None, profile: Optional[str] = None):
+    _SKILL_HUB_UPDATES_SWR_CACHE.invalidate()
     return spawn_profile_action(
         (body.profile if body else None) or profile, ["skills", "update"], "skills-update",
         log_msg="Failed to spawn skills update", prefix="Failed to update skills")
 
 
-def _check_hub_updates(profile: Optional[str]):
+_SKILL_HUB_UPDATES_DEADLINE_S = 20.0
+_SKILL_HUB_UPDATES_SWR_CACHE: SingleflightSWRCache[dict[str, Any]] = SingleflightSWRCache(
+    name="skills-hub-updates",
+    ttl_s=60.0,
+    swr_soft_deadline_s=0.25,
+    cold_timeout_s=_SKILL_HUB_UPDATES_DEADLINE_S,
+    max_stale_s=1800.0,
+    max_workers=4,
+)
+
+
+def reset_skill_hub_updates_cache_for_tests() -> None:
+    _SKILL_HUB_UPDATES_SWR_CACHE.invalidate()
+
+
+def _skill_hub_updates_cache_key(profile: Optional[str]) -> tuple[str, str, str]:
+    from hermes_constants import get_hermes_home, hermes_home_key
+
+    try:
+        home_key = hermes_home_key(get_hermes_home())
+    except Exception:
+        home_key = "<default>"
+    return (
+        os.environ.get("PYTEST_CURRENT_TEST", ""),
+        home_key,
+        str(profile or ""),
+    )
+
+
+def _compute_hub_updates_sync(profile: Optional[str]) -> dict[str, Any]:
     from tools.skills_hub_install import check_for_skill_updates
 
     with _config_profile_scope(profile):
@@ -134,14 +169,29 @@ def _check_hub_updates(profile: Optional[str]):
             for row in rows if row.get("status") == "update_available"]}
 
 
-_check_hub_updates = coalesced_read(
-    _check_hub_updates, thread_runner=lambda func: run_in_threadpool(func))
+async def _run_shielded_threadpool(fn):
+    task = asyncio.create_task(run_in_threadpool(fn))
+    task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    return await asyncio.shield(task)
 
 
 @hub_router.get("/api/skills/hub/updates")
 async def list_skill_hub_updates(profile: Optional[str] = None):
+    cache_key = _skill_hub_updates_cache_key(profile)
+    deadline_s = float(_SKILL_HUB_UPDATES_DEADLINE_S)
     with http_failure("skills hub update check failed", 502, "Update check failed"):
-        return await _check_hub_updates(profile)
+        try:
+            return await _run_shielded_threadpool(
+                partial(
+                    _SKILL_HUB_UPDATES_SWR_CACHE.get_or_compute,
+                    cache_key,
+                    lambda _cancel: _compute_hub_updates_sync(profile),
+                    cold_timeout_s=deadline_s,
+                )
+            )
+        except TimeoutError:
+            _log.warning("skills hub update check timed out after %.1fs; returning degraded empty response", deadline_s)
+            return {"updates": [], "degraded": True}
 
 
 @hub_router.get("/api/skills/hub/official")

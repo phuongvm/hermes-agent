@@ -107,7 +107,7 @@ def record_pass(
         logger.warning(
             "secret_source_failed source=%s kind=%s preserved=%d missing=[%s] retry_in=%ds suppressed=%d",
             ",".join(failed_sources) or "-", ",".join(kinds) or "-", int(preserved),
-            ",".join(missing_names), int(_REPULL[home_key][1]), suppressed,
+            ",".join(missing_names), int(delay), suppressed,
         )
     elif not degraded and previous is not None and previous.get("status") == "degraded":
         logger.info("secret_source_recovered home=%s", home_key)

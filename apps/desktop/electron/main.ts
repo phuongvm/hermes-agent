@@ -48,6 +48,7 @@ import type { BrowserWindowConstructorOptions, Session } from 'electron'
 import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
 import { ExpectedApiNotFound } from './api-expected-404'
 import {
+  dedupeInflightUpdateCheck,
   destroyKeepaliveAgents,
   htmlResponseError,
   httpStatusError,
@@ -5033,10 +5034,13 @@ function multipartBody(upload) {
 }
 
 function fetchJson(url, token, options: any = {}) {
-  // Retry policy lives in api-transport.ts: idempotent verbs retry on any
-  // transient transport error; POST/PUT/DELETE only when the request provably
-  // never reached the server (see shouldRetryRequest) — never double-submit.
-  return withRetry(
+  const scopeKey = `${String(token || '')}:${String(options.bearer || '')}:${Boolean(options.freshSocket)}`
+
+  return dedupeInflightUpdateCheck(options.method, String(url || ''), scopeKey, () =>
+    // Retry policy lives in api-transport.ts: idempotent verbs retry on any
+    // transient transport error; POST/PUT/DELETE only when the request provably
+    // never reached the server (see shouldRetryRequest) — never double-submit.
+    withRetry(
     async (requestState: any) => {
       // Mint inside each retry: a grant authorizes exactly one HTTP request.
       const nativeHeaders = options.gatewayDescriptor
@@ -5159,7 +5163,8 @@ function fetchJson(url, token, options: any = {}) {
         req.end()
       })
     },
-    { method: options.method || 'GET' }
+      { method: options.method || 'GET' }
+    )
   )
 }
 
