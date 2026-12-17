@@ -554,11 +554,32 @@ def _status_platform_key_allowed(key: object, configured: set[str] | None) -> bo
 _PRIVATE_PLATFORM_ENTRY_KEYS = frozenset({"writer_pid", "writer_start_time"})
 
 
+def _is_run_metrics_payload(value: Any) -> bool:
+    """True iff *value* matches the api_server run-metrics wire contract expected by Mobile."""
+    if not isinstance(value, dict):
+        return False
+    active_runs = value.get("active_runs")
+    stored_runs = value.get("stored_runs")
+    return (
+        isinstance(active_runs, int)
+        and not isinstance(active_runs, bool)
+        and isinstance(stored_runs, int)
+        and not isinstance(stored_runs, bool)
+    )
+
+
 def _public_platform_entry(value: Any) -> Any:
-    """Strip writer-identity stamps from a platform entry before projection."""
+    """Strip writer-identity stamps and guard the ``metrics`` wire contract before projection."""
     if not isinstance(value, dict):
         return value
-    return {k: v for k, v in value.items() if k not in _PRIVATE_PLATFORM_ENTRY_KEYS}
+    entry = {k: v for k, v in value.items() if k not in _PRIVATE_PLATFORM_ENTRY_KEYS}
+    if "metrics" in entry:
+        raw_metrics = entry["metrics"]
+        if not _is_run_metrics_payload(raw_metrics):
+            entry.pop("metrics", None)
+            if isinstance(raw_metrics, dict) and raw_metrics and "transport_metrics" not in entry:
+                entry["transport_metrics"] = raw_metrics
+    return entry
 
 
 def _merge_profile_gateway_platforms(gateway_platforms: dict, profile_platforms: dict) -> dict:

@@ -655,6 +655,92 @@ class TestRuntimeStatusBackgroundWriter:
         assert api_status["metrics"]["metrics_today"]["requests"] == 3
         assert api_status["metrics"]["metrics_today"]["tokens"] == 42
 
+    def test_write_runtime_status_records_platform_transport_metrics_and_preserves_unset(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        status.write_runtime_status(
+            platform="api_server",
+            platform_state="connected",
+            platform_metrics={"active_runs": 1, "stored_runs": 4},
+        )
+        status.write_runtime_status(
+            platform="buzz",
+            platform_state="connected",
+            platform_transport_metrics={"reconnect_count": 1, "consecutive_failures": 0},
+        )
+
+        payload = status.read_runtime_status()
+        buzz_status = payload["platforms"]["buzz"]
+        api_status = payload["platforms"]["api_server"]
+        assert buzz_status["transport_metrics"] == {
+            "reconnect_count": 1,
+            "consecutive_failures": 0,
+        }
+        assert "metrics" not in buzz_status
+        assert api_status["metrics"] == {"active_runs": 1, "stored_runs": 4}
+        assert "transport_metrics" not in api_status
+
+        # Subsequent updates omitting metric kwargs (_UNSET) must preserve both keys.
+        status.write_runtime_status(
+            platform="buzz",
+            platform_state="retrying",
+            error_code="ws_connection_closed",
+        )
+        status.write_runtime_status(
+            platform="api_server",
+            platform_state="connected",
+        )
+        merged = status.read_runtime_status()
+        assert merged["platforms"]["buzz"]["transport_metrics"] == {
+            "reconnect_count": 1,
+            "consecutive_failures": 0,
+        }
+        assert "metrics" not in merged["platforms"]["buzz"]
+        assert merged["platforms"]["api_server"]["metrics"] == {
+            "active_runs": 1,
+            "stored_runs": 4,
+        }
+
+    def test_write_runtime_status_none_pops_platform_metrics_and_transport_metrics(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        status.write_runtime_status(
+            platform="buzz",
+            platform_state="connected",
+            platform_metrics={"reconnect_count": 2, "consecutive_failures": 1},
+            platform_transport_metrics={"reconnect_count": 2, "consecutive_failures": 0},
+        )
+        seeded = status.read_runtime_status()["platforms"]["buzz"]
+        assert "metrics" in seeded and "transport_metrics" in seeded
+
+        status.write_runtime_status(
+            platform="buzz",
+            platform_state="connected",
+            platform_metrics=None,
+            platform_transport_metrics={"reconnect_count": 3, "consecutive_failures": 0},
+        )
+        raw_after_metrics_pop = json.loads((tmp_path / "gateway_state.json").read_text(encoding="utf-8"))
+        buzz_after_metrics_pop = raw_after_metrics_pop["platforms"]["buzz"]
+        assert "metrics" not in buzz_after_metrics_pop
+        assert buzz_after_metrics_pop["transport_metrics"] == {
+            "reconnect_count": 3,
+            "consecutive_failures": 0,
+        }
+
+        status.write_runtime_status(
+            platform="buzz",
+            platform_state="connected",
+            platform_transport_metrics=None,
+        )
+        raw_after_transport_pop = json.loads((tmp_path / "gateway_state.json").read_text(encoding="utf-8"))
+        buzz_after_transport_pop = raw_after_transport_pop["platforms"]["buzz"]
+        assert "metrics" not in buzz_after_transport_pop
+        assert "transport_metrics" not in buzz_after_transport_pop
+
 
 class TestGetProcessStartTime:
     """Start-time fingerprint backing the PID-reuse guard (#43846 / #50468).

@@ -1314,16 +1314,18 @@ async def test_websocket_loop_http_502_burst_degraded_status_metrics_recovery_wa
     assert retrying_updates[0]["retrying_since"] is not None
     assert retrying_updates[1]["retrying_since"] == retrying_updates[0]["retrying_since"]
     assert retrying_updates[2]["retrying_since"] == retrying_updates[0]["retrying_since"]
-    assert [u["platform_metrics"]["consecutive_failures"] for u in retrying_updates] == [1, 2, 3]
+    assert [u["platform_transport_metrics"]["consecutive_failures"] for u in retrying_updates] == [1, 2, 3]
+    assert all(u["platform_metrics"] is None for u in retrying_updates)
 
     assert len(connected_updates) == 1
     recovered = connected_updates[0]
     assert recovered["error_code"] is None
     assert recovered["error_message"] is None
     assert recovered["retrying_since"] is None
-    assert recovered["platform_metrics"]["reconnect_count"] == 1
-    assert recovered["platform_metrics"]["consecutive_failures"] == 0
-    assert recovered["platform_metrics"]["last_disconnect_code"] == "ws_handshake_http_5xx"
+    assert recovered["platform_metrics"] is None
+    assert recovered["platform_transport_metrics"]["reconnect_count"] == 1
+    assert recovered["platform_transport_metrics"]["consecutive_failures"] == 0
+    assert recovered["platform_transport_metrics"]["last_disconnect_code"] == "ws_handshake_http_5xx"
 
     # Durable since cursor preserved across HTTP 502 burst
     channel_reqs = [flt for _, flt in subscribed_filters if flt.get("#h") == [CHANNEL]]
@@ -1618,4 +1620,54 @@ def test_yaml_bridge_ws_tuning_keys_precedence_and_profile_scope_isolation(monke
         assert key not in _os.environ
     assert scoped_bridged["ws_open_timeout"] == 50
     assert scoped_bridged["ws_app_keepalive_interval"] == 35
+
+
+def test_buzz_status_writes_publish_transport_metrics_and_purge_legacy_metrics_from_gateway_state(
+    monkeypatch, tmp_path
+):
+    from datetime import UTC, datetime
+    from gateway import status as gw_status
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(gw_status, "_runtime_status_state_path", None)
+    monkeypatch.setattr(gw_status, "_runtime_status_state", None)
+
+    # Simulate pre-upgrade gateway_state.json carrying legacy platforms.buzz.metrics.
+    gw_status.write_runtime_status(
+        gateway_state="running",
+        platform="buzz",
+        platform_state="connected",
+        platform_metrics={"reconnect_count": 4, "consecutive_failures": 1},
+    )
+    assert "metrics" in gw_status.read_runtime_status()["platforms"]["buzz"]
+
+    adapter = _make_adapter()
+    adapter._runtime_status_platform_key = "buzz"
+    tracker = adapter._get_ws_reconnect()
+    tracker.record_connected(
+        now_mono=10.0,
+        now_utc=datetime(2026, 12, 17, 12, 0, 0, tzinfo=UTC),
+    )
+    tracker.record_disconnect(
+        RuntimeError("no close frame received or sent"),
+        now_mono=30.0,
+        now_utc=datetime(2026, 12, 17, 12, 0, 20, tzinfo=UTC),
+    )
+
+    adapter._mark_degraded()
+    assert gw_status._get_runtime_status_writer().flush(timeout=2.0)
+    degraded_buzz = gw_status.read_runtime_status()["platforms"]["buzz"]
+    assert "metrics" not in degraded_buzz
+    assert degraded_buzz["transport_metrics"]["consecutive_failures"] == 1
+
+    tracker.record_connected(
+        now_mono=32.5,
+        now_utc=datetime(2026, 12, 17, 12, 0, 22, tzinfo=UTC),
+    )
+    adapter._mark_connected(listener_base="wss://test.relay")
+    assert gw_status._get_runtime_status_writer().flush(timeout=2.0)
+    connected_buzz = gw_status.read_runtime_status()["platforms"]["buzz"]
+    assert "metrics" not in connected_buzz
+    assert connected_buzz["transport_metrics"]["reconnect_count"] == 1
+    assert connected_buzz["transport_metrics"]["consecutive_failures"] == 0
 

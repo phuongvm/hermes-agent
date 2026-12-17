@@ -657,7 +657,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             error_message=None,
             retrying_since=None,
             listener_base=listener_base or getattr(self, "_bound_listener_base", None),
-            platform_metrics=tracker.snapshot_metrics(),
+            platform_transport_metrics=tracker.snapshot_metrics(),
+            platform_metrics=None,
         )
 
     def _mark_degraded(self) -> None:
@@ -668,7 +669,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             "platform_state": "retrying",
             "error_code": self.DEGRADED_STATUS_CODE,
             "error_message": self.DEGRADED_STATUS_MESSAGE,
-            "platform_metrics": tracker.snapshot_metrics(),
+            "platform_transport_metrics": tracker.snapshot_metrics(),
+            "platform_metrics": None,
         }
         if tracker.retrying_since is not None:
             status_kwargs["retrying_since"] = tracker.retrying_since
