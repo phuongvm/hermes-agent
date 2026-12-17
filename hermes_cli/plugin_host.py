@@ -233,6 +233,9 @@ class PluginHost:
         entries = [os.path.abspath(p or os.curdir) for p in inherited.split(os.pathsep)] if inherited else []
         env["PYTHONPATH"] = os.pathsep.join([repo_root, *entries])
         env.setdefault("HERMES_PLUGIN_HOST_LOG_LEVEL", "WARNING")
+        # Cap OpenBLAS's per-process arena commit (~739 MB on Windows when numpy loads scipy-openblas64
+        # with default per-core threads) while letting an explicit profile .env or operator env win.
+        env.setdefault("OPENBLAS_NUM_THREADS", "1")
         from hermes_cli.plugin_isolation import HOST_PROCESS_ENV
         env[HOST_PROCESS_ENV] = "1"
         return env

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import errno
 import os
 import re
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Mapping, NamedTuple, NoReturn, Sequence
 
@@ -752,53 +754,342 @@ def _child_expanduser(value: str, env: Mapping[str, str]) -> str | None:
     return home + value[1:] if home else None
 
 
-def _repo_filter_names(git: str, cwd: str | os.PathLike[str], env: Mapping[str, str]) -> list[str] | None:
-    """Filter-command and include keys git would load for the repository at *cwd*, or None when
-    discovery cannot be trusted (see :func:`noninteractive_repo_git_env`)."""
+_DISCOVERY_CACHE_TTL_S = 60.0
+_DISCOVERY_CACHE_MAX_ENTRIES = 64
+_REPO_CACHE_MAX_ENTRIES = 256
+_discovery_cache_lock = threading.Lock()
+
+
+def _discovery_monotonic() -> float:
+    return time.monotonic()
+
+
+class _WatchedStamp(NamedTuple):
+    path: Path
+    stamp: tuple | None
+    always_digest: bool
+
+
+class _RepoFilterCacheEntry(NamedTuple):
+    names: tuple[str, ...]
+    watches: tuple[_WatchedStamp, ...]
+    expires_at: float
+
+
+class _RepoSubmoduleCacheEntry(NamedTuple):
+    roots: tuple[Path, ...]
+    watches: tuple[_WatchedStamp, ...]
+    gitlinks: tuple[tuple[Path, bool], ...]
+    expires_at: float
+
+
+class _DiscoveryCacheEntry(NamedTuple):
+    overrides: tuple[tuple[str, str], ...]
+    has_filter_keys: bool
+    partial: bool
+    watches: tuple[_WatchedStamp, ...]
+    gitlinks: tuple[tuple[Path, bool], ...]
+    expires_at: float
+
+
+_discovery_cache: OrderedDict[tuple, _DiscoveryCacheEntry] = OrderedDict()
+_repo_filter_cache: OrderedDict[tuple, _RepoFilterCacheEntry] = OrderedDict()
+_repo_submodule_cache: OrderedDict[tuple, _RepoSubmoduleCacheEntry] = OrderedDict()
+
+
+def _read_gitfile_dir(dot_git: Path, owner_dir: Path) -> Path | None:
+    try:
+        if os.path.islink(dot_git) or not dot_git.is_file():
+            return None
+        raw_bytes = dot_git.read_bytes()
+    except OSError:
+        return None
+    if len(raw_bytes) > 8192:
+        return None
+    first_line = raw_bytes.decode("utf-8", _DISCOVERY_DECODE).splitlines()
+    if not first_line or not first_line[0].startswith("gitdir:"):
+        return None
+    target = first_line[0][len("gitdir:") :].strip()
+    if not target:
+        return None
+    try:
+        resolved = Path(os.path.realpath(owner_dir / target))
+        return resolved if resolved.is_dir() else None
+    except OSError:
+        return None
+
+
+def _resolve_common_dir(git_dir: Path) -> Path | None:
+    commondir = git_dir / "commondir"
+    if not os.path.lexists(commondir):
+        return git_dir
+    try:
+        if not commondir.is_file():
+            return None
+        rel = commondir.read_text(encoding="utf-8", errors=_DISCOVERY_DECODE).rstrip("\r\n")
+        if not rel:
+            return None
+        resolved = Path(os.path.realpath(git_dir / rel))
+        return resolved if resolved.is_dir() else None
+    except OSError:
+        return None
+
+
+def _resolve_git_layout(cwd: str | os.PathLike[str]) -> tuple[Path, Path, Path] | None:
+    """Resolve ``(toplevel, git_dir, common_dir)`` for a standard repo, linked worktree, or submodule.
+
+    Stops at the first ``.git`` entry encountered while walking upward (matching git's own search)
+    and returns ``None`` for non-repositories, bare repositories, or unreadable metadata so callers
+    fall through to uncached discovery fail-closed.
+    """
+    try:
+        cur = Path(os.path.realpath(os.fspath(cwd)))
+        if not cur.is_dir():
+            return None
+    except OSError:
+        return None
+    while True:
+        dot_git = cur / ".git"
+        if os.path.lexists(dot_git):
+            try:
+                git_dir = Path(os.path.realpath(dot_git)) if os.path.isdir(dot_git) else _read_gitfile_dir(dot_git, cur)
+            except OSError:
+                return None
+            if git_dir is None:
+                return None
+            common_dir = _resolve_common_dir(git_dir)
+            if common_dir is None:
+                return None
+            if not ((common_dir / "config").is_file() or (git_dir / "config").is_file() or (git_dir / "HEAD").is_file()):
+                return None
+            return cur, git_dir, common_dir
+        parent = cur.parent
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def _repo_config_watch_paths(git_dir: Path, common_dir: Path) -> tuple[Path, ...]:
+    candidates = (
+        common_dir / "config",
+        git_dir / "config",
+        common_dir / "config.worktree",
+        git_dir / "config.worktree",
+        git_dir / "HEAD",
+    )
+    return tuple(dict.fromkeys(candidates))
+
+
+def _repo_index_watch_paths(toplevel: Path, git_dir: Path) -> tuple[Path, ...]:
+    return (git_dir / "index", toplevel / ".gitmodules")
+
+
+def _capture_watch_stamp(path: Path, *, always_digest: bool = False) -> tuple[bool, tuple | None]:
+    try:
+        from utils import file_cache_version
+    except ModuleNotFoundError:
+        return False, None
+    try:
+        return True, file_cache_version(path, always_digest=always_digest)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return True, None
+        return False, None
+
+
+def _build_watch_stamps(
+    paths: Sequence[Path],
+    prior: Mapping[Path, _WatchedStamp] | None = None,
+) -> tuple[_WatchedStamp, ...] | None:
+    stamps: list[_WatchedStamp] = []
+    for path in dict.fromkeys(paths):
+        prev = prior.get(path) if prior is not None else None
+        force_digest = bool(prev is not None and prev.always_digest)
+        ok, stamp = _capture_watch_stamp(path, always_digest=force_digest)
+        if not ok:
+            return None
+        # When a file is <2s old at store time, file_cache_version includes a content digest;
+        # keep hashing that entry on warm reads so crossing the 2s age mark (even mid-discovery)
+        # never false-invalidates and same-tick in-place edits never slip past. Settled (>2s)
+        # files pay only stat().
+        needs_digest = force_digest or bool(stamp is not None and stamp[-1])
+        stamps.append(_WatchedStamp(path, stamp, needs_digest))
+    return tuple(stamps)
+
+
+def _stamps_still_match(
+    watches: Sequence[_WatchedStamp],
+    gitlinks: Sequence[tuple[Path, bool]] = (),
+) -> bool:
+    for dot_git, expected_present in gitlinks:
+        if os.path.lexists(dot_git) != expected_present:
+            return False
+    for watched in watches:
+        ok, current = _capture_watch_stamp(watched.path, always_digest=watched.always_digest)
+        if not ok or current != watched.stamp:
+            return False
+    return True
+
+
+def _env_discovery_scope_key(clean: Mapping[str, str]) -> tuple:
+    return (
+        _safe_directory_cache_key(clean),
+        clean.get("HOME"),
+        clean.get("USERPROFILE"),
+        clean.get("HOMEDRIVE"),
+        clean.get("HOMEPATH"),
+    )
+
+
+def _discovery_cache_key(
+    cwd: str | os.PathLike[str],
+    clean: Mapping[str, str],
+    git: str,
+    version: tuple[int, int, int],
+) -> tuple[tuple | None, tuple[Path, Path, Path] | None, tuple | None]:
+    if clean.get("GIT_CEILING_DIRECTORIES") or clean.get("GIT_DISCOVERY_ACROSS_FILESYSTEM"):
+        return None, None, None
+    layout = _resolve_git_layout(cwd)
+    if layout is None:
+        return None, None, None
+    toplevel, git_dir, common_dir = layout
+    scope_key = _env_discovery_scope_key(clean)
+    key = (git, version, str(toplevel), str(git_dir), str(common_dir), scope_key)
+    return key, layout, scope_key
+
+
+def _lru_lookup(cache: OrderedDict, key: tuple, gitlinks_attr: bool = False):
+    now = _discovery_monotonic()
+    with _discovery_cache_lock:
+        entry = cache.get(key)
+        if entry is None:
+            return None
+        if now >= entry.expires_at:
+            cache.pop(key, None)
+            return None
+        cache.move_to_end(key)
+    gitlinks = entry.gitlinks if gitlinks_attr else ()
+    if _stamps_still_match(entry.watches, gitlinks):
+        return entry
+    with _discovery_cache_lock:
+        if cache.get(key) is entry:
+            cache.pop(key, None)
+    return None
+
+
+def _lru_store(cache: OrderedDict, key: tuple, entry: object, max_entries: int) -> None:
+    with _discovery_cache_lock:
+        cache[key] = entry
+        cache.move_to_end(key)
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
+
+
+def _resolve_include_target(origin_path: Path, value: str, env: Mapping[str, str]) -> Path | None:
+    if value.startswith("%(prefix)/") or not _round_trips(value):
+        return None
+    expanded = _child_expanduser(value, env)
+    if expanded is None:
+        return None
+    try:
+        return (origin_path.parent / expanded).resolve()
+    except OSError:
+        return None
+
+
+def _resolve_strict_origin(
+    git: str,
+    cwd: str | os.PathLike[str],
+    env: Mapping[str, str],
+    origin: str,
+    toplevel: Path | None,
+) -> tuple[Path | None, Path | None]:
+    if not origin.startswith("file:"):
+        return None, toplevel
+    origin_path = Path(origin[len("file:") :])
+    if not origin_path.is_absolute():
+        # git prints repo-local origins relative to the worktree top level, not to *cwd*.
+        if toplevel is None:
+            top = _discovery_probe(git, ["-C", str(cwd), "rev-parse", "--show-toplevel"], env)
+            if top is None or top.returncode != 0:
+                return None, None
+            toplevel = Path(top.stdout.removesuffix("\n"))  # a checkout path may end in a space
+        origin_path = toplevel / origin_path
+    return origin_path, toplevel
+
+
+def _watch_origin_and_include(
+    origin: str,
+    key: str,
+    value: str,
+    base_top: Path | None,
+    env: Mapping[str, str],
+    watches: list[Path],
+) -> bool:
+    if not origin.startswith("file:"):
+        return False
+    origin_path = Path(origin[len("file:") :])
+    if not origin_path.is_absolute():
+        if base_top is None:
+            return False
+        origin_path = base_top / origin_path
+    watches.append(origin_path)
+    if _INCLUDE_KEY.fullmatch(key):
+        inc_target = _resolve_include_target(origin_path, value, env)
+        if inc_target is None:
+            return False
+        watches.append(inc_target)
+    return True
+
+
+def _repo_filter_names_and_watches(
+    git: str,
+    cwd: str | os.PathLike[str],
+    env: Mapping[str, str],
+    default_toplevel: Path | None = None,
+) -> tuple[list[str], list[Path], bool] | None:
+    """Filter-command and include keys for *cwd*, plus watched config/include files for cache validation."""
     # bounded_probe_run, not subprocess.run: Windows' post-timeout communicate() can deadlock and
     # a bare spawn flashes a console. (Not bounded_git_probe: rc 1 = "no filters" is a verdict.)
     # One probe lists the filter keys and the include paths with their origin file: -z --show-origin
     # yields "file:<origin>", "<key>\n<value>" pairs.
     proc = _discovery_probe(
-        git, ["-C", str(cwd), "config", "--includes", "--show-origin", "-z", "--get-regexp",
-         _DISCOVERY_KEYS_REGEXP],
+        git,
+        ["-C", str(cwd), "config", "--includes", "--show-origin", "-z", "--get-regexp", _DISCOVERY_KEYS_REGEXP],
         env,
     )
     if proc is None or proc.returncode not in (0, 1):
         return None
     names: list[str] = []
     targets: set[Path] = set()
+    watches: list[Path] = []
+    cacheable = True
     toplevel: Path | None = None
     fields = proc.stdout.split("\0")
     for origin, entry in zip(fields[0::2], fields[1::2]):
         key, _, value = entry.partition("\n")
         if not _INCLUDE_IF_KEY.fullmatch(key):
             names.append(key)
+            if not _watch_origin_and_include(origin, key, value, toplevel or default_toplevel, env, watches):
+                cacheable = False
             continue
-        # ``%(prefix)/`` names git's install prefix, which this walk does not resolve.
-        if not origin.startswith("file:") or value.startswith("%(prefix)/") or not _round_trips(value):
+        origin_path, toplevel = _resolve_strict_origin(git, cwd, env, origin, toplevel)
+        if origin_path is None:
             return None
-        origin_path = Path(origin[len("file:"):])
-        if not origin_path.is_absolute():
-            # git prints repo-local origins relative to the worktree top level, not to *cwd*.
-            if toplevel is None:
-                top = _discovery_probe(git, ["-C", str(cwd), "rev-parse", "--show-toplevel"], env)
-                if top is None or top.returncode != 0:
-                    return None
-                toplevel = Path(top.stdout.removesuffix("\n"))  # a checkout path may end in a space
-            origin_path = toplevel / origin_path
+        watches.append(origin_path)
         # A relative include path resolves against the directory of the config file naming it.
-        expanded = _child_expanduser(value, env)
-        if expanded is None:
+        target = _resolve_include_target(origin_path, value, env)
+        if target is None:
             return None
-        target = (origin_path.parent / expanded).resolve()
+        watches.append(target)
         if target in targets or not target.exists():
             continue  # already read, or missing (git skips a missing include file)
         if not target.is_file() or len(targets) >= _MAX_INCLUDE_TARGETS:
             return None  # a FIFO/device/directory, or too many targets to read on every call
         targets.add(target)
         probe = _discovery_probe(
-            git, ["config", "--file", str(target), "--name-only", "-z", "--get-regexp", _DISCOVERY_KEYS_REGEXP],
+            git,
+            ["config", "--file", str(target), "--name-only", "-z", "--get-regexp", _DISCOVERY_KEYS_REGEXP],
             env,
         )
         if probe is None or probe.returncode not in (0, 1):
@@ -809,11 +1100,20 @@ def _repo_filter_names(git: str, cwd: str | os.PathLike[str], env: Mapping[str, 
             return None
         names.extend(found)
 
-    return names
+    return names, watches, cacheable
 
 
-def _initialized_submodules(git: str, cwd: str | os.PathLike[str], env: Mapping[str, str]) -> list[Path] | None:
-    """Checked-out submodule roots (gitlinks with a ``.git`` entry) of the repository at *cwd*."""
+def _repo_filter_names(git: str, cwd: str | os.PathLike[str], env: Mapping[str, str]) -> list[str] | None:
+    """Filter-command and include keys git would load for the repository at *cwd*, or None when
+    discovery cannot be trusted (see :func:`noninteractive_repo_git_env`)."""
+    found = _repo_filter_names_and_watches(git, cwd, env)
+    return found[0] if found is not None else None
+
+
+def _initialized_submodules_and_gitlinks(
+    git: str, cwd: str | os.PathLike[str], env: Mapping[str, str]
+) -> tuple[list[Path], tuple[tuple[Path, bool], ...]] | None:
+    """Checked-out submodule roots of *cwd* plus ``(dot_git_path, present)`` for every gitlink."""
     # ``:/`` lists the whole index from any subdirectory; paths stay relative to *cwd*. A non-zero
     # exit (not a repository, unreadable index) is "no submodules": status would die on the same
     # index read. Only a timeout is untrusted.
@@ -821,13 +1121,25 @@ def _initialized_submodules(git: str, cwd: str | os.PathLike[str], env: Mapping[
     if proc is None:
         return None
     if proc.returncode != 0:
-        return []
-    roots = []
+        return [], ()
+    roots: list[Path] = []
+    gitlinks: list[tuple[Path, bool]] = []
     for entry in proc.stdout.split("\0"):
         meta, _, path = entry.partition("\t")
-        if meta.startswith("160000 ") and os.path.lexists(Path(cwd) / path / ".git"):
-            roots.append(Path(cwd) / path)
-    return roots
+        if meta.startswith("160000 "):
+            sub_root = Path(cwd) / path
+            dot_git = sub_root / ".git"
+            present = os.path.lexists(dot_git)
+            gitlinks.append((dot_git, present))
+            if present:
+                roots.append(sub_root)
+    return roots, tuple(gitlinks)
+
+
+def _initialized_submodules(git: str, cwd: str | os.PathLike[str], env: Mapping[str, str]) -> list[Path] | None:
+    """Checked-out submodule roots (gitlinks with a ``.git`` entry) of the repository at *cwd*."""
+    found = _initialized_submodules_and_gitlinks(git, cwd, env)
+    return found[0] if found is not None else None
 
 
 def _read_git_version(git: str, env: Mapping[str, str]) -> tuple[int, int, int] | None:
@@ -908,43 +1220,9 @@ def noninteractive_repo_git_env(
     return guarded[1] if guarded else None
 
 
-def _guarded_workspace(
-    cwd: str | os.PathLike[str], base: Mapping[str, str] | None
-) -> tuple[str, dict[str, str]] | None:
-    """:func:`noninteractive_repo_git_env` with the absolute ``git`` its gate and discovery ran."""
-    clean = _workspace_base(base)
-    if not _git_usable(clean):
-        return None
-    env = noninteractive_git_env(clean)
-    # Every pin travels in GIT_CONFIG_COUNT/KEY/VALUE, which git before 2.31 ignores.
-    resolved = _workspace_git(env)
-    if resolved is None or resolved[1] < _MIN_WORKSPACE_GIT:
-        return None
-    git, version = resolved
-    # Transport of a workspace Hermes did not create (its automatic fetch/ls-remote, a lazy fetch): an
-    # empty GIT_PROXY_COMMAND skips the repository's ``core.gitProxy``, and GIT_ALLOW_PROTOCOL overrides
-    # its ``protocol.*.allow`` for ``ext::`` URLs and ``remote.<name>.vcs`` helpers. A caller's own
-    # values are kept; plugin and profile clones and user-clicked pushes use noninteractive_git_env.
-    env.setdefault("GIT_PROXY_COMMAND", "")
-    env.setdefault("GIT_ALLOW_PROTOCOL", _INTERNAL_GIT_PROTOCOLS)
-    # A partial clone fetches a missing object from its promisor remote without the caller's
-    # --upload-pack pin, so a repository-chosen uploadpack would run; automatic git fails soft instead.
-    env.update(NO_LAZY_FETCH_ENV)
-    # ``status``/``diff`` recurse into every checked-out submodule to report it dirty, and that
-    # nested git loads the SUBMODULE's own config, filters included (openai/codex#60669). The
-    # neutralizing overrides travel in the inherited env, so discover each submodule's names too.
-    names: list[str] = []
-    pending, visited = [Path(cwd)], 0
-    while pending:
-        repo = pending.pop()
-        visited += 1
-        found = _repo_filter_names(git, repo, env) if visited <= _MAX_SUBMODULE_REPOS else None
-        subs = _initialized_submodules(git, repo, env) if found is not None else None
-        if found is None or subs is None:
-            return None
-        names.extend(found)
-        pending.extend(subs)
-
+def _compile_filter_overrides(
+    names: Sequence[str],
+) -> tuple[tuple[tuple[str, str], ...], bool, bool] | None:
     keys: list[str] = []
     required: list[str] = []
     hooks: list[str] = []
@@ -971,24 +1249,219 @@ def _guarded_workspace(
                 required.append(required_key)
         if len(keys) + len(hooks) > _MAX_FILTER_KEYS:
             return None
+    overrides = [(key, "") for key in keys] + [(key, "false") for key in required + hooks]
+    if keys:
+        # With the filters emptied a stat refresh hashes raw bytes: `status` and `diff` must not write
+        # it back to the index, or a file that only the clean filter changes reads clean to the user.
+        overrides.append(("diff.autoRefreshIndex", "false"))
+    return tuple(overrides), bool(keys), partial
+
+
+def _apply_filter_overrides(
+    env: dict[str, str],
+    overrides: tuple[tuple[str, str], ...],
+    has_filter_keys: bool,
+) -> dict[str, str]:
+    start = int(env["GIT_CONFIG_COUNT"])  # always set by noninteractive_git_env
+    if has_filter_keys:
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+    for offset, (key, value) in enumerate(overrides):
+        env[f"GIT_CONFIG_KEY_{start + offset}"] = key
+        env[f"GIT_CONFIG_VALUE_{start + offset}"] = value
+    env["GIT_CONFIG_COUNT"] = str(start + len(overrides))
+    return env
+
+
+def _post_stamps_consistent(
+    watch_paths: Sequence[Path],
+    pre: Sequence[_WatchedStamp],
+) -> tuple[_WatchedStamp, ...] | None:
+    prior = {item.path: item for item in pre}
+    post = _build_watch_stamps(watch_paths, prior=prior)
+    if post is None:
+        return None
+    by_path = {item.path: item for item in post}
+    if not all((cur := by_path.get(p)) is not None and cur.stamp == orig.stamp for p, orig in prior.items()):
+        return None
+    return post
+
+
+def _cached_repo_filters(
+    git: str,
+    version: tuple[int, int, int],
+    repo: Path,
+    layout: tuple[Path, Path, Path] | None,
+    scope_key: tuple | None,
+    env: Mapping[str, str],
+) -> tuple[tuple[str, ...], tuple[_WatchedStamp, ...] | None] | None:
+    if layout is None or scope_key is None:
+        found = _repo_filter_names_and_watches(git, repo, env)
+        return (tuple(found[0]), None) if found is not None else None
+    toplevel, git_dir, common_dir = layout
+    key = (git, version, str(toplevel), str(git_dir), str(common_dir), scope_key)
+    hit: _RepoFilterCacheEntry | None = _lru_lookup(_repo_filter_cache, key)
+    if hit is not None:
+        return hit.names, hit.watches
+    base_paths = _repo_config_watch_paths(git_dir, common_dir)
+    pre = _build_watch_stamps(base_paths)
+    found = _repo_filter_names_and_watches(git, toplevel, env, default_toplevel=toplevel)
+    if found is None:
+        return None
+    repo_names, extra_watches, repo_cacheable = found
+    names_tuple = tuple(repo_names)
+    if not repo_cacheable or pre is None:
+        return names_tuple, None
+    post = _post_stamps_consistent((*base_paths, *extra_watches), pre)
+    if post is None:
+        return names_tuple, None
+    entry = _RepoFilterCacheEntry(names_tuple, post, _discovery_monotonic() + _DISCOVERY_CACHE_TTL_S)
+    _lru_store(_repo_filter_cache, key, entry, _REPO_CACHE_MAX_ENTRIES)
+    return names_tuple, post
+
+
+def _cached_repo_submodules(
+    git: str,
+    version: tuple[int, int, int],
+    repo: Path,
+    layout: tuple[Path, Path, Path] | None,
+    env: Mapping[str, str],
+) -> tuple[tuple[Path, ...], tuple[tuple[Path, bool], ...], tuple[_WatchedStamp, ...] | None] | None:
+    if layout is None:
+        subs = _initialized_submodules_and_gitlinks(git, repo, env)
+        return (tuple(subs[0]), subs[1], None) if subs is not None else None
+    toplevel, git_dir, _ = layout
+    key = (git, version, str(toplevel), str(git_dir))
+    hit: _RepoSubmoduleCacheEntry | None = _lru_lookup(_repo_submodule_cache, key, gitlinks_attr=True)
+    if hit is not None:
+        return hit.roots, hit.gitlinks, hit.watches
+    base_paths = _repo_index_watch_paths(toplevel, git_dir)
+    pre = _build_watch_stamps(base_paths)
+    subs = _initialized_submodules_and_gitlinks(git, toplevel, env)
+    if subs is None:
+        return None
+    roots, gitlinks = tuple(subs[0]), subs[1]
+    if pre is None:
+        return roots, gitlinks, None
+    post = _post_stamps_consistent(base_paths, pre)
+    if post is None:
+        return roots, gitlinks, None
+    entry = _RepoSubmoduleCacheEntry(roots, post, gitlinks, _discovery_monotonic() + _DISCOVERY_CACHE_TTL_S)
+    _lru_store(_repo_submodule_cache, key, entry, _REPO_CACHE_MAX_ENTRIES)
+    return roots, gitlinks, post
+
+
+def _dedup_watched_stamps(stamps: Sequence[_WatchedStamp]) -> tuple[_WatchedStamp, ...]:
+    by_path: dict[Path, _WatchedStamp] = {}
+    for item in stamps:
+        existing = by_path.get(item.path)
+        if existing is None or (item.always_digest and not existing.always_digest):
+            by_path[item.path] = item
+    return tuple(by_path.values())
+
+
+def _discover_workspace_filters(
+    git: str,
+    version: tuple[int, int, int],
+    root: Path,
+    env: Mapping[str, str],
+    *,
+    scope_key: tuple | None,
+) -> tuple[tuple[tuple[str, str], ...], bool, bool, _DiscoveryCacheEntry | None] | None:
+    """Walk *root* and its initialized submodules, reusing per-repo filter and index caches."""
+    names: list[str] = []
+    watches: list[_WatchedStamp] = []
+    gitlinks: list[tuple[Path, bool]] = []
+    can_cache = scope_key is not None
+    pending, visited = [root], 0
+    while pending:
+        repo = pending.pop()
+        visited += 1
+        if visited > _MAX_SUBMODULE_REPOS:
+            return None
+        repo_layout = _resolve_git_layout(repo) if scope_key is not None else None
+        if repo_layout is None:
+            can_cache = False
+        filt = _cached_repo_filters(git, version, repo, repo_layout, scope_key, env)
+        if filt is None:
+            return None
+        subs = _cached_repo_submodules(git, version, repo, repo_layout, env)
+        if subs is None:
+            return None
+        repo_names, filt_watches = filt
+        sub_roots, repo_gitlinks, sub_watches = subs
+        names.extend(repo_names)
+        if filt_watches is None or sub_watches is None:
+            can_cache = False
+        elif can_cache:
+            watches.extend(filt_watches)
+            watches.extend(sub_watches)
+            gitlinks.extend(repo_gitlinks)
+        pending.extend(sub_roots)
+
+    compiled = _compile_filter_overrides(names)
+    if compiled is None:
+        return None
+    overrides, has_filter_keys, partial = compiled
+    entry: _DiscoveryCacheEntry | None = None
+    if can_cache:
+        entry = _DiscoveryCacheEntry(
+            overrides=overrides,
+            has_filter_keys=has_filter_keys,
+            partial=partial,
+            watches=_dedup_watched_stamps(watches),
+            gitlinks=tuple(gitlinks),
+            expires_at=_discovery_monotonic() + _DISCOVERY_CACHE_TTL_S,
+        )
+    return overrides, has_filter_keys, partial, entry
+
+
+def _guarded_workspace(
+    cwd: str | os.PathLike[str], base: Mapping[str, str] | None
+) -> tuple[str, dict[str, str]] | None:
+    """:func:`noninteractive_repo_git_env` with the absolute ``git`` its gate and discovery ran."""
+    clean = _workspace_base(base)
+    if not _git_usable(clean):
+        return None
+    env = noninteractive_git_env(clean)
+    # Every pin travels in GIT_CONFIG_COUNT/KEY/VALUE, which git before 2.31 ignores.
+    resolved = _workspace_git(env)
+    if resolved is None or resolved[1] < _MIN_WORKSPACE_GIT:
+        return None
+    git, version = resolved
+    # Transport of a workspace Hermes did not create (its automatic fetch/ls-remote, a lazy fetch): an
+    # empty GIT_PROXY_COMMAND skips the repository's ``core.gitProxy``, and GIT_ALLOW_PROTOCOL overrides
+    # its ``protocol.*.allow`` for ``ext::`` URLs and ``remote.<name>.vcs`` helpers. A caller's own
+    # values are kept; plugin and profile clones and user-clicked pushes use noninteractive_git_env.
+    env.setdefault("GIT_PROXY_COMMAND", "")
+    env.setdefault("GIT_ALLOW_PROTOCOL", _INTERNAL_GIT_PROTOCOLS)
+    # A partial clone fetches a missing object from its promisor remote without the caller's
+    # --upload-pack pin, so a repository-chosen uploadpack would run; automatic git fails soft instead.
+    env.update(NO_LAZY_FETCH_ENV)
+
+    cache_key, layout, scope_key = _discovery_cache_key(cwd, clean, git, version)
+    if cache_key is not None:
+        cached: _DiscoveryCacheEntry | None = _lru_lookup(_discovery_cache, cache_key, gitlinks_attr=True)
+        if cached is not None:
+            if cached.partial and not _lazy_fetch_honoured(git, version, env):
+                return None
+            return git, _apply_filter_overrides(env, cached.overrides, cached.has_filter_keys)
+
+    # ``status``/``diff`` recurse into every checked-out submodule to report it dirty, and that
+    # nested git loads the SUBMODULE's own config, filters included (openai/codex#60669). The
+    # neutralizing overrides travel in the inherited env, so discover each submodule's names too.
+    start_root = layout[0] if layout is not None else Path(cwd)
+    discovered = _discover_workspace_filters(git, version, start_root, env, scope_key=scope_key)
+    if discovered is None:
+        return None
+    overrides, has_filter_keys, partial, cache_entry = discovered
     # A lazy fetch does not inherit the callers' --upload-pack pin; older git ignores
     # GIT_NO_LAZY_FETCH, so automatic git in a partial clone (or one of its submodules) is refused there
     # unless the probe shows this binary carries a backport of it.
     if partial and not _lazy_fetch_honoured(git, version, env):
         return None
-
-    start = int(env["GIT_CONFIG_COUNT"])  # always set by noninteractive_git_env
-    overrides = [(key, "") for key in keys] + [(key, "false") for key in required + hooks]
-    if keys:
-        # With the filters emptied a stat refresh hashes raw bytes: `status` and `diff` must not write
-        # it back to the index, or a file that only the clean filter changes reads clean to the user.
-        env["GIT_OPTIONAL_LOCKS"] = "0"
-        overrides.append(("diff.autoRefreshIndex", "false"))
-    for offset, (key, value) in enumerate(overrides):
-        env[f"GIT_CONFIG_KEY_{start + offset}"] = key
-        env[f"GIT_CONFIG_VALUE_{start + offset}"] = value
-    env["GIT_CONFIG_COUNT"] = str(start + len(overrides))
-    return git, env
+    if cache_key is not None and cache_entry is not None:
+        _lru_store(_discovery_cache, cache_key, cache_entry, _DISCOVERY_CACHE_MAX_ENTRIES)
+    return git, _apply_filter_overrides(env, overrides, has_filter_keys)
 
 
 class WorkspaceGit(NamedTuple):
