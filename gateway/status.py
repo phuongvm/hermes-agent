@@ -1107,32 +1107,22 @@ def _prepare_runtime_status_update(
         ))
         if platform is not _UNSET:
             platform_payload = copy.deepcopy(payload["platforms"].get(platform, {}))
-            if not isinstance(platform_payload, dict):
-                platform_payload = {}
+            platform_payload = platform_payload if isinstance(platform_payload, dict) else {}
             if platform_state == "connected":
                 needs_attention = False if needs_attention is _UNSET else needs_attention
                 retrying_since = None if retrying_since is _UNSET else retrying_since
             _apply_set_fields(platform_payload, (
                 ("state", platform_state, None), ("error_code", error_code, None),
-                ("error_message", error_message, None),
-                ("needs_attention", needs_attention, bool),
-                ("retrying_since", retrying_since, None),
-                ("ingress_url", ingress_url, None),
-                ("listener_base", listener_base, None),
-            ))
-            for field_key, field_val in (
-                ("metrics", platform_metrics),
-                ("transport_metrics", platform_transport_metrics),
-            ):
-                if field_val is _UNSET:
-                    continue
+                ("error_message", error_message, None), ("needs_attention", needs_attention, bool),
+                ("retrying_since", retrying_since, None), ("ingress_url", ingress_url, None),
+                ("listener_base", listener_base, None)))
+            for field_key, field_val in (("metrics", platform_metrics), ("transport_metrics", platform_transport_metrics)):
                 if field_val is None:
                     platform_payload.pop(field_key, None)
-                else:
+                elif field_val is not _UNSET:
                     platform_payload[field_key] = field_val
             platform_payload.update(
-                updated_at=_utc_now_iso(), writer_pid=current_record["pid"],
-                writer_start_time=current_record["start_time"])
+                updated_at=_utc_now_iso(), writer_pid=current_record["pid"], writer_start_time=current_record["start_time"])
             payload["platforms"][platform] = platform_payload
         _runtime_status_state = payload
         return path, payload, previous_payload
