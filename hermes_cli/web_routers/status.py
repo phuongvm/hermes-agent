@@ -979,6 +979,15 @@ async def _collect_canonical_status_snapshot(
         status["install_id"] = install_id
 
     components = await _component_health(gateway, storage_component=storage_component)
+    # Secret sources (W0.2): present only when a source ran for this home. Status, failed source
+    # names and counts only (public payload): the missing env-var names stay out of it.
+    try:
+        from hermes_cli import secret_source_health
+        secrets_component = secret_source_health.health(profile_dir if profile_dir else hermes_home)
+    except Exception:
+        secrets_component = None
+    if secrets_component is not None:
+        components["secrets"] = secrets_component
     status["components"] = components
     status["overall"] = "ok" if all(item.get("status") == "ok" for item in components.values()) else "degraded"
     await _advisory_pressure(

@@ -48,6 +48,74 @@ logger = logging.getLogger(__name__)
 HOST = "hermes"
 _AUTOMATIC_SESSION_TITLE_SOURCES = frozenset({TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM})
 
+_MISSING_CRED_LOG_WINDOW_S = 300.0
+_missing_cred_clock = time.monotonic
+_missing_cred_log_lock = _threading.Lock()
+_missing_cred_log_state: dict[tuple[str, str], tuple[float, int]] = {}
+
+
+class HonchoMissingCredentialError(ValueError):
+    """Raised when ``HONCHO_API_KEY`` is declared by a secret source that is currently unresolved."""
+
+
+def _reset_missing_credential_log_for_tests() -> None:
+    with _missing_cred_log_lock:
+        _missing_cred_log_state.clear()
+
+
+def _is_honcho_key_secret_managed(raw_cfg_key: Any) -> bool:
+    """True when ``HONCHO_API_KEY`` is managed by an external secret source for the active profile."""
+    from hermes_cli import env_loader, secret_source_health
+
+    if isinstance(raw_cfg_key, str) and raw_cfg_key.strip() and secret_source_health.is_unresolved(raw_cfg_key):
+        return True
+    if env_loader.get_secret_source("HONCHO_API_KEY"):
+        return True
+    try:
+        home = get_hermes_home()
+    except Exception:
+        return False
+    snap = secret_source_health.health(home, include_names=True)
+    if snap is not None and "HONCHO_API_KEY" in (snap.get("missing") or ()):
+        return True
+    try:
+        secrets_cfg = env_loader._load_secrets_config(home)
+    except Exception:
+        secrets_cfg = {}
+    if isinstance(secrets_cfg, dict):
+        enabled = [
+            name for name, sec in secrets_cfg.items()
+            if name != "sources" and isinstance(sec, dict) and sec.get("enabled") is True
+        ]
+        if "HONCHO_API_KEY" in secret_source_health.declared_names(secrets_cfg, enabled):
+            return True
+    return False
+
+
+def _log_missing_credential_once(host: str) -> None:
+    from hermes_constants import hermes_home_key
+
+    try:
+        home_key = hermes_home_key(get_hermes_home())
+    except Exception:
+        home_key = "<default>"
+    bucket = (home_key, host or HOST)
+    now = _missing_cred_clock()
+    with _missing_cred_log_lock:
+        prev = _missing_cred_log_state.get(bucket)
+        if prev is not None and now - prev[0] < _MISSING_CRED_LOG_WINDOW_S:
+            _missing_cred_log_state[bucket] = (prev[0], prev[1] + 1)
+            return
+        suppressed = prev[1] if prev is not None else 0
+        _missing_cred_log_state[bucket] = (now, 0)
+    logger.warning(
+        "honcho_missing_credential host=%s env=HONCHO_API_KEY status=unresolved suppressed=%d "
+        "(skipping placeholder 'local' auth while secret source is unavailable)",
+        host or HOST,
+        suppressed,
+    )
+
+
 
 def _sanitize_url(url: str | None) -> str | None:
     """``url``, or None (with a warning) if it carries non-printable ASCII: a stray terminal
@@ -391,12 +459,16 @@ def resolve_effective_api_key(
     base_url: str | None = None,
     *,
     honcho_cfg: dict[str, Any] | None = None,
+    log_missing: bool = True,
 ) -> tuple[str | None, str]:
     """Single authoritative seam for effective Honcho bearer selection and provenance.
 
     Returns ``(effective_key, source)`` where ``source`` is one of ``honcho_json``,
-    ``env_jwt``, ``env_opt_in``, ``local_placeholder``, ``env``, or ``none``.
+    ``env_jwt``, ``env_opt_in``, ``local_placeholder``, ``missing_credential``,
+    ``env``, or ``none``.
     """
+    from hermes_cli import secret_source_health
+
     raw_attr = getattr(config, "raw", None)
     raw = raw_attr if isinstance(raw_attr, dict) else {}
     host = getattr(config, "host", HOST) or HOST
@@ -404,7 +476,11 @@ def resolve_effective_api_key(
     host_block = block if isinstance(block, dict) else {}
 
     raw_cfg_key = getattr(config, "api_key", None)
-    cfg_api_key = raw_cfg_key if isinstance(raw_cfg_key, str) and raw_cfg_key.strip() else None
+    cfg_api_key = (
+        raw_cfg_key.strip()
+        if isinstance(raw_cfg_key, str) and not secret_source_health.is_unresolved(raw_cfg_key)
+        else None
+    )
 
     if base_url is not None:
         effective_url = (_sanitize_url(base_url.strip()) or None) if isinstance(base_url, str) else None
@@ -423,11 +499,16 @@ def resolve_effective_api_key(
     host_key = host_block.get("apiKey")
     root_key = raw.get("apiKey")
     explicit_key = (
-        (host_key if isinstance(host_key, str) and host_key.strip() else None)
-        or (root_key if isinstance(root_key, str) and root_key.strip() else None)
+        (host_key.strip() if isinstance(host_key, str) and not secret_source_health.is_unresolved(host_key) else None)
+        or (root_key.strip() if isinstance(root_key, str) and not secret_source_health.is_unresolved(root_key) else None)
     )
     if explicit_key:
         return (cfg_api_key or explicit_key, "honcho_json")
+
+    if cfg_api_key is None and _is_honcho_key_secret_managed(raw_cfg_key):
+        if log_missing:
+            _log_missing_credential_once(host)
+        return (None, "missing_credential")
 
     if is_local:
         if _looks_like_jwt(cfg_api_key):
@@ -812,7 +893,18 @@ def get_honcho_client(config: HonchoClientConfig | None = None) -> Honcho:
     # Start with a live access token rather than 401ing an hour in.
     _refresh_oauth(config)
 
-    if not config.api_key and not config.base_url and not resolve_effective_base_url(config):
+    honcho_cfg_probe = _load_honcho_yaml_cfg(readonly=True)
+    effective_url_probe = resolve_effective_base_url(config, honcho_cfg=honcho_cfg_probe)
+    _, effective_source = resolve_effective_api_key(
+        config, effective_url_probe, honcho_cfg=honcho_cfg_probe
+    )
+    if effective_source == "missing_credential":
+        raise HonchoMissingCredentialError(
+            "Honcho API key (HONCHO_API_KEY) is managed by a secret source that is currently "
+            "unresolved; skipping Honcho connection instead of sending placeholder 'local' auth."
+        )
+
+    if not config.api_key and not config.base_url and not effective_url_probe:
         raise ValueError("Honcho API key not found. Get your API key at https://app.honcho.dev, "
                          "then run 'hermes honcho setup' or set HONCHO_API_KEY. "
                          "For local instances, set HONCHO_BASE_URL instead.")
@@ -848,7 +940,14 @@ def _build_client(config: HonchoClientConfig) -> Honcho:
         logger.info("Initializing Honcho client (host: %s, workspace: %s, base_url unset — SDK will resolve from environment=%s)",
                     config.host, config.workspace_id, config.environment)
 
-    api_key, _ = resolve_effective_api_key(config, base_url, honcho_cfg=honcho_cfg)
+    api_key, source = resolve_effective_api_key(
+        config, base_url, honcho_cfg=honcho_cfg, log_missing=False
+    )
+    if source == "missing_credential":
+        raise HonchoMissingCredentialError(
+            "Honcho API key (HONCHO_API_KEY) is managed by a secret source that is currently "
+            "unresolved; skipping Honcho connection instead of sending placeholder 'local' auth."
+        )
     kwargs: dict = {"workspace_id": config.workspace_id, "api_key": api_key, "environment": config.environment, "timeout": timeout}
     if base_url:
         # The SDK's route builders already carry the version prefix ("/v3/..."), so

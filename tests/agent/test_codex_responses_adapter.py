@@ -1272,7 +1272,7 @@ def test_chat_messages_to_responses_input_synthesizes_stub_for_orphaned_function
 
 def test_failed_turn_notice_skips_subagent_output_contract_retry_and_marks_failed():
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE
-    from tools.delegate_tool_child_run import _build_result_entry, _validate_child_output_schema
+    from agent.subagents.child_run import _build_result_entry, _validate_child_output_schema
 
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
     retry_calls = []

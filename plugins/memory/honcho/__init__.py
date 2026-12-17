@@ -291,6 +291,7 @@ class HonchoMemoryProvider(DialecticMixin, MemoryProvider):
     def _run_session_init(self, label: str) -> bool:
         """Run _do_session_init with the deferred kwargs; on failure discard the manager
         and (for auth or unresolved-peer failures) keep the detail for the one-time notice."""
+        from plugins.memory.honcho.client import HonchoMissingCredentialError
         from plugins.memory.honcho.session import HonchoAuthError
         from plugins.memory.honcho.session_peers import HonchoPeerUnresolvedError
 
@@ -302,6 +303,11 @@ class HonchoMemoryProvider(DialecticMixin, MemoryProvider):
         except Exception as e:
             self._manager = None
             self._session_initialized = False
+            if isinstance(e, HonchoMissingCredentialError):
+                # resolve_effective_api_key already emitted a rate-limited warning; keep deferred
+                # kwargs so the session self-heals once the secret source recovers (W1.2/W1.3).
+                logger.debug("Honcho %s session init deferred (missing credential): %s", label, e)
+                return False
             detail: object = e
             if isinstance(e, HonchoAuthError):
                 # Keep the auth detail so the one-time notice survives the manager discard.

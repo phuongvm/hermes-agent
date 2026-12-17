@@ -31,7 +31,7 @@ def test_timeout_line_names_outcome_and_the_timeout_setting_without_duplicating_
 def test_tier_floor_violation_and_invalid_params_preserve_typed_reason_and_exact_summary():
     from types import SimpleNamespace
     from agent.tier_floor_policy import TierFloorViolationError
-    from tools.delegate_tool_child_run import _SchemaOutcome, _build_result_entry
+    from agent.subagents.child_run import _SchemaOutcome, _build_result_entry
 
     child = SimpleNamespace(
         model="cb-agent-reviewer",

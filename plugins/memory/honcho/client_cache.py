@@ -65,7 +65,7 @@ def _credential_fingerprint(config: HonchoClientConfig | None) -> str:
             host = getattr(config, "host", HOST) or HOST
             basis = _fingerprint_basis(
                 _host_block(raw, host),
-                lambda: resolve_effective_api_key(config)[0] or "",
+                lambda: resolve_effective_api_key(config, log_missing=False)[0] or "",
             )
         else:
             # Ambient: correct on main threads; bound configs are the supported path for background threads.
@@ -75,7 +75,7 @@ def _credential_fingerprint(config: HonchoClientConfig | None) -> str:
             ambient_cfg = HonchoClientConfig.from_global_config()
             basis = _fingerprint_basis(
                 block,
-                lambda: resolve_effective_api_key(ambient_cfg)[0] or "",
+                lambda: resolve_effective_api_key(ambient_cfg, log_missing=False)[0] or "",
             )
         return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16] if basis else ""
     except Exception:

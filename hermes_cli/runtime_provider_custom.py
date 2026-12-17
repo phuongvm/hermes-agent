@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from hermes_cli.providers import custom_provider_aliases, custom_provider_slug, normalize_provider
@@ -20,6 +22,25 @@ from utils import base_url_hostname
 logger = logging.getLogger("hermes_cli.runtime_provider")
 
 _LLAMACPP_ALIASES = ("llamacpp", "llama.cpp", "llama-cpp")
+
+_EMPTY_KEY_ENV_LOG_WINDOW_S = 300.0
+_empty_key_env_clock = time.monotonic
+_empty_key_env_log_lock = threading.Lock()
+_empty_key_env_log_state: dict[tuple[str, str], tuple[float, int]] = {}
+
+
+def _reset_empty_key_env_log_for_tests() -> None:
+    with _empty_key_env_log_lock:
+        _empty_key_env_log_state.clear()
+
+
+def _empty_key_env_home_bucket() -> str:
+    try:
+        from hermes_constants import get_hermes_home, hermes_home_key
+
+        return hermes_home_key(get_hermes_home())
+    except Exception:
+        return "<default>"
 
 
 def _rp():
@@ -49,20 +70,42 @@ def _clean(value: Any) -> str:
 def _key_env_secret(entry: dict[str, Any], label: str) -> str:
     """The credential named by ``key_env`` / ``api_key_env`` on a config block, or "".
 
-    A declared variable that resolves to nothing is logged: every custom rung substitutes
-    ``no-key-required`` for an empty key (keyless local servers), so a misnamed or unexported
-    variable otherwise surfaces only as the provider's 401/403 (#67453). A block with no key_env at
-    all stays silent — that IS the keyless-server configuration. A ``providers:`` entry with a
-    declared credential never falls back to an implicit env key, so the placeholder is what it gets.
+    A declared variable that resolves to nothing is logged (rate-limited once per ``(home, key_env)``
+    per 300 s window with a ``suppressed=`` counter): every custom rung substitutes ``no-key-required``
+    for an empty key (keyless local servers), so a misnamed or unexported variable otherwise surfaces
+    only as the provider's 401/403 (#67453). A block with no key_env at all stays silent — that IS the
+    keyless-server configuration. A ``providers:`` entry with a declared credential never falls back to
+    an implicit env key, so the placeholder is what it gets.
     """
     key_env = _clean(entry.get("key_env") or entry.get("api_key_env"))
     if not key_env:
         return ""
     value = get_secret_str(key_env, "").strip()
+    bucket = (_empty_key_env_home_bucket(), key_env)
     if not value:
-        logger.warning("%s: key_env %s is set but the variable is empty/unset — unless another credential "
-                       "is configured for it, the request carries the placeholder no-key-required and the "
-                       "endpoint will reject it", label, key_env)
+        now = _empty_key_env_clock()
+        with _empty_key_env_log_lock:
+            prev = _empty_key_env_log_state.get(bucket)
+            if prev is not None and now - prev[0] < _EMPTY_KEY_ENV_LOG_WINDOW_S:
+                _empty_key_env_log_state[bucket] = (prev[0], prev[1] + 1)
+                emit, suppressed = False, 0
+            else:
+                suppressed = prev[1] if prev is not None else 0
+                _empty_key_env_log_state[bucket] = (now, 0)
+                emit = True
+        if emit:
+            suffix = f" (suppressed={suppressed})" if suppressed else ""
+            logger.warning(
+                "%s: key_env %s is set but the variable is empty/unset — unless another credential "
+                "is configured for it, the request carries the placeholder no-key-required and the "
+                "endpoint will reject it%s",
+                label,
+                key_env,
+                suffix,
+            )
+    else:
+        with _empty_key_env_log_lock:
+            _empty_key_env_log_state.pop(bucket, None)
     return value
 
 

@@ -1026,6 +1026,8 @@ def cmd_status(args) -> None:
             auth = f"API key via honcho.json ({_mask(effective_key or '')})"
         elif source == "env":
             auth = f"API key via env ({_mask(effective_key or '')})"
+        elif source == "missing_credential":
+            auth = "missing credential (HONCHO_API_KEY unresolved from secret source)"
         else:
             auth = f"API key ({_mask('')})"
     print(f"\nHoncho status{f' [{hcfg.host}]' if profile != 'default' else ''}\n" + RULE

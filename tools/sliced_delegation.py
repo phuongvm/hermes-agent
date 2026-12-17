@@ -32,6 +32,7 @@ MAX_SLICE_TIMEOUT_S = 1800
 HEARTBEAT_INTERVAL_S = 60.0
 HEARTBEAT_EVENT = "subagent.heartbeat"
 SILENT_STREAM_CUTOVER_S = 180.0
+LOCAL_PREFILL_STALE_FLOOR_S = 900.0
 PROBE_POOL_MAX_WORKERS = 4
 CANONICAL_SLICE_IDS: tuple[str, ...] = ("slice1", "slice2", "slice3", "slice4")
 
@@ -152,6 +153,43 @@ def subagent_heartbeat(emit: Callable[..., Any], *, subagent_id: Optional[str],
 
 
 # --------------------------------------------------------------------------------------------- silent stream
+def resolve_silent_stream_cutover_s(
+    *,
+    waits_like_local: bool = False,
+    stream_stale_timeout: Optional[float] = None,
+    explicit_cutover_s: Optional[float] = None,
+) -> float:
+    """Effective 0-chunk silent-stream cutover ceiling in seconds.
+
+    Cloud streams default to ``SILENT_STREAM_CUTOVER_S`` (180 s). Local/LAN endpoints with long
+    prefill budgets (``stream_stale_timeout >= 900``) scale the silent cutover up to
+    ``stream_stale_timeout`` so large-context LAN prefills are not killed every 3 minutes unless an
+    explicit cutover override (``explicit_cutover_s`` or ``HERMES_SILENT_STREAM_CUTOVER_S``) is set.
+    """
+    if (
+        explicit_cutover_s is not None
+        and not isinstance(explicit_cutover_s, bool)
+        and float(explicit_cutover_s) > 0
+    ):
+        return float(explicit_cutover_s)
+    raw_env = os.environ.get("HERMES_SILENT_STREAM_CUTOVER_S", "").strip()
+    if raw_env:
+        try:
+            parsed = float(raw_env)
+            if parsed == parsed and parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    if (
+        waits_like_local
+        and stream_stale_timeout is not None
+        and not isinstance(stream_stale_timeout, bool)
+        and float(stream_stale_timeout) >= LOCAL_PREFILL_STALE_FLOOR_S
+    ):
+        return float(stream_stale_timeout)
+    return SILENT_STREAM_CUTOVER_S
+
+
 def should_cut_over_silent_stream(*, last_chunk_at: float, now: float, chunks_delivered: int,
                                   cutover_s: float = SILENT_STREAM_CUTOVER_S) -> bool:
     """``True`` when an upstream SSE stream delivered ``0`` chunks for ``cutover_s`` seconds.

@@ -24,9 +24,9 @@ async def test_gateway_proposal_command_reaches_native_child_hook(tmp_path, monk
     from tests.gateway.test_messaging_slash_command_fifo import _owner
     from tests.tools.proposal_catalog_fixture import CHANGE, CONTEXT, GOAL, profile_config, proposal_entry
     from tools import skills_tool
-    from tools.delegate_tool_child_run import _ChildRun
-    from tools.delegate_tool_routes import child_profile_scope
-    from tools.terminal_tool import clear_session_cwd, record_session_cwd
+    from agent.subagents.child_run import _ChildRun
+    from agent.subagents.routes import child_profile_scope
+    from tools.terminal_tool import clear_session_cwd, record_session_cwd, session_cwd_key
 
     planning = tmp_path / "planning"
     entry = proposal_entry(planning)
@@ -68,7 +68,10 @@ async def test_gateway_proposal_command_reaches_native_child_hook(tmp_path, monk
 
         child.run_conversation = converse
         parent = SimpleNamespace(session_id=session_id, _current_task_id="offline-parent-task")
-        record_session_cwd(parent._current_task_id, str(planning))
+        # The parent's terminal records under the turn's bound session key (session_cwd_key), and
+        # seed_workspace reads it there via tool_session_cwd — not under the raw task id.
+        parent_cwd_key = session_cwd_key(parent._current_task_id)
+        record_session_cwd(parent_cwd_key, str(planning))
         run = _ChildRun(child, parent, 0, GOAL, None, None)
         try:
             run.seed_workspace()
@@ -76,7 +79,7 @@ async def test_gateway_proposal_command_reaches_native_child_hook(tmp_path, monk
         finally:
             with child_profile_scope(child):
                 clear_session_cwd(run.child_task_id)
-            clear_session_cwd(parent._current_task_id)
+            clear_session_cwd(parent_cwd_key)
         assert result == {"final_response": "offline child"} and failure is None and not deferred
         return {"final_response": "offline parent", "messages": []}
 

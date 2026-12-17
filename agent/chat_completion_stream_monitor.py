@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from agent import chat_completion_wait_notice as wn
-from agent.process_transport import is_local_server
+from agent.process_transport import is_local_server, waits_like_local
 from agent.proxy_bypass import is_loopback_host
 from agent.sleep_clock import SleepWatch
 from agent.stream_max_lifetime import StreamLifetime, StreamLifetimeExceeded, resolve_stream_max_lifetime
@@ -23,7 +23,11 @@ _STALE_ABANDON_KILLS = 3
 # Slice 4 / Module D3: an upstream SSE stream that delivered ZERO chunks is cut over after 180s. This is the
 # implicit ``HERMES_STREAM_STALE_TIMEOUT`` default the poll loop enforces via ``_kill_stale_stream``; the rule
 # itself (``should_cut_over_silent_stream``) lives in ``tools.sliced_delegation`` so the constant has one owner.
-from tools.sliced_delegation import SILENT_STREAM_CUTOVER_S, should_cut_over_silent_stream
+from tools.sliced_delegation import (
+    SILENT_STREAM_CUTOVER_S,
+    resolve_silent_stream_cutover_s,
+    should_cut_over_silent_stream,
+)
 
 
 class StreamingWaitMonitor:
@@ -271,6 +275,21 @@ class StreamingWaitMonitor:
             wait_notice=wn.WaitNoticeState(),
         )
         _is_local_base = is_local_server(self.agent.base_url, self.agent.provider)
+        _waits_local = _is_local_base or waits_like_local(
+            self.agent.base_url, getattr(self.agent, "provider", "")
+        )
+        _raw_explicit_cutover = getattr(self.agent, "_silent_stream_cutover_s", None)
+        _explicit_cutover = (
+            float(_raw_explicit_cutover)
+            if isinstance(_raw_explicit_cutover, (int, float))
+            and not isinstance(_raw_explicit_cutover, bool)
+            else None
+        )
+        _silent_cutover_s = resolve_silent_stream_cutover_s(
+            waits_like_local=_waits_local,
+            stream_stale_timeout=self._stream_stale_timeout,
+            explicit_cutover_s=_explicit_cutover,
+        )
         # Only a server on this machine sleeps with it; a remote one kept working (or died).
         sleep_watch = (SleepWatch(interval=0.3) if self.agent.base_url
                        and is_loopback_host(urlsplit(self.agent.base_url).hostname) else None)
@@ -296,12 +315,31 @@ class StreamingWaitMonitor:
                 self._heartbeat(int(_hb_now - self.last_chunk_time["t"]))
             _stale_elapsed = time.time() - self.last_chunk_time["t"]
             diag = getattr(getattr(self, "clients", None), "diag", None)
-            chunks_delivered = int(diag.get("chunks", 0)) if isinstance(diag, dict) else 0
-            if should_cut_over_silent_stream(
+            if isinstance(diag, dict):
+                chunks_delivered = int(diag.get("chunks", 0))
+            elif (getattr(self, "deltas_were_sent", None) or {}).get("yes"):
+                chunks_delivered = 1
+            else:
+                chunks_delivered = 0
+            _silent_hit = should_cut_over_silent_stream(
                 last_chunk_at=self.last_chunk_time["t"],
                 now=time.time(),
                 chunks_delivered=chunks_delivered,
-            ) or _stale_elapsed > self._stream_stale_timeout:
+                cutover_s=_silent_cutover_s,
+            )
+            _stale_hit = _stale_elapsed > self._stream_stale_timeout
+            if _silent_hit or _stale_hit:
+                if _silent_hit and (not _stale_hit or _silent_cutover_s < self._stream_stale_timeout):
+                    _kill_reason = "silent_cutover"
+                    _kill_threshold = _silent_cutover_s
+                else:
+                    _kill_reason = "stale_threshold"
+                    _kill_threshold = self._stream_stale_timeout
+                self._last_stale_kill_info = {
+                    "reason": _kill_reason,
+                    "threshold": float(_kill_threshold),
+                    "chunks": int(chunks_delivered),
+                }
                 self._mon.wait_notice_started_ts = None  # Reconnect status has its own owner.
                 self._mon.wait_notice.reset()
                 self._kill_stale_stream(_stale_elapsed)

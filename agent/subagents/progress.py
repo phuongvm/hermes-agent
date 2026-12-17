@@ -53,7 +53,7 @@ TYPED_ROOT_CAUSE_REASONS = frozenset({"tier_floor_violation", "invalid_params"})
 def _extract_root_cause_text(error: Any, max_chars: int = 200) -> str:
     """Prefer trailing ``Provider said:`` / ``Details:`` lines over generic prose when present."""
     from agent.turn_finalizer import unwrap_error_detail_line
-    from tools.delegation_redaction import redact_child_text
+    from agent.subagents.redaction import redact_child_text
 
     detail = unwrap_error_detail_line(redact_child_text(str(error or ""), force=False))
     return detail[: max_chars - 3] + "..." if len(detail) > max_chars else detail

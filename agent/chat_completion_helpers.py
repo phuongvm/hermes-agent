@@ -3727,16 +3727,34 @@ class _StreamingCall(StreamingWaitMonitor):
             self._stale_counted_attempts.add(attempt)
             _bump_stale_streak(self.agent)
 
-    def _kill_stale_stream(self, elapsed: float) -> None:
+    def _kill_stale_stream(
+        self,
+        elapsed: float,
+        *,
+        reason: str | None = None,
+        threshold: float | None = None,
+        chunks: int | None = None,
+    ) -> None:
         """SSE pings but no chunks: cancel the attempt and abort the request-local
         client so the retry loop opens a fresh one. The shared client is never
         closed from this (stranger) thread — earlier stale-killed workers may
         still be unwinding SSL BIOs (FD-recycle corruption); the OpenAI primary
         is replaced lazily."""
+        info = getattr(self, "_last_stale_kill_info", None)
+        if isinstance(info, dict):
+            self._last_stale_kill_info = None
+        else:
+            info = {}
+        eff_reason = str(reason or info.get("reason") or "stale_threshold")
+        raw_threshold = threshold if threshold is not None else info.get("threshold", self._stream_stale_timeout)
+        eff_threshold = float(raw_threshold if raw_threshold is not None else 0.0)
+        eff_chunks = int(chunks if chunks is not None else info.get("chunks", 0))
+        chunk_note = "no chunks received" if eff_chunks == 0 else f"stalled after {eff_chunks} chunks"
         _est_ctx = estimate_request_context_tokens(self.api_kwargs)
         logger.warning(
-            "Stream stale for %.0fs (threshold %.0fs) — no chunks received. model=%s context=~%s tokens. Killing connection.",
-            elapsed, self._stream_stale_timeout, self.api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
+            "Stream stale for %.0fs (threshold %.0fs, reason=%s, chunks=%d) — %s. model=%s context=~%s tokens. Killing connection.",
+            elapsed, eff_threshold, eff_reason, eff_chunks, chunk_note,
+            self.api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
         )
         self.agent._buffer_diagnostic_status(
             f"⚠️ No response from provider for {int(elapsed)}s (model: {self.api_kwargs.get('model', 'unknown')}, "

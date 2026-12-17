@@ -51,9 +51,9 @@ from tests.tools.proposal_catalog_fixture import (
     profile_config,
     proposal_entry,
 )
-from tools import file_state
-from tools.delegate_tool_child_run import _ChildRun, _signal_child_stop
-from tools.delegate_tool_routes import child_profile_scope
+from agent.subagents.child_run import _ChildRun, _signal_child_stop
+from agent.subagents.routes import child_profile_scope
+from tools.builtin.files import state as file_state
 from tools.registry import invalidate_check_fn_cache, registry
 from tools.terminal_tool import clear_session_cwd, record_session_cwd
 

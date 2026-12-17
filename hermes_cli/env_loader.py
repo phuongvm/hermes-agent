@@ -33,6 +33,7 @@ from pm.environments import remember_inherited_path
 from utils import atomic_replace, mkstemp_beside
 from hermes_cli.config_env_refs import refs_read_from
 from hermes_cli.profile_env import global_env_snapshot, is_global_env, is_process_home, load_env_file
+from hermes_cli import secret_source_health
 
 logger = logging.getLogger(__name__)
 
@@ -374,7 +375,9 @@ def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
         return {}
     home_key = hermes_home_key(home)
     if home_key in _APPLIED_HOMES:
-        return get_secret_source_values(home)
+        if not secret_source_health.repull_due(home_key):
+            return get_secret_source_values(home)
+        _APPLIED_HOMES.discard(home_key)
 
     with _hydrating_home(home_key):
         # A retry must not keep serving a partial result after the source is removed, disabled, or can no
@@ -397,6 +400,7 @@ def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
             return {}
         if not cfg:  # removed: its earlier values are no longer applied, so stop masking them
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME.pop(home_key, None)
+            secret_source_health.forget(home_key)
             from agent.redact_secret_sources import publish_secret_source_values
 
             publish_secret_source_values(home, {})
@@ -407,7 +411,7 @@ def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
 
         _ensure_plugin_secret_sources_discovered(cfg, home)
         # discover_plugins() refreshes secret sources for *home*; avoid a duplicate fetch if it succeeded.
-        if home_key in _APPLIED_HOMES:
+        if home_key in _APPLIED_HOMES and not secret_source_health.repull_due(home_key):
             return get_secret_source_values(home)
 
         try:
@@ -437,6 +441,7 @@ def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
 
         if not report.sources:  # every source disabled: nothing is applied any more, so stop masking it
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME.pop(home_key, None)
+            secret_source_health.forget(home_key)
             from agent.redact_secret_sources import publish_secret_source_values
 
             publish_secret_source_values(home, {})
@@ -486,6 +491,10 @@ def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME[home_key] = next_applied
         else:
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME.pop(home_key, None)
+        _record_secret_source_health(
+            home_key, cfg, report, prev_applied, values, local_env,
+            preserved={n for n in values if n not in report.provenance},
+        )
         with _SECRET_SOURCE_RECORD_LOCK:
             if values:
                 _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
@@ -522,6 +531,7 @@ def reset_secret_source_cache(hermes_home: str | os.PathLike | None = None) -> N
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME.clear()
             _SKIPPED_SOURCE_VALUES_BY_HOME.clear()
             _RELEASED_BRIDGE_CLAIMS_BY_HOME.clear()
+            secret_source_health.forget()
             return
         home_key = hermes_home_key(hermes_home)
         _APPLIED_HOMES.discard(home_key)
@@ -1477,7 +1487,11 @@ def _apply_external_secret_sources(home_path: Path) -> None:
     the ``_SECRET_SOURCES`` map and status lines."""
     home_key = hermes_home_key(home_path)
     if home_key in _APPLIED_HOMES:
-        return
+        # A degraded home (vault locked/unreachable, declared names unresolved) re-pulls on a 30 s -> 5 min
+        # backoff, so it heals once the vault answers again instead of staying empty until a restart.
+        if not secret_source_health.repull_due(home_key):
+            return
+        _APPLIED_HOMES.discard(home_key)
 
     with _hydrating_home(home_key):
         # Neither early return marks the home applied: a malformed config.yaml would otherwise permanently
@@ -1493,6 +1507,7 @@ def _apply_external_secret_sources(home_path: Path) -> None:
         if not cfg:
             _revoke_secret_source_writes(home_path, keep=lambda _name, _source: False)
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME.pop(home_key, None)
+            secret_source_health.forget(home_key)
             _clear_home_secret_source_snapshot(home_key)
             _publish_live_source_values(home_key, home_path, {})
             return
@@ -1504,6 +1519,7 @@ def _apply_external_secret_sources(home_path: Path) -> None:
         if not any_enabled:
             _revoke_secret_source_writes(home_path, keep=lambda _name, _source: False)
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME.pop(home_key, None)
+            secret_source_health.forget(home_key)
             _clear_home_secret_source_snapshot(home_key)
             _publish_live_source_values(home_key, home_path, {})
             return
@@ -1549,6 +1565,7 @@ def _apply_external_secret_sources(home_path: Path) -> None:
 
         if not report.sources:  # no source enabled: keep retrying cheaply so flipping one on takes effect
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME.pop(home_key, None)
+            secret_source_health.forget(home_key)
             _clear_home_secret_source_snapshot(home_key)
             _publish_live_source_values(home_key, home_path, {})
             return
@@ -1622,6 +1639,10 @@ def _apply_external_secret_sources(home_path: Path) -> None:
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME[home_key] = next_applied
         else:
             _LAST_APPLIED_SOURCE_VALUES_BY_HOME.pop(home_key, None)
+        _record_secret_source_health(
+            home_key, cfg, report, prev_applied, values, os.environ,
+            preserved={n for n in values if n not in report.provenance and n not in supplied},
+        )
         global _SECRET_SOURCE_GENERATION
         restored = {n: val for n, (_, val, auth) in next_applied.items() if auth and values.get(n) == val}
         if values:
@@ -1655,6 +1676,20 @@ def _apply_external_secret_sources(home_path: Path) -> None:
                 print(f"  {src.label}: {warn}", file=sys.stderr)
         for conflict in report.conflicts:
             print(f"  Secret sources: {conflict}", file=sys.stderr)
+
+
+def _record_secret_source_health(home_key: str, cfg: dict, report, prev_applied: dict, values: dict,
+                                 env: Mapping[str, str], *, preserved: set[str]) -> None:
+    """Report this pass to :mod:`secret_source_health` (W0.2/W1.2). A declared name is one a source's
+    ``env:`` map names, or one a now-failed source applied last time; it is missing when the pass and
+    preservation left it without a usable value in *env*. Names and counts only, never values."""
+    failed = {src.name: getattr(src.result.error_kind, "value", src.result.error_kind)
+              for src in report.sources if not src.result.ok}
+    declared = secret_source_health.declared_names(cfg, [src.name for src in report.sources])
+    declared.update(name for name, (src_name, _, _) in prev_applied.items() if src_name in failed)
+    missing = {name for name in declared
+               if name not in values and secret_source_health.is_unresolved(env.get(name))}
+    secret_source_health.record_pass(home_key, failed=failed, missing=missing, preserved=len(preserved))
 
 
 def _record_released_bridge_claims(home_key: str, report, supplied: set[str], environ_before: dict) -> None:
