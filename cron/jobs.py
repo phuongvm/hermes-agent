@@ -3180,14 +3180,6 @@ def _oneshot_dispatch_limit_reached(job: dict[str, Any], scan: _DueScan) -> bool
     return True
 
 
-def _tick_active_in_this_process() -> bool:
-    try:
-        from cron.scheduler import is_tick_active_for_home
-        return is_tick_active_for_home(_current_cron_store().cron_dir.parent)
-    except Exception:
-        return False
-
-
 def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str]:
     """Put an occurrence the dispatcher advanced past but never claimed back on the schedule
     (#107485); returns the restored ``next_run_at`` or None. Restored ONCE: the stamp is dropped
@@ -3208,7 +3200,7 @@ def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str
             if proc_tok != _PROCESS_TOKEN:
                 if _claim_is_live(pending, scan.now, FIRE_CLAIM_TTL_SECONDS):
                     return None
-            elif _job_running_in_this_process(str(job.get("id", ""))) or _tick_active_in_this_process():
+            elif _job_running_in_this_process(str(job.get("id", ""))):
                 return None
 
     slot = unclaimed_pending_slot(job, scan.now)

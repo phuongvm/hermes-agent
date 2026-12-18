@@ -3948,17 +3948,6 @@ def _maybe_run_worktree_maintenance() -> None:
                      daemon=True).start()
 
 
-_active_tick_lock_fds: dict[int, str] = {}
-_active_tick_lock_guard = threading.Lock()
-
-
-def is_tick_active_for_home(home: Optional[Path | str] = None) -> bool:
-    """True while THIS process currently holds the ``.tick.lock`` for ``home``."""
-    target = hermes_home_key(Path(home) if home is not None else _get_hermes_home())
-    with _active_tick_lock_guard:
-        return target in _active_tick_lock_fds.values()
-
-
 def _acquire_tick_lock(lock_file):
     """Open + non-blocking lock the tick file (fcntl / msvcrt). Returns the fd, or None on genuine
     contention. A real OSError (esp. EMFILE/ENFILE) must NOT pass as contention — the scheduler
@@ -3977,8 +3966,6 @@ def _acquire_tick_lock(lock_file):
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         elif msvcrt:
             msvcrt.locking(lock_fd.fileno(), msvcrt.LK_NBLCK, 1)
-        with _active_tick_lock_guard:
-            _active_tick_lock_fds[id(lock_fd)] = hermes_home_key(Path(lock_file).parent.parent)
         return lock_fd
     except OSError as exc:
         if lock_fd is not None:
@@ -3999,8 +3986,6 @@ def _acquire_tick_lock(lock_file):
 
 
 def _release_tick_lock(lock_fd) -> None:
-    with _active_tick_lock_guard:
-        _active_tick_lock_fds.pop(id(lock_fd), None)
     if fcntl:
         with contextlib.suppress((OSError, IOError)):
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -4166,7 +4151,7 @@ def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor, p
     # ``ctx.run``, where the per-profile cron scope is not bound, so releasing without it would
     # discard the LAUNCH home's key and leak every secondary profile's claim.
     _claim_home = _get_hermes_home()
-    with contextlib.suppress(Exception):
+    try:
         from cron.constants import FIRE_CLAIM_TTL_SECONDS as _fire_ttl
         from cron.jobs import _claim_is_live as _is_live_claim, get_job as _get_persisted_job, is_job_runnable as _runnable
         _persisted = _get_persisted_job(job_id)
@@ -4177,6 +4162,8 @@ def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor, p
             release_running_job(job_id, home=_claim_home, owner=registration_owner)
             _clear_run_claim_best_effort()
             return None
+    except Exception as _precheck_exc:
+        logger.debug("Pre-dispatch runnability probe failed for job '%s': %s", job_label, _precheck_exc)
     # Record the attempt before dispatch; recovery marks abandoned rows unknown (no retry).
     execution = None
     try:

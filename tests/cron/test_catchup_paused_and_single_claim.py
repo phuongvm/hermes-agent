@@ -386,3 +386,60 @@ print(json.dumps({{
     assert recovered["ran"] == 1
     assert [r["status"] for r in recovered["rows"]] == ["completed"]
     assert "pending_slot" not in recovered["job"]
+
+
+def test_same_process_orphaned_pending_slot_restores_and_fires_once_on_next_tick(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#107485 durability regression: if tick 1 in THIS process advances ``next_run_at`` and stamps
+    ``pending_slot`` but dispatch fails before ``claim_job_for_fire`` (e.g. ``create_execution``
+    raises), tick 2 in the SAME process must restore the orphaned slot, fire it once, and clear
+    ``pending_slot``."""
+    fires: list[str] = []
+    monkeypatch.setattr(
+        scheduler,
+        "run_job",
+        lambda job, **_kw: (fires.append(job["id"]) or True, "ok", "ok", None),
+    )
+
+    job = jobs.create_job(
+        prompt="same process orphan recovery",
+        schedule="every 1h",
+        name="same_proc_orphan",
+        deliver="local",
+        catch_up=True,
+    )
+    due_slot = (jobs._hermes_now() - timedelta(minutes=1)).replace(microsecond=0).isoformat()
+    stored = jobs.load_jobs()
+    stored[0]["next_run_at"] = due_slot
+    jobs.save_jobs(stored)
+
+    # Tick 1: create_execution fails after get_due_jobs() fast-forwarded/advanced next_run_at
+    with pytest.MonkeyPatch.context() as mp1:
+        mp1.setattr(
+            scheduler,
+            "create_execution",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("transient sqlite lock")),
+        )
+        assert scheduler.tick(verbose=False, sync=True) == 0
+
+    assert fires == []
+    after_tick1 = jobs.get_job(job["id"])
+    assert after_tick1 is not None
+    assert "pending_slot" in after_tick1
+
+    # Tick 2 (same process): must restore pending_slot, run once, and clear pending_slot
+    assert scheduler.tick(verbose=False, sync=True) == 1
+    assert fires == [job["id"]]
+    after_tick2 = jobs.get_job(job["id"])
+    assert after_tick2 is not None
+    assert "pending_slot" not in after_tick2
+    rows = executions.list_executions(job_id=job["id"])
+    assert [r["status"] for r in rows] == ["completed"]
+    from cron.occurrences import scheduled_instant
+
+    assert rows[0]["scheduled_instant"] == scheduled_instant(due_slot)
+
+    # Tick 3: stays future-scheduled and does not replay
+    assert scheduler.tick(verbose=False, sync=True) == 0
+    assert fires == [job["id"]]
