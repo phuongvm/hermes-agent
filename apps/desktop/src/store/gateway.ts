@@ -27,14 +27,17 @@ import { recordSecondaryWire } from '@/store/connection-wire'
 import { $gatewayActivationEpoch } from '@/store/gateway-activation-epoch'
 import { publishActiveConnection, publishRider, republishPrimaryConnection } from '@/store/gateway-active-connection'
 import {
+  adoptConnectionStallPark,
   backgroundDialCoolingDown,
   connectionDialCoolingDown,
+  connectionReconnectInFlight,
+  connectionStallParked,
   forgetStallParks,
   isMissingConnectionError,
   isMissingProfileError,
-  isStalledDialError,
+  isStallParked,
   noteSecondaryCloudOutcome,
-  parkStalledSecondary,
+  noteStalledDialFailure,
   recordDialFailure,
   recordSecondaryDisconnect,
   resetDialBudget,
@@ -659,7 +662,7 @@ function rearmSecondary(entry: Secondary, priority: SpawnPriority = 'foreground'
       throw reauthError
     }
 
-    if (!entry.wantOpen) {
+    if (!entry.wantOpen || (!isOpen(entry.gateway) && connectionStallParked(entry))) {
       throw new Error(`Backend for "${entry.profile}" is parked; open it to retry.`)
     }
 
@@ -725,9 +728,10 @@ async function reconnectSecondary(entry: Secondary, wake = false): Promise<void>
     return
   }
 
-  // A sibling profile scope of this connection just failed: its gateway is the one this dial would
-  // reach (and mint a ws-ticket from). Wait out that window on this ladder's next rung.
-  if (connectionDialCoolingDown(entry)) {
+  // A sibling profile scope of this connection just failed or already has a ladder probe in flight:
+  // its gateway is the one this dial would reach (and mint a ws-ticket from). Wait out that window
+  // on this ladder's next rung.
+  if (!wake && (connectionDialCoolingDown(entry) || connectionReconnectInFlight(entry))) {
     scheduleReconnect(entry)
 
     return
@@ -770,16 +774,10 @@ async function reconnectSecondary(entry: Secondary, wake = false): Promise<void>
     if (isPermanentLocalGatewayEnsureError(error)) {
       console.warn(`[gateway] parking scope="${entry.scope}": local gateway ensure refused permanently`, error)
       resetDialBudget(entry, false)
-    } else if (isStalledDialError(error)) {
-      // Fast failures between stalls must not refill the budget.
-      entry.stalledDials += 1
-
-      if (entry.stalledDials >= SECONDARY_STALLED_DIAL_BUDGET) {
-        console.warn(
-          `[gateway] parking scope="${entry.scope}" after ${entry.stalledDials} stalled dials; the keeper retries it slowly`
-        )
-        parkStalledSecondary(entry)
-      }
+    } else if (noteStalledDialFailure(entry, error)) {
+      console.warn(
+        `[gateway] parking scope="${entry.scope}" after ${SECONDARY_STALLED_DIAL_BUDGET} stalled dials; the keeper retries it slowly`
+      )
     }
     // Still wantOpen → fall through to the backoff below.
   } finally {
@@ -853,6 +851,17 @@ function createSecondary(profile: string, connectionId: null | string = null): S
       forgetStallParks(entry)
       entry.openedAt = Date.now()
       clearTimer(entry)
+
+      if (entry.connectionId) {
+        for (const other of g.secondaries.values()) {
+          if (other !== entry && other.connectionId === entry.connectionId && isStallParked(other)) {
+            forgetStallParks(other)
+            other.reconnectAttempt = 0
+            other.wantOpen = true
+            scheduleReconnect(other)
+          }
+        }
+      }
     } else if (state === 'closed' || state === 'error') {
       recordSecondaryDisconnect(entry)
 
@@ -1074,7 +1083,17 @@ export async function requestGatewayForAgent<T>(
     throw new Error('This Desktop build cannot dial registry connections. Update Hermes Desktop.')
   }
 
-  const entry = g.secondaries.get(scope) ?? createSecondary(key, connectionId)
+  const existing = g.secondaries.get(scope)
+
+  if (
+    spawnPriority !== 'foreground' &&
+    !(existing && isOpen(existing.gateway)) &&
+    connectionStallParked({ connectionId, scope })
+  ) {
+    throw new Error(`Backend for "${key}" is parked; open it to retry.`)
+  }
+
+  const entry = existing ?? createSecondary(key, connectionId)
 
   // Existing dev-HMR entries predate request leases/ownership.
   if (!Number.isFinite(entry.activeRequests)) {
@@ -1300,6 +1319,11 @@ export async function retainGatewayForAgent(
   const existing = g.secondaries.get(scope)
   const dialAllowed = isOpen(existing?.gateway ?? null) || userTurn || spawnPriority === 'foreground'
   assertCloudMachineAwake(connectionId, dialAllowed || g.activeKey === scope)
+
+  if (!dialAllowed && connectionStallParked({ connectionId, scope })) {
+    throw new Error(`Backend for "${key}" is parked; open it to retry.`)
+  }
+
   const entry = existing ?? createSecondary(key, connectionId)
 
   // Existing dev-HMR entries predate request leases/ownership.
@@ -1311,7 +1335,7 @@ export async function retainGatewayForAgent(
     entry.retained = true
   }
 
-  rearmSecondary(entry, spawnPriority)
+  rearmSecondary(entry, userTurn ? 'foreground' : spawnPriority)
   entry.activeRequests += 1
 
   let released = false
@@ -1348,6 +1372,10 @@ export async function retainGatewayForAgent(
       await openSecondary(entry, userTurn || spawnPriority === 'foreground')
     }
   } catch (error) {
+    if (!userTurn && spawnPriority !== 'foreground') {
+      noteStalledDialFailure(entry, error)
+    }
+
     release()
     throw error
   }
@@ -1526,10 +1554,19 @@ export async function openGatewayForAgent(
   const existing = g.secondaries.get(scope)
   const dialAllowed = isOpen(existing?.gateway ?? null) || spawnPriority === 'foreground'
   assertCloudMachineAwake(connectionId, dialAllowed || g.activeKey === scope)
+
+  if (!automaticReconnect && !dialAllowed && connectionStallParked({ connectionId, scope })) {
+    throw new Error(`Backend for "${normKey(profile)}" is parked; open it to retry.`)
+  }
+
   const entry = existing ?? createSecondary(profile, connectionId)
   entry.retained = true
 
   if (automaticReconnect) {
+    if (!existing) {
+      adoptConnectionStallPark(entry)
+    }
+
     reviveDueStallPark(entry)
 
     if (!entry.connectPromise && entry.reconnectTimer === null) {
@@ -1555,6 +1592,10 @@ export async function openGatewayForAgent(
   } catch (error) {
     if (activationLease) {
       entry.activationLeaseUntil = 0
+    }
+
+    if (spawnPriority !== 'foreground') {
+      noteStalledDialFailure(entry, error)
     }
 
     throw error
