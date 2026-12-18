@@ -515,19 +515,25 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
         or _has_valid_query_token(request, path)
     ):
         trace = request.scope.get("_plugin_budget_trace")
-        t_gate = time.perf_counter()
-        refused = False
-        hosted = None
+        t_gate, t_fwd, gate_ms = time.perf_counter(), 0.0, None
+        refused, hosted = False, None
         try:
             async with async_plugin_request_scope(request.scope):  # a secondary profile's plugins run in its host
                 refused = await _plugin_api_request_refused(plugin_name)
+                gate_ms = max(0.0, (time.perf_counter() - t_gate) * 1000.0)
                 if not refused:
+                    t_fwd = time.perf_counter()
                     hosted = await forward_secondary_plugin_request(request, plugin_name)
         finally:
             if isinstance(trace, dict):
-                trace["gate_ms"] = max(0.0, (time.perf_counter() - t_gate) * 1000.0)
                 if refused:
-                    trace["gate_refused"] = True
+                    trace["gate_ms"], trace["gate_refused"] = (gate_ms if gate_ms is not None else max(0.0, (time.perf_counter() - t_gate) * 1000.0)), True
+                elif hosted is not None:
+                    trace["gate_ms"] = gate_ms if gate_ms is not None else 0.0
+                    trace["handler_ms"] = max(0.0, (time.perf_counter() - t_fwd) * 1000.0)
+                    trace["hosted_proxy"] = True
+                else:
+                    trace["gate_ms"] = max(0.0, (time.perf_counter() - t_gate) * 1000.0)
         if refused:
             return JSONResponse(status_code=404, content={"detail": "Plugin not found"})
         if hosted is not None:
@@ -902,14 +908,8 @@ class PluginApiBudgetMiddleware:
 
     @staticmethod
     def _classify_outcome(
-        *,
-        status_code: int,
-        gate_refused: bool,
-        read_bytes_delta: int,
-        max_read_bytes: int,
-        cache_status: str,
-        handler_ms: float,
-        over_time: bool,
+        *, status_code: int, gate_refused: bool, read_bytes_delta: int, max_read_bytes: int,
+        cache_status: str, handler_ms: float, over_time: bool, hosted_proxy: bool = False,
     ) -> str | None:
         if gate_refused and status_code == 404:
             return "disabled_plugin_404"
@@ -917,14 +917,11 @@ class PluginApiBudgetMiddleware:
             return "handler_timeout"
         if status_code in (500, 502, 503):
             return "upstream_failure"
-        # Process counters include unrelated concurrent reads. Exempt only the
-        # default 5 MiB process-wide budget on fast cache hits, preserving
-        # explicit stricter max_read_bytes overrides and elapsed warnings.
+        # Process counters include unrelated concurrent reads, and hosted plugins run disk I/O
+        # in plugin_host_child. Exempt only the default 5 MiB process-wide budget.
         cache_hit = status_code == 304 or cache_status in ("hit", "304")
-        exempt_io = (
-            cache_hit
-            and handler_ms < 50.0
-            and max_read_bytes == _PLUGIN_BUDGET_MAX_READ_BYTES
+        exempt_io = max_read_bytes == _PLUGIN_BUDGET_MAX_READ_BYTES and (
+            hosted_proxy or (cache_hit and (not over_time or handler_ms < 50.0))
         )
         if read_bytes_delta > max_read_bytes and not exempt_io:
             return "io_budget_exceeded"
@@ -953,7 +950,7 @@ class PluginApiBudgetMiddleware:
         )
         status_code = 500
         x_cache_header = ""
-        trace: dict[str, Any] = {"gate_ms": 0.0, "gate_refused": False, "handler_ms": None}
+        trace: dict[str, Any] = {"gate_ms": 0.0, "gate_refused": False, "handler_ms": None, "hosted_proxy": False}
         scope["_plugin_budget_trace"] = trace
 
         async def _tracking_send(message) -> None:
@@ -984,13 +981,10 @@ class PluginApiBudgetMiddleware:
                 )
                 cache_status = "not-modified" if status_code == 304 else (x_cache_header or "miss")
                 outcome_class = self._classify_outcome(
-                    status_code=status_code,
-                    gate_refused=bool(trace.get("gate_refused")),
-                    read_bytes_delta=read_bytes_delta,
-                    max_read_bytes=self.max_read_bytes,
-                    cache_status=cache_status,
-                    handler_ms=handler_ms,
-                    over_time=elapsed_ms > budget_ms,
+                    status_code=status_code, gate_refused=bool(trace.get("gate_refused")),
+                    read_bytes_delta=read_bytes_delta, max_read_bytes=self.max_read_bytes,
+                    cache_status=cache_status, handler_ms=handler_ms,
+                    over_time=elapsed_ms > budget_ms, hosted_proxy=bool(trace.get("hosted_proxy")),
                 )
                 if outcome_class is not None:
                     (self._logger or _log).warning(

@@ -111,11 +111,19 @@ def test_warm_boards_executes_zero_git_spawns_zero_sqlite_connects_and_supports_
     assert git_calls == []
     assert sql_connects == []
 
-    # Advance 6s (> 5s boards TTL, < 60s workspace-kind TTL): SQLite counts refresh, still 0 git calls!
+    # Advance 6s and 60s (> 5s boards TTL): unchanged boards + DB signatures reuse cached snapshot!
     clock.now += 6.0
     r_mid = client.get("/api/plugins/kanban/boards")
     assert r_mid.status_code == 200
+    assert r_mid.headers.get("x-cache") == "hit"
     assert git_calls == [], f"Expected 0 git calls within 60s workspace-kind TTL, got {git_calls}"
+    assert sql_connects == [], f"Expected 0 SQLite connects when boards+DB sigs unchanged, got {sql_connects}"
+
+    clock.now += 60.0
+    r_60s = client.get("/api/plugins/kanban/boards", headers={"If-None-Match": etag1})
+    assert r_60s.status_code == 304
+    assert r_60s.headers.get("x-cache") == "hit"
+    assert sql_connects == []
 
     # Task mutation invalidates /boards immediately so counts & ETag update without waiting 5s.
     create_resp = client.post(
@@ -126,9 +134,132 @@ def test_warm_boards_executes_zero_git_spawns_zero_sqlite_connects_and_supports_
 
     r_after = client.get("/api/plugins/kanban/boards", headers={"If-None-Match": etag1})
     assert r_after.status_code == 200
-    assert r_after.headers.get("etag") != etag1
+    assert r_after.headers.get("x-cache") == "miss"
+    etag2 = r_after.headers.get("etag")
+    assert etag2 and etag2 != etag1
     default_entry = next(b for b in r_after.json()["boards"] if b["slug"] == "default")
     assert default_entry["total"] >= 1
+
+    # Direct external DB mutation (without HTTP router invalidation) also updates /boards via DB sig!
+    from contextlib import closing
+    with closing(kbc.connect()) as ext_conn:
+        kb.create_task(ext_conn, title="External CLI card")
+        ext_conn.commit()
+    r_ext = client.get("/api/plugins/kanban/boards", headers={"If-None-Match": etag2})
+    assert r_ext.status_code == 200
+    assert r_ext.headers.get("x-cache") == "miss"
+    assert r_ext.headers.get("etag") != etag2
+
+
+@pytest.mark.anyio
+async def test_active_workers_coalesces_concurrent_polls_and_serves_db_sig_etag_304(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import httpx
+    from tests.hermes_cli.test_plugin_io_budgets_ci1 import lint_plugin_api_ast
+
+    plugin_src = (Path(__file__).resolve().parents[2] / "plugins/kanban/dashboard/plugin_api.py").read_text(
+        encoding="utf-8-sig"
+    )
+    read_route_violations = [
+        v for v in lint_plugin_api_ast(plugin_src, filename="kanban/dashboard/plugin_api.py")
+        if any(fn in v for fn in ("list_active_workers", "list_boards", "get_board"))
+    ]
+    assert read_route_violations == []
+
+    home = tmp_path / "hermes_home_workers"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb.init_db()
+    clock = _Clock()
+    kapi.reset_kanban_api_caches_for_tests()
+    monkeypatch.setattr(kapi, "_kanban_cache_clock", clock, raising=False)
+
+    # Seed one running worker row in task_runs + tasks.
+    from contextlib import closing
+    with closing(kbc.connect()) as conn:
+        task_id = kb.create_task(conn, title="Active worker card", assignee="coder")
+        conn.execute(
+            "UPDATE tasks SET status = 'running', worker_pid = 4242, claim_lock = 'lk1' WHERE id = ?",
+            (task_id,),
+        )
+        conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, claim_lock, worker_pid, started_at) "
+            "VALUES (?, 'coder', 'running', 'lk1', 4242, 1700000000)",
+            (task_id,),
+        )
+        conn.commit()
+
+    entered = threading.Event()
+    release = threading.Event()
+    connect_calls = {"n": 0}
+    count_lock = threading.Lock()
+    real_connect = kbc.connect
+
+    def gated_connect(*args, **kwargs):
+        with count_lock:
+            connect_calls["n"] += 1
+            first = connect_calls["n"] == 1
+        if first:
+            entered.set()
+            assert release.wait(5), "test did not release gated connect"
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(kbc, "connect", gated_connect)
+
+    app = FastAPI()
+    app.include_router(kapi.router, prefix="/api/plugins/kanban")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
+        # 1. Cold burst of 4 concurrent polls coalesces into 1 SQLite connect.
+        cold_tasks = [asyncio.create_task(ac.get("/api/plugins/kanban/workers/active")) for _ in range(4)]
+        for _ in range(500):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0)
+        release.set()
+        cold_resps = await asyncio.gather(*cold_tasks)
+        assert all(r.status_code == 200 for r in cold_resps)
+        assert connect_calls["n"] == 1
+        etag1 = cold_resps[0].headers.get("etag")
+        assert etag1
+        assert all(r.headers.get("etag") == etag1 for r in cold_resps)
+        assert cold_resps[0].json()["count"] == 1
+
+        # 2. Warm burst of 4 concurrent polls within TTL hits cache with 0 SQLite connects.
+        warm_resps = await asyncio.gather(
+            *[ac.get("/api/plugins/kanban/workers/active") for _ in range(4)]
+        )
+        assert all(r.status_code == 200 for r in warm_resps)
+        assert all(r.headers.get("x-cache") == "hit" for r in warm_resps)
+        assert connect_calls["n"] == 1
+
+        # 3. Matching If-None-Match returns 304 Not Modified with X-Cache: hit and 0 SQLite connects.
+        r304 = await ac.get("/api/plugins/kanban/workers/active", headers={"If-None-Match": etag1})
+        assert r304.status_code == 304
+        assert r304.headers.get("x-cache") == "hit"
+        assert r304.content == b""
+        assert connect_calls["n"] == 1
+
+        # 4. Unknown board query param still returns 404.
+        r404 = await ac.get("/api/plugins/kanban/workers/active?board=nonexistent")
+        assert r404.status_code == 404
+
+        # 5. Ending the worker run in SQLite changes DB signature -> immediate miss + updated count=0.
+        monkeypatch.setattr(kbc, "connect", real_connect)
+        with closing(real_connect()) as conn:
+            conn.execute("UPDATE task_runs SET ended_at = 1700000099, status = 'done' WHERE task_id = ?", (task_id,))
+            conn.execute("UPDATE tasks SET status = 'done', worker_pid = NULL WHERE id = ?", (task_id,))
+            conn.commit()
+
+        r_after = await ac.get("/api/plugins/kanban/workers/active", headers={"If-None-Match": etag1})
+        assert r_after.status_code == 200
+        assert r_after.headers.get("x-cache") == "miss"
+        assert r_after.headers.get("etag") != etag1
+        assert r_after.json()["count"] == 0
 
 
 @pytest.mark.anyio

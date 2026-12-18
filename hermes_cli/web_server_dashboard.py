@@ -1374,6 +1374,9 @@ def _mount_hosted_plugin_api(app, plugin: dict, api_file_name: str) -> None:
 
     async def forward(request: Request, path: str = "") -> Response:
         from hermes_cli.web_server_plugin_profiles import plugin_host_error_response, run_hosted_request
+        trace = request.scope.get("_plugin_budget_trace")
+        if isinstance(trace, dict):
+            trace["hosted_proxy"] = True
         try:
             # Resolve the plugin again in the REQUESTING profile (the route is mounted once, from the
             # launch profile): gated by its own plugins.enabled, served by its own host. The copy is

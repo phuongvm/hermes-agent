@@ -540,8 +540,10 @@ def test_real_process_io_counters_and_rate_limited_failure_warning(tmp_path, mon
         ("hit", 200, 15, 320, "slow_cache_hit"),
         ("304", 200, 15, 320, "slow_cache_hit"),
         (None, 304, 15, 320, "slow_cache_hit"),
-        ("hit", 200, 50, 60, "io_budget_exceeded"),
-        (None, 304, 51, 60, "io_budget_exceeded"),
+        ("hit", 200, 50, 60, None),
+        ("hit", 200, 180, 220, None),
+        (None, 304, 51, 60, None),
+        ("hit", 200, 260, 270, "io_budget_exceeded"),
         ("miss", 200, 30, 30, "io_budget_exceeded"),
         ("stale-revalidating", 200, 15, 20, "io_budget_exceeded"),
         (None, 200, 15, 20, "io_budget_exceeded"),
@@ -573,6 +575,165 @@ def test_process_reads_on_fast_cache_responses(caplog, cache, status, handler_ms
         assert len(warnings) == 1
         assert f"outcome_class={expected}" in warnings[0]
         assert "read_bytes_delta=16777216" in warnings[0]
+
+
+def test_hosted_plugin_proxy_exempts_default_parent_reads_and_splits_secondary_handler_ms(
+    tmp_path, monkeypatch, caplog
+):
+    """Hosted out-of-process forwards execute disk I/O in plugin_host_child: parent 5 MiB reads
+    must not trigger false io_budget_exceeded, slow forwards still warn, stricter max_read_bytes
+    overrides still fire, and secondary hosted forwards split handler_ms from gate_ms."""
+    from types import SimpleNamespace
+    from hermes_cli import web_server as ws, web_server_dashboard as wsd, web_server_plugin_profiles as wspp
+    from hermes_cli.web_server import PluginApiBudgetMiddleware
+
+    plugin_dir = tmp_path / "redline" / "dashboard"
+    plugin_dir.mkdir(parents=True)
+    api_file = plugin_dir / "plugin_api.py"
+    api_file.write_text("from fastapi import APIRouter\nrouter = APIRouter()\n", encoding="utf-8")
+    plugin_entry = {"name": "redline", "_dir": str(plugin_dir), "_api_file": "plugin_api.py", "source": "user"}
+
+    fake_host = SimpleNamespace(home=tmp_path, asgi_request=lambda *_a, **_kw: {})
+    monkeypatch.setattr(wsd, "_hosted_plugin_for_request", lambda _name: (fake_host, str(plugin_dir), str(api_file)))
+    monkeypatch.setattr(wsd, "_plugin_route_secret_scope", lambda: None)
+
+    next_cache_header = {"value": "hit"}
+
+    async def fake_run_hosted_request(_home, _name, _call):
+        hdrs = {"X-Cache": next_cache_header["value"]} if next_cache_header["value"] else {}
+        return Response(content=b'{"ok":true}', media_type="application/json", headers=hdrs)
+
+    monkeypatch.setattr(wspp, "run_hosted_request", fake_run_hosted_request)
+
+    # 1. Fast (<250ms) hosted proxy across hit / warming / stale-revalidating / miss with 16 MiB parent reads -> 0 warnings
+    #    Slow (>250ms) hosted proxy with 16 MiB parent reads -> slow_cache_hit / slow_ok (never io_budget_exceeded).
+    ticks = iter([0.0, 0.045, 1.0, 1.060, 2.0, 2.080, 3.0, 3.090, 4.0, 4.320, 5.0, 5.340])
+    reads = iter([
+        0, 16 * 1024 * 1024,
+        0, 16 * 1024 * 1024,
+        0, 16 * 1024 * 1024,
+        0, 16 * 1024 * 1024,
+        0, 16 * 1024 * 1024,
+        0, 16 * 1024 * 1024,
+    ])
+    hosted_app = FastAPI()
+    wsd._mount_hosted_plugin_api(hosted_app, plugin_entry, "plugin_api.py")
+    hosted_app.add_middleware(
+        PluginApiBudgetMiddleware,
+        clock=ticks.__next__,
+        read_bytes_reader=reads.__next__,
+        loop_lag_probe=lambda: 0.0,
+    )
+    hosted_client = TestClient(hosted_app)
+
+    for cache_val in ("hit", "warming", "stale-revalidating", "miss"):
+        next_cache_header["value"] = cache_val
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            resp = hosted_client.get("/api/plugins/redline/recent")
+        assert resp.status_code == 200
+        assert [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m] == []
+
+    next_cache_header["value"] = "warming"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert hosted_client.get("/api/plugins/redline/recent").status_code == 200
+    slow_warm = [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m]
+    assert len(slow_warm) == 1
+    assert "outcome_class=slow_cache_hit" in slow_warm[0]
+
+    next_cache_header["value"] = "miss"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert hosted_client.get("/api/plugins/redline/recent").status_code == 200
+    slow_miss = [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m]
+    assert len(slow_miss) == 1
+    assert "outcome_class=slow_ok" in slow_miss[0]
+
+    # 2. Explicit non-default max_read_bytes override is preserved even on hosted_proxy=True.
+    strict_app = FastAPI()
+    wsd._mount_hosted_plugin_api(strict_app, plugin_entry, "plugin_api.py")
+    strict_app.add_middleware(
+        PluginApiBudgetMiddleware,
+        clock=iter([0.0, 0.020]).__next__,
+        read_bytes_reader=iter([0, 6 * 1024 * 1024]).__next__,
+        max_read_bytes=1024 * 1024,
+        loop_lag_probe=lambda: 0.0,
+    )
+    next_cache_header["value"] = "hit"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert TestClient(strict_app).get("/api/plugins/redline/recent").status_code == 200
+    strict_warns = [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m]
+    assert len(strict_warns) == 1
+    assert "outcome_class=io_budget_exceeded" in strict_warns[0]
+
+    # 3. Secondary hosted forward in _plugin_api_runtime_gate marks hosted_proxy=True and
+    #    records handler_ms around forward_secondary_plugin_request separately from gate_ms.
+    perf_now = {"t": 10.0}
+    gate_steps = iter([0.004, 0.003, 0.002])
+    fwd_steps = iter([0.290, 0.040, 0.001])
+    fwd_results = iter([
+        Response(content=b"{}", media_type="application/json", headers={"X-Cache": "warming"}),
+        Response(content=b"{}", media_type="application/json", headers={"X-Cache": "warming"}),
+        None,  # fallthrough to in-process router must NOT mark hosted_proxy=True
+    ])
+    monkeypatch.setattr(ws.time, "perf_counter", lambda: perf_now["t"])
+
+    async def fake_refused(_name):
+        perf_now["t"] += next(gate_steps)
+        return False
+
+    async def fake_secondary_forward(_req, _name):
+        perf_now["t"] += next(fwd_steps)
+        return next(fwd_results)
+
+    monkeypatch.setattr(ws, "_plugin_api_request_refused", fake_refused)
+    monkeypatch.setattr(ws, "forward_secondary_plugin_request", fake_secondary_forward)
+
+    sec_app = FastAPI()
+
+    @sec_app.get("/api/plugins/radar/board.json")
+    async def in_proc_fallback():
+        return {"in_process": True}
+
+    sec_app.middleware("http")(ws._plugin_api_runtime_gate)
+    sec_app.add_middleware(
+        PluginApiBudgetMiddleware,
+        clock=iter([0.0, 0.300, 1.0, 1.045, 2.0, 2.020]).__next__,
+        read_bytes_reader=iter([
+            0, 16 * 1024 * 1024,
+            0, 16 * 1024 * 1024,
+            0, 16 * 1024 * 1024,
+        ]).__next__,
+        loop_lag_probe=lambda: 0.0,
+    )
+    sec_client = TestClient(sec_app)
+    sec_client.headers[ws._SESSION_HEADER_NAME] = ws._SESSION_TOKEN
+
+    # Slow secondary forward (>250ms) logs slow_cache_hit with gate_ms=4.00 and handler_ms=290.00:
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert sec_client.get("/api/plugins/radar/board.json").status_code == 200
+    sec_warns = [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m]
+    assert len(sec_warns) == 1
+    assert "outcome_class=slow_cache_hit" in sec_warns[0]
+    assert "gate_ms=4.00" in sec_warns[0]
+    assert "handler_ms=290.00" in sec_warns[0]
+
+    # Fast secondary forward (<250ms) with 16 MiB parent reads logs 0 warnings:
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert sec_client.get("/api/plugins/radar/board.json").status_code == 200
+    assert [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m] == []
+
+    # In-process fallthrough (forward_secondary_plugin_request -> None) still enforces 5 MiB budget on miss:
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert sec_client.get("/api/plugins/radar/board.json").status_code == 200
+    in_proc_warns = [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m]
+    assert len(in_proc_warns) == 1
+    assert "outcome_class=io_budget_exceeded" in in_proc_warns[0]
 
 
 @pytest.mark.parametrize("delta_mib", [5, 6])
