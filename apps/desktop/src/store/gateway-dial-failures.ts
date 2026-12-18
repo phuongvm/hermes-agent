@@ -240,44 +240,130 @@ export function connectionDialCoolingDown(entry: Pick<Secondary, 'connectionId' 
   return false
 }
 
+function findStallParkedSibling(entry: Pick<Secondary, 'connectionId' | 'scope'>): Secondary | undefined {
+  if (!entry.connectionId) {
+    return undefined
+  }
+
+  for (const other of gatewayState().secondaries.values()) {
+    if (other.scope !== entry.scope && other.connectionId === entry.connectionId && isStallParked(other)) {
+      return other
+    }
+  }
+
+  return undefined
+}
+
 /** True while ANOTHER scope of the same saved connection is stall-parked (`!wantOpen && stallRetryAt !== null`).
  *  Every profile scope of a connection reaches the same gateway host, so once one scope exhausts its stalled-dial
  *  budget and parks for the keeper's slow retry, background sibling scopes must not each burn their own
  *  3 × 15s dial timeouts against that offline host. */
 export function connectionStallParked(entry: Pick<Secondary, 'connectionId' | 'scope'>): boolean {
-  if (!entry.connectionId) {
-    return false
-  }
-
-  for (const other of gatewayState().secondaries.values()) {
-    if (other.scope !== entry.scope && other.connectionId === entry.connectionId && isStallParked(other)) {
-      return true
-    }
-  }
-
-  return false
+  return findStallParkedSibling(entry) !== undefined
 }
 
 /** Adopt an existing sibling stall-park on a newly created automatic-reconnect scope so it waits for the
  *  same keeper deadline instead of starting a fresh 3-dial ladder against an already-parked host. */
 export function adoptConnectionStallPark(entry: Secondary): boolean {
-  if (!entry.connectionId) {
+  const other = findStallParkedSibling(entry)
+
+  if (!other) {
     return false
   }
 
-  for (const other of gatewayState().secondaries.values()) {
-    if (other.scope !== entry.scope && other.connectionId === entry.connectionId && isStallParked(other)) {
-      clearTimer(entry)
-      entry.wantOpen = false
-      entry.stalledDials = 0
-      entry.stallParks = Math.max(entry.stallParks, other.stallParks)
-      entry.stallRetryAt = other.stallRetryAt
+  clearTimer(entry)
+  entry.wantOpen = false
+  entry.stalledDials = 0
+  entry.stallParks = Math.max(entry.stallParks, other.stallParks)
+  entry.stallRetryAt = other.stallRetryAt
 
-      return true
+  return true
+}
+
+/** Fail background dials fast when a sibling scope of the same connection is already stall-parked. */
+export function assertBackgroundDialUnparked(
+  connectionId: null | string,
+  profile: string,
+  scope: string,
+  existing: Secondary | undefined,
+  foregroundAllowed: boolean
+): void {
+  if (!foregroundAllowed && !isOpen(existing?.gateway ?? null) && connectionStallParked({ connectionId, scope })) {
+    throw new Error(`Backend for "${profile}" is parked; open it to retry.`)
+  }
+}
+
+/** Re-arm *entry* on a foreground open, or fail fast when a background caller hits a parked/reauth-blocked scope. */
+export function rearmSecondary(entry: Secondary, priority: 'background' | 'foreground' = 'foreground'): void {
+  const g = gatewayState()
+  const reauthError = g.reauthFailures.get(entry.scope)?.error
+
+  if (priority !== 'foreground') {
+    if (reauthError) {
+      throw reauthError
     }
+
+    if (!entry.wantOpen || (!isOpen(entry.gateway) && connectionStallParked(entry))) {
+      throw new Error(`Backend for "${entry.profile}" is parked; open it to retry.`)
+    }
+
+    return
   }
 
-  return false
+  // Polling must not lift parking or refill the retry budget.
+  g.reauthFailures.delete(entry.scope)
+  g.dialFailures.delete(entry.scope)
+  resetDialBudget(entry, true)
+}
+
+/** Normalize request-lease fields on older dev-HMR Secondary entries before leasing or retaining. */
+export function ensureSecondaryLeaseFields(entry: Secondary): void {
+  if (!Number.isFinite(entry.activeRequests)) {
+    entry.activeRequests = 0
+  }
+
+  if (typeof entry.retained !== 'boolean') {
+    entry.retained = true
+  }
+}
+
+/** Prepare an automatic-reconnect keeper tick, adopting any sibling stall-park on a fresh entry and
+ *  reviving due stall-parks; returns whether the caller should run `reconnectSecondary` now. */
+export function shouldRunAutomaticReconnect(entry: Secondary, freshlyCreated: boolean): boolean {
+  if (freshlyCreated) {
+    adoptConnectionStallPark(entry)
+  }
+
+  reviveDueStallPark(entry)
+
+  return !entry.connectPromise && entry.reconnectTimer === null
+}
+
+/** Record a stalled background dial error when the dial was not an explicit foreground/user action. */
+export function noteBackgroundDialStall(entry: Secondary, error: unknown, foregroundAllowed: boolean): void {
+  if (!foregroundAllowed) {
+    noteStalledDialFailure(entry, error)
+  }
+}
+
+/** Clear *entry*'s stall history on socket open and wake any stall-parked sibling scopes on its connection. */
+export function noteSecondaryOpenedStallState(entry: Secondary, schedule: (other: Secondary) => void): void {
+  forgetStallParks(entry)
+  entry.openedAt = Date.now()
+  clearTimer(entry)
+
+  if (!entry.connectionId) {
+    return
+  }
+
+  for (const other of gatewayState().secondaries.values()) {
+    if (other !== entry && other.connectionId === entry.connectionId && isStallParked(other)) {
+      forgetStallParks(other)
+      other.reconnectAttempt = 0
+      other.wantOpen = true
+      schedule(other)
+    }
+  }
 }
 
 /** True while NO scope of the connection is open and ANOTHER scope already has an automatic reconnect dial in flight.

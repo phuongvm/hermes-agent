@@ -27,22 +27,23 @@ import { recordSecondaryWire } from '@/store/connection-wire'
 import { $gatewayActivationEpoch } from '@/store/gateway-activation-epoch'
 import { publishActiveConnection, publishRider, republishPrimaryConnection } from '@/store/gateway-active-connection'
 import {
-  adoptConnectionStallPark,
+  assertBackgroundDialUnparked,
   backgroundDialCoolingDown,
   connectionDialCoolingDown,
   connectionReconnectInFlight,
-  connectionStallParked,
-  forgetStallParks,
+  ensureSecondaryLeaseFields,
   isMissingConnectionError,
   isMissingProfileError,
-  isStallParked,
+  noteBackgroundDialStall,
   noteSecondaryCloudOutcome,
+  noteSecondaryOpenedStallState,
   noteStalledDialFailure,
+  rearmSecondary,
   recordDialFailure,
   recordSecondaryDisconnect,
   resetDialBudget,
-  reviveDueStallPark,
-  SECONDARY_STALLED_DIAL_BUDGET
+  SECONDARY_STALLED_DIAL_BUDGET,
+  shouldRunAutomaticReconnect
 } from '@/store/gateway-dial-failures'
 import { isKeptRoute } from '@/store/gateway-kept-routes'
 import { $primaryGatewayRoute, notePrimaryGatewaySwap } from '@/store/gateway-primary-route'
@@ -654,28 +655,6 @@ async function openSecondary(entry: Secondary, wake = false): Promise<void> {
   }
 }
 
-function rearmSecondary(entry: Secondary, priority: SpawnPriority = 'foreground'): void {
-  const reauthError = g.reauthFailures.get(entry.scope)?.error
-
-  if (priority !== 'foreground') {
-    if (reauthError) {
-      throw reauthError
-    }
-
-    if (!entry.wantOpen || (!isOpen(entry.gateway) && connectionStallParked(entry))) {
-      throw new Error(`Backend for "${entry.profile}" is parked; open it to retry.`)
-    }
-
-    return
-  }
-
-  // Polling must not lift parking or refill the retry budget.
-  g.reauthFailures.delete(entry.scope)
-  g.dialFailures.delete(entry.scope)
-
-  resetDialBudget(entry, true)
-}
-
 /** Dial a request's secondary if it is down. Both request paths (a plain profile via
  *  gatewayForProfile, a registry route via requestGatewayForAgent) used to dial straight past
  *  the reconnect ladder, and openSecondary only coalesces CONCURRENT dials, so a poller against
@@ -848,20 +827,7 @@ function createSecondary(profile: string, connectionId: null | string = null): S
     reportConnectionSocket(gateway, connectionId, state)
 
     if (state === 'open') {
-      forgetStallParks(entry)
-      entry.openedAt = Date.now()
-      clearTimer(entry)
-
-      if (entry.connectionId) {
-        for (const other of g.secondaries.values()) {
-          if (other !== entry && other.connectionId === entry.connectionId && isStallParked(other)) {
-            forgetStallParks(other)
-            other.reconnectAttempt = 0
-            other.wantOpen = true
-            scheduleReconnect(other)
-          }
-        }
-      }
+      noteSecondaryOpenedStallState(entry, scheduleReconnect)
     } else if (state === 'closed' || state === 'error') {
       recordSecondaryDisconnect(entry)
 
@@ -922,15 +888,7 @@ async function gatewayForProfile(
   }
 
   const entry = g.secondaries.get(key) ?? createSecondary(key)
-
-  // Existing dev-HMR entries predate the request lease/ownership fields.
-  if (!Number.isFinite(entry.activeRequests)) {
-    entry.activeRequests = 0
-  }
-
-  if (typeof entry.retained !== 'boolean') {
-    entry.retained = true
-  }
+  ensureSecondaryLeaseFields(entry)
 
   if (!leaseRequest) {
     entry.retained = true
@@ -1084,26 +1042,9 @@ export async function requestGatewayForAgent<T>(
   }
 
   const existing = g.secondaries.get(scope)
-
-  if (
-    spawnPriority !== 'foreground' &&
-    !(existing && isOpen(existing.gateway)) &&
-    connectionStallParked({ connectionId, scope })
-  ) {
-    throw new Error(`Backend for "${key}" is parked; open it to retry.`)
-  }
-
+  assertBackgroundDialUnparked(connectionId, key, scope, existing, spawnPriority === 'foreground')
   const entry = existing ?? createSecondary(key, connectionId)
-
-  // Existing dev-HMR entries predate request leases/ownership.
-  if (!Number.isFinite(entry.activeRequests)) {
-    entry.activeRequests = 0
-  }
-
-  if (typeof entry.retained !== 'boolean') {
-    entry.retained = true
-  }
-
+  ensureSecondaryLeaseFields(entry)
   rearmSecondary(entry, spawnPriority)
   entry.activeRequests += 1
 
@@ -1319,22 +1260,9 @@ export async function retainGatewayForAgent(
   const existing = g.secondaries.get(scope)
   const dialAllowed = isOpen(existing?.gateway ?? null) || userTurn || spawnPriority === 'foreground'
   assertCloudMachineAwake(connectionId, dialAllowed || g.activeKey === scope)
-
-  if (!dialAllowed && connectionStallParked({ connectionId, scope })) {
-    throw new Error(`Backend for "${key}" is parked; open it to retry.`)
-  }
-
+  assertBackgroundDialUnparked(connectionId, key, scope, existing, dialAllowed)
   const entry = existing ?? createSecondary(key, connectionId)
-
-  // Existing dev-HMR entries predate request leases/ownership.
-  if (!Number.isFinite(entry.activeRequests)) {
-    entry.activeRequests = 0
-  }
-
-  if (typeof entry.retained !== 'boolean') {
-    entry.retained = true
-  }
-
+  ensureSecondaryLeaseFields(entry)
   rearmSecondary(entry, userTurn ? 'foreground' : spawnPriority)
   entry.activeRequests += 1
 
@@ -1372,10 +1300,7 @@ export async function retainGatewayForAgent(
       await openSecondary(entry, userTurn || spawnPriority === 'foreground')
     }
   } catch (error) {
-    if (!userTurn && spawnPriority !== 'foreground') {
-      noteStalledDialFailure(entry, error)
-    }
-
+    noteBackgroundDialStall(entry, error, userTurn || spawnPriority === 'foreground')
     release()
     throw error
   }
@@ -1552,24 +1477,16 @@ export async function openGatewayForAgent(
   }
 
   const existing = g.secondaries.get(scope)
-  const dialAllowed = isOpen(existing?.gateway ?? null) || spawnPriority === 'foreground'
+  const foreground = spawnPriority === 'foreground'
+  const dialAllowed = isOpen(existing?.gateway ?? null) || foreground
   assertCloudMachineAwake(connectionId, dialAllowed || g.activeKey === scope)
-
-  if (!automaticReconnect && !dialAllowed && connectionStallParked({ connectionId, scope })) {
-    throw new Error(`Backend for "${normKey(profile)}" is parked; open it to retry.`)
-  }
+  assertBackgroundDialUnparked(connectionId, normKey(profile), scope, existing, automaticReconnect || dialAllowed)
 
   const entry = existing ?? createSecondary(profile, connectionId)
   entry.retained = true
 
   if (automaticReconnect) {
-    if (!existing) {
-      adoptConnectionStallPark(entry)
-    }
-
-    reviveDueStallPark(entry)
-
-    if (!entry.connectPromise && entry.reconnectTimer === null) {
+    if (shouldRunAutomaticReconnect(entry, !existing)) {
       await reconnectSecondary(entry)
     }
 
@@ -1588,16 +1505,13 @@ export async function openGatewayForAgent(
   }
 
   try {
-    await openSecondary(entry, spawnPriority === 'foreground')
+    await openSecondary(entry, foreground)
   } catch (error) {
     if (activationLease) {
       entry.activationLeaseUntil = 0
     }
 
-    if (spawnPriority !== 'foreground') {
-      noteStalledDialFailure(entry, error)
-    }
-
+    noteBackgroundDialStall(entry, error, foreground)
     throw error
   }
 }
