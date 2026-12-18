@@ -158,10 +158,12 @@ class GatewayGoalManager(_Remote):
         decision = self._rpc("abandon_blocker_verify")
         return decision if isinstance(decision, dict) else {"should_continue": False, "message": ""}
 
-    def is_waiting(self):
+    def is_waiting(self, *, resuming=False):
         """Barrier check (and lazy clear) where the barrier lives: the pid / process session is the
         gateway's. A state with no barrier answers locally, so the idle poll costs no round trip."""
         s = self._state
+        if resuming:  # also refresh the mirrored round before a local queue entry runs
+            return self._rpc("is_waiting", resuming=True) is not False
         if s is None or (
             s.waiting_on_pid is None
             and s.waiting_on_session is None
@@ -181,8 +183,7 @@ class GatewayGoalManager(_Remote):
 
     def evaluate_after_turn(self, last_response, *, user_initiated=True, background_processes=None,
                             active_delegations=0, turn_had_tool_calls=None, count_reply_misses=True):
-        """The judge runs in the gateway (``auxiliary.goal_judge``), with the gateway's background
-        processes and delegations; the decision dict is main's."""
+        """The gateway checks its own live delegations before asking the goal judge."""
         rpc_kwargs: dict[str, object] = {"count_reply_misses": count_reply_misses}
         if isinstance(turn_had_tool_calls, bool):
             rpc_kwargs["turn_had_tool_calls"] = turn_had_tool_calls

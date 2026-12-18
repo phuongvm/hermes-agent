@@ -159,11 +159,11 @@ _CALLBACK_ERROR_COPY: dict[str, str] = {
     ),
     "upstream_error": (
         "The remote gateway refused the sign-in. "
-        "Return to Settings \u2192 Gateways and try again."
+        "Return to Settings \u2192 Gateways and try signing in again."
     ),
     "exchange_failed": (
         "Could not finish signing in. "
-        "Return to Settings \u2192 Gateways and try again."
+        "Return to Settings \u2192 Gateways and try signing in again."
     ),
 }
 

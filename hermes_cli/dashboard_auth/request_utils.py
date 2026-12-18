@@ -1,16 +1,17 @@
 """Request-level helpers shared by the auth routes and both middlewares."""
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Optional, TypeVar, cast
 from urllib.parse import urlsplit
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from hermes_cli.dashboard_auth import list_session_providers
-from hermes_cli.dashboard_auth.base import DashboardAuthProvider, ProviderError
+from hermes_cli.dashboard_auth.base import ProviderError, Session, TokenPrincipal
+from hermes_cli.dashboard_auth.registry import ProviderEntry, list_session_entries
 
 # Paths a post-login redirect must never land on: the auth flow itself (would loop) and any
 # ``/api/*`` target (raw JSON in the address bar, indistinguishable from a weaponised redirect).
@@ -130,12 +131,53 @@ def unreachable_response(provider_name: str) -> JSONResponse:
     return JSONResponse({"detail": f"Auth provider {provider_name!r} unreachable"}, status_code=503)
 
 
+_Identity = TypeVar("_Identity")
+
+
+def keyed_identity(identity: _Identity, name: str) -> _Identity:
+    """*identity* (a :class:`Session` or :class:`TokenPrincipal`) naming its provider by the registry
+    key *name*. The ``provider`` field is written by the provider, which may report a name other than
+    the one it registered under; the session cookie's hint, the native bearer payload, the audit trail
+    and every later dispatch use Hermes's key instead. The copy is ``dataclasses.replace``, which
+    calls the concrete class's constructor: the supported returns are ``Session``/``TokenPrincipal``
+    themselves, or subclasses whose constructor takes every field as a keyword."""
+    # A str subclass can compare equal but serialize differently (e.g. a string enum in a cookie).
+    if isinstance(identity, (Session, TokenPrincipal)) and (
+            type(identity.provider) is not str or identity.provider != name):
+        return cast(_Identity, dataclasses.replace(identity, provider=name))
+    return identity
+
+
+def _ordered_session_entries(provider_hint: Optional[str]) -> list[ProviderEntry]:
+    entries = list_session_entries()
+    if provider_hint:
+        entries.sort(key=lambda entry: entry.name != provider_hint)
+    return entries
+
+
+def _record_unreachable_provider(
+    name: str,
+    exc: ProviderError,
+    *,
+    phase: str,
+    log: logging.Logger,
+    on_unreachable: Optional[Callable[[str], None]],
+    first_unreachable: Optional[str],
+) -> str:
+    log.warning("dashboard-auth: provider %r unreachable during %s: %s", name, phase, exc)
+    if on_unreachable is not None:
+        on_unreachable(name)
+    return name if first_unreachable is None else first_unreachable
+
+
 def scan_session_providers(
-    provider_hint: Optional[str], call: Callable[[DashboardAuthProvider], object], *, phase: str,
+    provider_hint: Optional[str], call: Callable[[ProviderEntry], object], *, phase: str,
     log: logging.Logger, swallow: tuple[type[BaseException], ...] = (),
-    on_swallow: Optional[Callable[[DashboardAuthProvider], None]] = None,
-    on_unreachable: Optional[Callable[[DashboardAuthProvider], None]] = None):
-    """Run ``call`` across the session providers; first non-``None`` result or ``None``.
+    on_swallow: Optional[Callable[[str], None]] = None,
+    on_unreachable: Optional[Callable[[str], None]] = None):
+    """Run ``call`` across the session providers' ``(registry key, provider)`` entries; first
+    non-``None`` result or ``None``. Names (the hint, the unreachable one, the callbacks' argument)
+    are registry keys.
 
     The hinted provider goes first (stable sort; a stale/unknown hint leaves registration order
     intact). ``swallow`` exceptions reject that candidate only. A ``ProviderError`` (IDP/JWKS
@@ -143,24 +185,20 @@ def scan_session_providers(
     provider; it is logged under ``phase`` and, if nothing else succeeds, re-raised as
     ``ProviderError(name)`` so the caller answers 503 instead of forcing a re-login.
     """
-    providers = list_session_providers()
-    if provider_hint:
-        providers.sort(key=lambda provider: provider.name != provider_hint)
     unreachable: Optional[str] = None
-    for provider in providers:
+    for entry in _ordered_session_entries(provider_hint):
+        name = entry.name
         try:
-            result = call(provider)
+            result = call(entry)
         except swallow:
             if on_swallow is not None:
-                on_swallow(provider)
+                on_swallow(name)
             continue
         except ProviderError as e:
-            log.warning("dashboard-auth: provider %r unreachable during %s: %s",
-                        provider.name, phase, e)
-            if on_unreachable is not None:
-                on_unreachable(provider)
-            if unreachable is None:
-                unreachable = provider.name
+            unreachable = _record_unreachable_provider(
+                name, e, phase=phase, log=log,
+                on_unreachable=on_unreachable, first_unreachable=unreachable,
+            )
             continue
         if result is not None:
             return result
@@ -171,33 +209,29 @@ def scan_session_providers(
 
 async def scan_session_providers_async(
     provider_hint: Optional[str],
-    call: Callable[[DashboardAuthProvider], Awaitable[object]],
+    call: Callable[[ProviderEntry], Awaitable[object]],
     *,
     phase: str,
     log: logging.Logger,
     swallow: tuple[type[BaseException], ...] = (),
-    on_swallow: Optional[Callable[[DashboardAuthProvider], None]] = None,
-    on_unreachable: Optional[Callable[[DashboardAuthProvider], None]] = None,
+    on_swallow: Optional[Callable[[str], None]] = None,
+    on_unreachable: Optional[Callable[[str], None]] = None,
 ):
     """Async twin of :func:`scan_session_providers` for off-loop provider callbacks."""
-    providers = list_session_providers()
-    if provider_hint:
-        providers.sort(key=lambda provider: provider.name != provider_hint)
     unreachable: Optional[str] = None
-    for provider in providers:
+    for entry in _ordered_session_entries(provider_hint):
+        name = entry.name
         try:
-            result = await call(provider)
+            result = await call(entry)
         except swallow:
             if on_swallow is not None:
-                on_swallow(provider)
+                on_swallow(name)
             continue
         except ProviderError as e:
-            log.warning("dashboard-auth: provider %r unreachable during %s: %s",
-                        provider.name, phase, e)
-            if on_unreachable is not None:
-                on_unreachable(provider)
-            if unreachable is None:
-                unreachable = provider.name
+            unreachable = _record_unreachable_provider(
+                name, e, phase=phase, log=log,
+                on_unreachable=on_unreachable, first_unreachable=unreachable,
+            )
             continue
         if result is not None:
             return result

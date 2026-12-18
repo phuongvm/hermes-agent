@@ -26,7 +26,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from hermes_cli import webapp_sign_in
-from hermes_cli.dashboard_auth import list_interactive_providers, list_session_providers
+from hermes_cli.dashboard_auth import get_provider
 from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
 from hermes_cli.dashboard_auth.base import ProviderError
 from hermes_cli.dashboard_auth.cookies import (
@@ -36,9 +36,10 @@ from hermes_cli.dashboard_auth.cookies import (
 from hermes_cli.dashboard_auth.prefix import prefix_from_request
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.dashboard_auth.refresh_singleflight import refresh_session_coalesced
+from hermes_cli.dashboard_auth.registry import ProviderEntry, list_interactive_entries
 from hermes_cli.dashboard_auth.request_utils import (
     access_token_max_age as _expires_in_seconds, client_ip as _client_ip,
-    cookie_origin_is_allowed, extract_bearer as _extract_bearer, is_safe_next_path,
+    cookie_origin_is_allowed, extract_bearer as _extract_bearer, is_safe_next_path, keyed_identity,
     scan_session_providers, scan_session_providers_async, unreachable_response)
 
 _log = logging.getLogger(__name__)
@@ -152,18 +153,18 @@ def _auto_sso_response(request: Request, *, unauth_reason: str = "no_cookie") ->
         resp = _unauth_response(request, reason=unauth_reason)
         clear_sso_attempt_cookie(resp, prefix=prefix_from_request(request), gateway=gateway)
         return resp
-    providers = list_interactive_providers()
-    if len(providers) != 1 or getattr(providers[0], "supports_password", False):
+    entries = list_interactive_entries()
+    if len(entries) != 1 or getattr(entries[0].provider, "supports_password", False):
         return None
-    provider = providers[0]
+    name = entries[0].name  # the registry key /auth/login dispatches on
     prefix = prefix_from_request(request)
     next_param = _safe_next_target(request)
-    auth_login = f"{prefix}/auth/login?provider={quote(provider.name, safe='')}"
+    auth_login = f"{prefix}/auth/login?provider={quote(name, safe='')}"
     if next_param:
         auth_login = f"{auth_login}&next={next_param}"
     resp = RedirectResponse(url=auth_login, status_code=302)
     set_sso_attempt_cookie(resp, use_https=detect_https(request), prefix=prefix, gateway=gateway)
-    audit_log(AuditEvent.LOGIN_START, provider=provider.name, reason="auto_sso",
+    audit_log(AuditEvent.LOGIN_START, provider=name, reason="auto_sso",
               ip=_client_ip(request))
     return resp
 
@@ -173,13 +174,14 @@ def _verify_access_token(
     """Run ``verify_session`` across the provider stack; Session or ``None``. ``audit=False`` is
     the native-app bearer path (no cookie, no server-side refresh — the desktop rotates via
     ``/auth/native/refresh``); 503-on-outage semantics come from :func:`scan_session_providers`."""
-    def _audit_unreachable(provider):
+    def _audit_unreachable(name: str):
         if audit:
-            audit_log(AuditEvent.SESSION_VERIFY_FAILURE, provider=provider.name,
+            audit_log(AuditEvent.SESSION_VERIFY_FAILURE, provider=name,
                       reason="provider_unreachable", ip=_client_ip(request))
 
     return scan_session_providers(
-        provider_hint, lambda p: p.verify_session(access_token=access_token),
+        provider_hint,
+        lambda entry: keyed_identity(entry.provider.verify_session(access_token=access_token), entry.name),
         phase="verify" if audit else "bearer verify", log=_log, on_unreachable=_audit_unreachable)
 
 
@@ -189,13 +191,14 @@ _VERIFY_FLIGHTS: WeakKeyDictionary[
 ] = WeakKeyDictionary()
 
 
-async def _verify_provider_coalesced(provider, access_token: str):
-    """Run ``provider.verify_session`` on the AnyIO worker pool with zero-TTL in-flight coalescing."""
+async def _verify_provider_coalesced(entry: ProviderEntry, access_token: str):
+    """Run ``entry.provider.verify_session`` on the AnyIO worker pool with zero-TTL in-flight coalescing."""
+    provider = entry.provider
     loop = asyncio.get_running_loop()
     key = (id(provider), hashlib.sha256(access_token.encode("utf-8")).digest())
     pending = _VERIFY_FLIGHTS.setdefault(loop, {})
-    entry = pending.get(key)
-    if entry is None:
+    flight = pending.get(key)
+    if flight is None:
         async def _run():
             try:
                 return await run_in_threadpool(provider.verify_session, access_token=access_token)
@@ -208,8 +211,8 @@ async def _verify_provider_coalesced(provider, access_token: str):
         pending[key] = (provider, task)
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
     else:
-        _, task = entry
-    return await asyncio.shield(task)
+        _, task = flight
+    return keyed_identity(await asyncio.shield(task), entry.name)
 
 
 async def verify_access_token_async(
@@ -226,21 +229,21 @@ async def verify_access_token_async(
             )
         )
 
-    def _audit_unreachable(provider):
+    def _audit_unreachable(name: str):
         if audit:
-            audit_log(AuditEvent.SESSION_VERIFY_FAILURE, provider=provider.name,
+            audit_log(AuditEvent.SESSION_VERIFY_FAILURE, provider=name,
                       reason="provider_unreachable", ip=_client_ip(request))
 
     return await scan_session_providers_async(
-        provider_hint, lambda p: _verify_provider_coalesced(p, access_token),
+        provider_hint, lambda entry: _verify_provider_coalesced(entry, access_token),
         phase="verify" if audit else "bearer verify", log=_log, on_unreachable=_audit_unreachable)
 
 
-def _allows_native_app_token(provider, token: str) -> bool:
+def _allows_native_app_token(entry: ProviderEntry, token: str) -> bool:
     try:
-        return provider.issued_to_native_app(token=token)
+        return bool(entry.provider.issued_to_native_app(token=token))
     except Exception:  # health: allow BLE001 -- a broken hook answers no (a 401), not a 500 or 503
-        _log.warning("dashboard auth provider %s failed its native-app check", provider.name, exc_info=True)
+        _log.warning("dashboard auth provider %s failed its native-app check", entry.name, exc_info=True)
         return False
 
 
@@ -256,8 +259,10 @@ def verify_bearer(request: Request, token: str):
     if webapp_sign_in.access_token_works_alone(request, token):
         return _verify_access_token(request, access_token=token, audit=False)
 
-    def _native_app_session(provider):
-        return provider.verify_session(access_token=token) if _allows_native_app_token(provider, token) else None
+    def _native_app_session(entry: ProviderEntry):
+        if _allows_native_app_token(entry, token):
+            return keyed_identity(entry.provider.verify_session(access_token=token), entry.name)
+        return None
 
     return scan_session_providers(None, _native_app_session, phase="native-app bearer verify", log=_log)
 
@@ -267,9 +272,9 @@ async def verify_bearer_async(request: Request, token: str):
     if await run_in_threadpool(webapp_sign_in.access_token_works_alone, request, token):
         return await verify_access_token_async(request, access_token=token, audit=False)
 
-    async def _native_app_session(provider):
-        if await run_in_threadpool(_allows_native_app_token, provider, token):
-            return await _verify_provider_coalesced(provider, token)
+    async def _native_app_session(entry: ProviderEntry):
+        if await run_in_threadpool(_allows_native_app_token, entry, token):
+            return await _verify_provider_coalesced(entry, token)
         return None
 
     return await scan_session_providers_async(None, _native_app_session, phase="native-app bearer verify", log=_log)
@@ -291,13 +296,16 @@ def _session_token_header_session(request: Request):
     token = request.headers.get(_SESSION_TOKEN_HEADER, "")
     if not token:
         return None
-    provider = next(
-        (p for p in list_session_providers() if p.name == _SESSION_TOKEN_PROVIDER), None)
+    # By registry key, never by each provider's ``name``: the key is the name read once when the
+    # provider was admitted.
+    provider = get_provider(_SESSION_TOKEN_PROVIDER)
+    if provider is not None and not getattr(provider, "supports_session", True):
+        provider = None
     # Main's rule, never the native-app leg: only this provider verifies the header, so no other
     # provider's token (nor its IdP's outage) reaches anything through it.
     if provider is None or not webapp_sign_in.access_token_works_alone(request, token):
         return None
-    return provider.verify_session(access_token=token)
+    return keyed_identity(provider.verify_session(access_token=token), _SESSION_TOKEN_PROVIDER)
 
 
 def peek_session(request: Request):
@@ -541,9 +549,8 @@ def _attempt_refresh(request: Request, *, refresh_token, provider_hint: str | No
         return None
 
     def _audit_failure(reason):
-        return lambda provider: audit_log(
-            AuditEvent.REFRESH_FAILURE, provider=provider.name, reason=reason,
-            ip=_client_ip(request))
+        return lambda name: audit_log(
+            AuditEvent.REFRESH_FAILURE, provider=name, reason=reason, ip=_client_ip(request))
 
     return refresh_session_coalesced(
         refresh_token, provider_hint or "", phase="refresh", log=_log,
