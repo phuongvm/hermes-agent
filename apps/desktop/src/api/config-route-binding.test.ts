@@ -7,7 +7,8 @@ import {
   retainConfigReadOrigin,
   saveHermesConfig,
   setApiRequestConnection,
-  setApiRequestProfile
+  setApiRequestProfile,
+  STARTUP_REQUEST_TIMEOUT_MS
 } from '@/hermes'
 import type { HermesConfigRecord } from '@/types/hermes'
 
@@ -82,8 +83,8 @@ describe('config read/write route binding', () => {
     await saveHermesConfig(retainConfigReadOrigin({ ...recordA, model: 'updated-a' }, recordA))
 
     expect(api.mock.calls.map(([request]) => request)).toEqual([
-      { ...ownerA, priority: 'foreground', path: '/api/config' },
-      { ...ownerB, priority: 'foreground', path: '/api/config' },
+      { ...ownerA, priority: 'foreground', path: '/api/config', timeoutMs: STARTUP_REQUEST_TIMEOUT_MS },
+      { ...ownerB, priority: 'foreground', path: '/api/config', timeoutMs: STARTUP_REQUEST_TIMEOUT_MS },
       {
         ...ownerB,
         priority: 'foreground',
@@ -99,5 +100,72 @@ describe('config read/write route binding', () => {
         body: { config: { model: 'updated-a' } }
       }
     ])
+  })
+
+  it('passes STARTUP_REQUEST_TIMEOUT_MS and coalesces concurrent identical config record reads while preserving bound origins', async () => {
+    setApiRequestConnection('connection-a')
+    setApiRequestProfile('default')
+
+    const first = Promise.withResolvers<HermesConfigRecord>()
+    const fullDefaults = Promise.withResolvers<HermesConfigRecord>()
+    const workerRaw = Promise.withResolvers<HermesConfigRecord>()
+    const afterSettle = Promise.withResolvers<HermesConfigRecord>()
+
+    api
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(fullDefaults.promise)
+      .mockReturnValueOnce(workerRaw.promise)
+      .mockRejectedValueOnce(new Error('Timed out connecting to Hermes backend after 60000ms'))
+      .mockReturnValueOnce(afterSettle.promise)
+
+    const pending1 = getHermesConfigRecord(undefined, { includeDefaults: false })
+    const pending2 = getHermesConfigRecord(undefined, { includeDefaults: false })
+
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api).toHaveBeenLastCalledWith({
+      connectionId: 'connection-a',
+      path: '/api/config?include_defaults=false',
+      profile: 'default',
+      timeoutMs: STARTUP_REQUEST_TIMEOUT_MS
+    })
+
+    // Distinct path (includeDefaults=true) and distinct scope/priority never coalesce into the raw ambient read.
+    const pendingFull = getHermesConfigRecord()
+    const pendingWorker = getHermesConfigRecord('worker', { includeDefaults: false })
+    expect(api).toHaveBeenCalledTimes(3)
+
+    first.resolve({ display: { language: 'en' } })
+    fullDefaults.resolve({ model: 'full' })
+    workerRaw.resolve({ display: { language: 'vi' } })
+
+    const [record1, record2, fullRecord, workerRecord] = await Promise.all([
+      pending1,
+      pending2,
+      pendingFull,
+      pendingWorker
+    ])
+
+    expect(record1).toEqual({ display: { language: 'en' } })
+    expect(record2).toEqual({ display: { language: 'en' } })
+    expect(peekConfigReadOrigin(record1)).toEqual({ connectionId: 'connection-a', profile: 'default' })
+    expect(peekConfigReadOrigin(record2)).toEqual({ connectionId: 'connection-a', profile: 'default' })
+    expect(peekConfigReadOrigin(fullRecord)).toEqual({ connectionId: 'connection-a', profile: 'default' })
+    expect(peekConfigReadOrigin(workerRecord)).toEqual({
+      connectionId: 'connection-a',
+      priority: 'foreground',
+      profile: 'worker'
+    })
+
+    // A rejected read cleans up its in-flight slot so the next retry issues a fresh backend request.
+    const failing1 = getHermesConfigRecord(undefined, { includeDefaults: false })
+    const failing2 = getHermesConfigRecord(undefined, { includeDefaults: false })
+    expect(api).toHaveBeenCalledTimes(4)
+    await expect(failing1).rejects.toThrow('Timed out connecting to Hermes backend')
+    await expect(failing2).rejects.toThrow('Timed out connecting to Hermes backend')
+
+    const retry = getHermesConfigRecord(undefined, { includeDefaults: false })
+    expect(api).toHaveBeenCalledTimes(5)
+    afterSettle.resolve({ display: { language: 'ja' } })
+    await expect(retry).resolves.toEqual({ display: { language: 'ja' } })
   })
 })

@@ -197,4 +197,86 @@ describe('desktop git facade', () => {
     api.mockRejectedValueOnce(new Error('404: {"detail":"No such API endpoint: /api/chat/workspaces"}'))
     await expect(desktopGit()?.scanRepos(['/srv'])).resolves.toEqual([])
   })
+
+  it('coalesces concurrent in-flight repoStatus calls across Windows drive-letter casing and separator spellings per route', async () => {
+    $connection.set({ mode: 'remote', profile: 'default' } as never)
+
+    const winDefault = Promise.withResolvers<{ branch: string }>()
+    const winWorker = Promise.withResolvers<{ branch: string }>()
+    const eastOwner = Promise.withResolvers<{ branch: string }>()
+    const westOwner = Promise.withResolvers<{ branch: string }>()
+    const posixUpper = Promise.withResolvers<{ branch: string }>()
+    const posixLower = Promise.withResolvers<{ branch: string }>()
+    const postReject = Promise.withResolvers<{ branch: string }>()
+
+    api
+      .mockReturnValueOnce(winDefault.promise)
+      .mockReturnValueOnce(winWorker.promise)
+      .mockReturnValueOnce(eastOwner.promise)
+      .mockReturnValueOnce(westOwner.promise)
+      .mockReturnValueOnce(posixUpper.promise)
+      .mockReturnValueOnce(posixLower.promise)
+      .mockRejectedValueOnce(new Error('Timed out connecting to Hermes backend after 30000ms'))
+      .mockReturnValueOnce(postReject.promise)
+
+    const p1 = desktopGit()?.repoStatus('O:\\workspaces')
+    const p2 = desktopGit()?.repoStatus('o:\\workspaces')
+    const p3 = desktopGit()?.repoStatus('O:/workspaces/')
+
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api).toHaveBeenLastCalledWith({
+      path: '/api/git/status?path=O%3A%5Cworkspaces',
+      profile: 'default'
+    })
+
+    // A profile switch on the window bridge must not reuse the previous profile's in-flight probe.
+    $connection.set({ mode: 'remote', profile: 'worker' } as never)
+    const pWorker = desktopGit()?.repoStatus('o:\\workspaces')
+    expect(api).toHaveBeenCalledTimes(2)
+
+    // Explicit owner routes coalesce across Windows path spellings within the same owner, never across owners.
+    const east1 = desktopGitFor({ connectionId: 'gw-east', profile: 'coder' })?.repoStatus('O:\\workspaces')
+    const east2 = desktopGitFor({ connectionId: 'gw-east', profile: 'coder' })?.repoStatus('o:\\workspaces')
+    expect(api).toHaveBeenCalledTimes(3)
+
+    const west = desktopGitFor({ connectionId: 'gw-west', profile: 'coder' })?.repoStatus('o:\\workspaces')
+    expect(api).toHaveBeenCalledTimes(4)
+
+    // POSIX paths stay case-sensitive while still folding trailing slashes.
+    const upper = desktopGit()?.repoStatus('/srv/Work')
+    const lower1 = desktopGit()?.repoStatus('/srv/work')
+    const lower2 = desktopGit()?.repoStatus('/srv/work/')
+    expect(api).toHaveBeenCalledTimes(6)
+
+    winDefault.resolve({ branch: 'win-default' })
+    winWorker.resolve({ branch: 'win-worker' })
+    eastOwner.resolve({ branch: 'east-main' })
+    westOwner.resolve({ branch: 'west-main' })
+    posixUpper.resolve({ branch: 'upper' })
+    posixLower.resolve({ branch: 'lower' })
+
+    await expect(Promise.all([p1, p2, p3])).resolves.toEqual([
+      { branch: 'win-default' },
+      { branch: 'win-default' },
+      { branch: 'win-default' }
+    ])
+    await expect(pWorker).resolves.toEqual({ branch: 'win-worker' })
+    await expect(Promise.all([east1, east2])).resolves.toEqual([{ branch: 'east-main' }, { branch: 'east-main' }])
+    await expect(west).resolves.toEqual({ branch: 'west-main' })
+    await expect(upper).resolves.toEqual({ branch: 'upper' })
+    await expect(Promise.all([lower1, lower2])).resolves.toEqual([{ branch: 'lower' }, { branch: 'lower' }])
+
+    // Settlement and rejection both clear the in-flight entry in .finally() so subsequent calls re-probe.
+    $connection.set({ mode: 'remote', profile: 'default' } as never)
+    const fail1 = desktopGit()?.repoStatus('O:\\workspaces')
+    const fail2 = desktopGit()?.repoStatus('o:\\workspaces')
+    expect(api).toHaveBeenCalledTimes(7)
+    await expect(fail1).rejects.toThrow('Timed out connecting to Hermes backend')
+    await expect(fail2).rejects.toThrow('Timed out connecting to Hermes backend')
+
+    const retry = desktopGit()?.repoStatus('o:\\workspaces')
+    expect(api).toHaveBeenCalledTimes(8)
+    postReject.resolve({ branch: 'recovered' })
+    await expect(retry).resolves.toEqual({ branch: 'recovered' })
+  })
 })

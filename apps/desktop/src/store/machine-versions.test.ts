@@ -2,18 +2,31 @@ import { atom } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { DesktopRegistryConnection, DesktopUpdateStatus } from '@/global'
+import { TimeoutError } from '@/lib/with-timeout'
 import type { BackendUpdateCheckResponse } from '@/types/hermes'
 
-const checkHermesUpdate = vi.fn<(force: boolean, owner?: { connectionId: null | string }) => Promise<unknown>>()
+const checkHermesUpdate = vi.fn<
+  (
+    force: boolean,
+    owner?: { connectionId: null | string },
+    contact?: { passive?: boolean; timeoutMs?: number }
+  ) => Promise<unknown>
+>()
 
-vi.mock('@/api/system', () => ({ checkHermesUpdate: (...args: [boolean, never]) => checkHermesUpdate(...args) }))
+vi.mock('@/api/system', () => ({
+  checkHermesUpdate: (
+    ...args: [boolean, { connectionId: null | string }?, { passive?: boolean; timeoutMs?: number }?]
+  ) => checkHermesUpdate(...args)
+}))
 
 const { $connectionsRegistry } = await import('@/store/connection-registry-state')
 
 const {
   $machinesBehind,
   $machineVersions,
+  INTERACTIVE_PROBE_TIMEOUT_MS,
   machineVersionFrom,
+  PASSIVE_PROBE_TIMEOUT_MS,
   PROBE_ATTEMPTS,
   probeMachineVersion,
   refreshMachineVersion,
@@ -97,6 +110,42 @@ describe('each machine reports its own version', () => {
     await expect(probeMachineVersion('studio', false, { sleep: noSleep })).resolves.toEqual({ state: 'unknown' })
     expect(checkHermesUpdate).toHaveBeenCalledTimes(PROBE_ATTEMPTS)
     expect(checkHermesUpdate.mock.calls.every(([, owner]) => owner?.connectionId === 'studio')).toBe(true)
+  })
+
+  it('bounds passive probes with an 8s timeout and aborts remaining retries on backend timeouts', async () => {
+    const sleep = vi.fn(noSleep)
+    checkHermesUpdate.mockRejectedValue(
+      new Error('Timed out connecting to Hermes backend after 30000ms (phase=response_wait)')
+    )
+
+    await expect(probeMachineVersion('studio', false, { sleep })).resolves.toEqual({ state: 'unknown' })
+    expect(PASSIVE_PROBE_TIMEOUT_MS).toBe(8_000)
+    expect(checkHermesUpdate).toHaveBeenCalledTimes(1)
+    expect(sleep).not.toHaveBeenCalled()
+    expect(checkHermesUpdate).toHaveBeenCalledWith(
+      false,
+      { connectionId: 'studio', profile: null },
+      { passive: true, timeoutMs: PASSIVE_PROBE_TIMEOUT_MS }
+    )
+
+    checkHermesUpdate.mockClear()
+    checkHermesUpdate.mockRejectedValue(new TimeoutError('Probe timed out'))
+    await expect(probeMachineVersion('studio', false, { sleep })).resolves.toEqual({ state: 'unknown' })
+    expect(checkHermesUpdate).toHaveBeenCalledTimes(1)
+    expect(sleep).not.toHaveBeenCalled()
+
+    checkHermesUpdate.mockClear()
+    checkHermesUpdate.mockResolvedValue(check())
+    await expect(probeMachineVersion('cloud-box', true, { interactive: true, sleep })).resolves.toMatchObject({
+      cloud: true,
+      current: '1.0.3',
+      state: 'known'
+    })
+    expect(checkHermesUpdate).toHaveBeenCalledWith(
+      false,
+      { connectionId: 'cloud-box', profile: null },
+      { passive: true, timeoutMs: INTERACTIVE_PROBE_TIMEOUT_MS }
+    )
   })
 
   it('a slower, older probe never overwrites a newer answer', async () => {

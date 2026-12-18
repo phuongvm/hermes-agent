@@ -14,6 +14,7 @@ import { computed, map, type ReadableAtom } from 'nanostores'
 import { checkHermesUpdate } from '@/api/system'
 import type { DesktopRegistryConnection, DesktopUpdateStatus } from '@/global'
 import { shortVersion } from '@/lib/version-label'
+import { isTimeoutError } from '@/lib/with-timeout'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $connectionSockets, type ConnectionSocketState } from '@/store/connection-sockets'
 import { mapBackendCheck } from '@/store/updates-backend-check'
@@ -94,6 +95,32 @@ export const PROBE_ATTEMPTS = 3
 const PROBE_BACKOFF_MS = 800
 /** A probe the user waits on reaches a cold machine once, bounded, so one dead box cannot stall it. */
 export const INTERACTIVE_PROBE_TIMEOUT_MS = 8_000
+/** A background probe asks an already-warm backend with a short deadline so a slow check never piles up 30 s IPC waits. */
+export const PASSIVE_PROBE_TIMEOUT_MS = 8_000
+
+function isProbeTimeoutError(error: unknown): boolean {
+  if (isTimeoutError(error)) {
+    return true
+  }
+
+  if (error && typeof error === 'object') {
+    const { code, name } = error as { code?: unknown; name?: unknown }
+
+    if (name === 'TimeoutError' || name === 'AbortError') {
+      return true
+    }
+
+    if (code === 'ETIMEDOUT' || code === 'ECONNABORTED' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+      return true
+    }
+  }
+
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+
+  return /timed out connecting to hermes backend|timed out reconnecting to hermes backend|\btimed out\b|\betimedout\b/i.test(
+    message
+  )
+}
 
 export interface ProbeOptions {
   attempts?: number
@@ -117,14 +144,20 @@ export async function probeMachineVersion(
 ): Promise<MachineVersion> {
   const tries = attempts ?? (interactive ? 1 : PROBE_ATTEMPTS)
   // A Hermes Cloud machine is never updated from here, so even a click must not wake it to ask.
-  const contact = interactive ? { passive: cloud, timeoutMs: INTERACTIVE_PROBE_TIMEOUT_MS } : { passive: true }
+  const contact = interactive
+    ? { passive: cloud, timeoutMs: INTERACTIVE_PROBE_TIMEOUT_MS }
+    : { passive: true, timeoutMs: PASSIVE_PROBE_TIMEOUT_MS }
 
   for (let attempt = 1; attempt <= tries; attempt++) {
     try {
       const response = await checkHermesUpdate(force, { connectionId, profile: null }, contact)
 
       return machineVersionFrom(mapBackendCheck(response), cloud)
-    } catch {
+    } catch (error) {
+      if (isProbeTimeoutError(error)) {
+        break
+      }
+
       if (attempt < tries) {
         await sleep(PROBE_BACKOFF_MS * attempt)
       }

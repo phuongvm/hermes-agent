@@ -1,4 +1,4 @@
-import { hermesApiAs } from '@/api/client'
+import { getApiRequestConnection, hermesApiAs } from '@/api/client'
 import type {
   HermesGitBaseBranch,
   HermesGitBranch,
@@ -155,7 +155,27 @@ export function scanRemoteWorkspaceRepos(owner?: {
   return fetchRemoteWorkspaceRepos(api)
 }
 
-function remoteGitVia(api: GitApi): GitBridge {
+function remoteGitVia(api: GitApi, scopeKey?: () => string): GitBridge {
+  const inFlightStatusByTransport = new WeakMap<object, Map<string, Promise<HermesRepoStatus | null>>>()
+  const fallbackInFlightStatus = new Map<string, Promise<HermesRepoStatus | null>>()
+
+  const inFlightStatusMap = (): Map<string, Promise<HermesRepoStatus | null>> => {
+    const transport = typeof window !== 'undefined' ? window.hermesDesktop?.api : undefined
+
+    if (!transport) {
+      return fallbackInFlightStatus
+    }
+
+    let map = inFlightStatusByTransport.get(transport)
+
+    if (!map) {
+      map = new Map()
+      inFlightStatusByTransport.set(transport, map)
+    }
+
+    return map
+  }
+
   const gitGet = <T>(route: string, params: Record<string, boolean | null | string | undefined>): Promise<T> => {
     const query = new URLSearchParams()
 
@@ -187,7 +207,25 @@ function remoteGitVia(api: GitApi): GitBridge {
     baseBranchList: async repoPath =>
       (await gitGet<{ branches: HermesGitBaseBranch[] }>('base-branches', { path: repoPath })).branches,
 
-    repoStatus: repoPath => gitGet<HermesRepoStatus | null>('status', { path: repoPath }),
+    repoStatus: repoPath => {
+      const inFlight = inFlightStatusMap()
+      const key = `${scopeKey?.() ?? ''}\0${comparisonPath(cleanPath(repoPath))}`
+      const existing = inFlight.get(key)
+
+      if (existing) {
+        return existing
+      }
+
+      const pending = Promise.resolve(gitGet<HermesRepoStatus | null>('status', { path: repoPath })).finally(() => {
+        if (inFlight.get(key) === pending) {
+          inFlight.delete(key)
+        }
+      })
+
+      inFlight.set(key, pending)
+
+      return pending
+    },
 
     fileDiff: async (repoPath, filePath) =>
       (await gitGet<{ diff: string }>('file-diff', { file: filePath, path: repoPath })).diff,
@@ -249,7 +287,7 @@ function remoteGitVia(api: GitApi): GitBridge {
   }
 }
 
-const remoteGit = remoteGitVia(windowApi)
+const remoteGit = remoteGitVia(windowApi, () => `${getApiRequestConnection() ?? ''}\0${desktopFsProfile() ?? ''}`)
 
 export function desktopGit(): GitBridge | undefined {
   if (typeof window === 'undefined') {
@@ -259,8 +297,31 @@ export function desktopGit(): GitBridge | undefined {
   return isDesktopFsRemoteMode() ? remoteGit : window.hermesDesktop?.git
 }
 
+const MAX_OWNER_GIT_BRIDGES = 64
+const ownerGitBridges = new Map<string, GitBridge>()
+
 /** Git for a repo another gateway owns: that gateway's /api/git, so worktrees and branch switches
  *  happen on the machine the repo is on. */
 export function desktopGitFor(owner: GitOwnerRoute): GitBridge | undefined {
-  return typeof window === 'undefined' ? undefined : remoteGitVia(ownerApi(owner))
+  if (typeof window === 'undefined') {
+    return undefined
+  }
+
+  const key = `${owner.connectionId}\0${owner.profile}`
+  let bridge = ownerGitBridges.get(key)
+
+  if (!bridge) {
+    if (ownerGitBridges.size >= MAX_OWNER_GIT_BRIDGES) {
+      const oldest = ownerGitBridges.keys().next().value
+
+      if (oldest !== undefined) {
+        ownerGitBridges.delete(oldest)
+      }
+    }
+
+    bridge = remoteGitVia(ownerApi(owner))
+    ownerGitBridges.set(key, bridge)
+  }
+
+  return bridge
 }

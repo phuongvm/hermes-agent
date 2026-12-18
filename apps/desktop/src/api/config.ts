@@ -18,7 +18,7 @@ import type {
 
 import { capabilityScoped, hermesApi, type ProfileScope, STARTUP_REQUEST_TIMEOUT_MS } from './client'
 
-type ConfigReadOrigin = { connectionId?: string; priority?: 'foreground'; profile?: string }
+type ConfigReadOrigin = { authHost?: true; connectionId?: string; priority?: 'foreground'; profile?: string }
 
 const configReadOrigins = new WeakMap<object, ConfigReadOrigin>()
 // Every origin object ever bound, so resolveConfigWriteScope can tell a
@@ -141,21 +141,63 @@ export function getHermesConfig(profile?: ProfileScope): Promise<HermesConfig> {
   })
 }
 
+const inFlightConfigRecordsByTransport = new WeakMap<object, Map<string, Promise<HermesConfigRecord>>>()
+
+function cloneBoundConfigRecord(record: HermesConfigRecord, origin: ConfigReadOrigin): HermesConfigRecord {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return record
+  }
+
+  const clone = { ...record }
+  bindConfigReadOrigin(clone, origin)
+
+  return clone
+}
+
 /** GET a config record on the capability scope and bind the serving
  *  `(connectionId, profile)` to it so the matching write routes back there. */
-async function fetchBoundConfigRecord(
+function fetchBoundConfigRecord(
   profile: ProfileScope,
   request: { path: string; timeoutMs?: number }
 ): Promise<HermesConfigRecord> {
   const origin = capabilityScoped(profile ?? undefined)
+  const transport = window.hermesDesktop?.api
 
-  const record = await window.hermesDesktop.api<HermesConfigRecord>({ ...origin, ...request })
-
-  if (record && typeof record === 'object') {
-    bindConfigReadOrigin(record, origin)
+  if (!transport) {
+    return (async () => window.hermesDesktop.api<HermesConfigRecord>({ ...origin, ...request }))()
   }
 
-  return record
+  let inFlight = inFlightConfigRecordsByTransport.get(transport)
+
+  if (!inFlight) {
+    inFlight = new Map()
+    inFlightConfigRecordsByTransport.set(transport, inFlight)
+  }
+
+  const key = `${origin.authHost ? '1' : '0'}\0${origin.connectionId ?? ''}\0${origin.profile ?? ''}\0${origin.priority ?? ''}\0${request.path}`
+  const existing = inFlight.get(key)
+
+  if (existing) {
+    return existing.then(record => cloneBoundConfigRecord(record, origin))
+  }
+
+  const pending: Promise<HermesConfigRecord> = (async () => {
+    const record = await transport<HermesConfigRecord>({ ...origin, ...request })
+
+    if (record && typeof record === 'object') {
+      bindConfigReadOrigin(record, origin)
+    }
+
+    return record
+  })().finally(() => {
+    if (inFlight.get(key) === pending) {
+      inFlight.delete(key)
+    }
+  })
+
+  inFlight.set(key, pending)
+
+  return pending
 }
 
 export function getHermesConfigRecord(
@@ -163,7 +205,8 @@ export function getHermesConfigRecord(
   { includeDefaults = true }: { includeDefaults?: boolean } = {}
 ): Promise<HermesConfigRecord> {
   return fetchBoundConfigRecord(profile, {
-    path: includeDefaults ? '/api/config' : '/api/config?include_defaults=false'
+    path: includeDefaults ? '/api/config' : '/api/config?include_defaults=false',
+    timeoutMs: STARTUP_REQUEST_TIMEOUT_MS
   })
 }
 
