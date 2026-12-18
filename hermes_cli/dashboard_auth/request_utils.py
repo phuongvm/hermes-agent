@@ -148,6 +148,28 @@ def keyed_identity(identity: _Identity, name: str) -> _Identity:
     return identity
 
 
+def _ordered_session_entries(provider_hint: Optional[str]) -> list[ProviderEntry]:
+    entries = list_session_entries()
+    if provider_hint:
+        entries.sort(key=lambda entry: entry.name != provider_hint)
+    return entries
+
+
+def _record_unreachable_provider(
+    name: str,
+    exc: ProviderError,
+    *,
+    phase: str,
+    log: logging.Logger,
+    on_unreachable: Optional[Callable[[str], None]],
+    first_unreachable: Optional[str],
+) -> str:
+    log.warning("dashboard-auth: provider %r unreachable during %s: %s", name, phase, exc)
+    if on_unreachable is not None:
+        on_unreachable(name)
+    return name if first_unreachable is None else first_unreachable
+
+
 def scan_session_providers(
     provider_hint: Optional[str], call: Callable[[ProviderEntry], object], *, phase: str,
     log: logging.Logger, swallow: tuple[type[BaseException], ...] = (),
@@ -163,11 +185,8 @@ def scan_session_providers(
     provider; it is logged under ``phase`` and, if nothing else succeeds, re-raised as
     ``ProviderError(name)`` so the caller answers 503 instead of forcing a re-login.
     """
-    entries = list_session_entries()
-    if provider_hint:
-        entries.sort(key=lambda entry: entry.name != provider_hint)
     unreachable: Optional[str] = None
-    for entry in entries:
+    for entry in _ordered_session_entries(provider_hint):
         name = entry.name
         try:
             result = call(entry)
@@ -176,12 +195,10 @@ def scan_session_providers(
                 on_swallow(name)
             continue
         except ProviderError as e:
-            log.warning("dashboard-auth: provider %r unreachable during %s: %s",
-                        name, phase, e)
-            if on_unreachable is not None:
-                on_unreachable(name)
-            if unreachable is None:
-                unreachable = name
+            unreachable = _record_unreachable_provider(
+                name, e, phase=phase, log=log,
+                on_unreachable=on_unreachable, first_unreachable=unreachable,
+            )
             continue
         if result is not None:
             return result
@@ -192,33 +209,29 @@ def scan_session_providers(
 
 async def scan_session_providers_async(
     provider_hint: Optional[str],
-    call: Callable[[DashboardAuthProvider], Awaitable[object]],
+    call: Callable[[ProviderEntry], Awaitable[object]],
     *,
     phase: str,
     log: logging.Logger,
     swallow: tuple[type[BaseException], ...] = (),
-    on_swallow: Optional[Callable[[DashboardAuthProvider], None]] = None,
-    on_unreachable: Optional[Callable[[DashboardAuthProvider], None]] = None,
+    on_swallow: Optional[Callable[[str], None]] = None,
+    on_unreachable: Optional[Callable[[str], None]] = None,
 ):
     """Async twin of :func:`scan_session_providers` for off-loop provider callbacks."""
-    providers = list_session_providers()
-    if provider_hint:
-        providers.sort(key=lambda provider: provider.name != provider_hint)
     unreachable: Optional[str] = None
-    for provider in providers:
+    for entry in _ordered_session_entries(provider_hint):
+        name = entry.name
         try:
-            result = await call(provider)
+            result = await call(entry)
         except swallow:
             if on_swallow is not None:
-                on_swallow(provider)
+                on_swallow(name)
             continue
         except ProviderError as e:
-            log.warning("dashboard-auth: provider %r unreachable during %s: %s",
-                        provider.name, phase, e)
-            if on_unreachable is not None:
-                on_unreachable(provider)
-            if unreachable is None:
-                unreachable = provider.name
+            unreachable = _record_unreachable_provider(
+                name, e, phase=phase, log=log,
+                on_unreachable=on_unreachable, first_unreachable=unreachable,
+            )
             continue
         if result is not None:
             return result

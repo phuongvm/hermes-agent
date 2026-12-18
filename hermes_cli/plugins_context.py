@@ -655,7 +655,6 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
                 launch_scope,
             )
             return
-        registry_name = provider.name
         # The auth registry is process-global (lifetime = web server). A per-home manager is torn down
         # routinely (profile-scoped dashboard activity, force re-discovery), and disposing this
         # registration on that teardown emptied the auth registry for the WHOLE process, permanently
@@ -663,28 +662,13 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         # (``persistent=True``); the handle still disposes explicitly (identity-conditional).
         # The registry reads ``provider.name`` once and returns that key: the handle and the log use it,
         # never a second read.
-        active = snapshot_registration(registry_name)
-        if active is not None:
-            is_scoped = False
-            override = _facade().get_hermes_home_override()
-            if override is not None and _facade().hermes_home_key(override) != launch_scope:
-                is_scoped = True
-            elif getattr(self._manager, "scope_key", None) is not None:
-                if self._manager.scope_key != launch_scope:
-                    is_scoped = True
-            if is_scoped:
-                _facade().logger.info(
-                    "Plugin '%s' dashboard-auth provider %r skipped: active host provider preserved in request/profile-scoped context",
-                    self.manifest.name, registry_name,
-                )
-                return None
         try:
             registry_name = register_global_provider(provider)
         except (TypeError, ValueError) as e:
             _facade().logger.warning("Plugin '%s' failed to register dashboard-auth provider %s: %s",
                                      self.manifest.name, type(provider).__name__, e)
             return
-        if snapshot_registration(registry_name) is not provider:
+        if not registry_name or snapshot_registration(registry_name) is not provider:
             return None
         handle = self._track("dashboard_auth_provider", registry_name,
                              lambda: unregister_global_provider(registry_name, provider), persistent=True)

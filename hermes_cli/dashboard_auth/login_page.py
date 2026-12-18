@@ -12,11 +12,12 @@ href to walk the OAuth flow.
 from __future__ import annotations
 
 import html
-from urllib.parse import quote, urlencode
 from typing import Iterable
-from hermes_cli.dashboard_auth.base import DashboardAuthProvider
+from urllib.parse import quote, urlencode
 
-from hermes_cli.dashboard_auth.registry import list_interactive_entries, list_session_providers
+from hermes_cli.dashboard_auth.registry import (
+    ProviderEntry, list_interactive_entries, list_session_providers,
+)
 
 # Single curly braces are ``str.format`` placeholders; CSS curlies are doubled.
 _LOGIN_HTML_TEMPLATE = """\
@@ -561,7 +562,7 @@ def _apply_proxy_prefix(html_out: str, prefix: str) -> str:
 
 
 def render_native_provider_choice_html(
-        *, providers: Iterable[DashboardAuthProvider], authorize_path: str, code_challenge: str,
+        *, providers: Iterable[ProviderEntry], authorize_path: str, code_challenge: str,
         code_challenge_method: str, redirect_uri: str, state: str,
         prefix: str = "") -> str:
     """Provider picker for a native authorize request with more than one interactive provider.

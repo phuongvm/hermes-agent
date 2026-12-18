@@ -36,7 +36,7 @@ from hermes_cli.dashboard_auth.cookies import (
 from hermes_cli.dashboard_auth.prefix import prefix_from_request
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.dashboard_auth.refresh_singleflight import refresh_session_coalesced
-from hermes_cli.dashboard_auth.registry import list_interactive_entries
+from hermes_cli.dashboard_auth.registry import ProviderEntry, list_interactive_entries
 from hermes_cli.dashboard_auth.request_utils import (
     access_token_max_age as _expires_in_seconds, client_ip as _client_ip,
     cookie_origin_is_allowed, extract_bearer as _extract_bearer, is_safe_next_path, keyed_identity,
@@ -191,13 +191,14 @@ _VERIFY_FLIGHTS: WeakKeyDictionary[
 ] = WeakKeyDictionary()
 
 
-async def _verify_provider_coalesced(provider, access_token: str):
-    """Run ``provider.verify_session`` on the AnyIO worker pool with zero-TTL in-flight coalescing."""
+async def _verify_provider_coalesced(entry: ProviderEntry, access_token: str):
+    """Run ``entry.provider.verify_session`` on the AnyIO worker pool with zero-TTL in-flight coalescing."""
+    provider = entry.provider
     loop = asyncio.get_running_loop()
     key = (id(provider), hashlib.sha256(access_token.encode("utf-8")).digest())
     pending = _VERIFY_FLIGHTS.setdefault(loop, {})
-    entry = pending.get(key)
-    if entry is None:
+    flight = pending.get(key)
+    if flight is None:
         async def _run():
             try:
                 return await run_in_threadpool(provider.verify_session, access_token=access_token)
@@ -210,8 +211,8 @@ async def _verify_provider_coalesced(provider, access_token: str):
         pending[key] = (provider, task)
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
     else:
-        _, task = entry
-    return await asyncio.shield(task)
+        _, task = flight
+    return keyed_identity(await asyncio.shield(task), entry.name)
 
 
 async def verify_access_token_async(
@@ -228,21 +229,21 @@ async def verify_access_token_async(
             )
         )
 
-    def _audit_unreachable(provider):
+    def _audit_unreachable(name: str):
         if audit:
-            audit_log(AuditEvent.SESSION_VERIFY_FAILURE, provider=provider.name,
+            audit_log(AuditEvent.SESSION_VERIFY_FAILURE, provider=name,
                       reason="provider_unreachable", ip=_client_ip(request))
 
     return await scan_session_providers_async(
-        provider_hint, lambda p: _verify_provider_coalesced(p, access_token),
+        provider_hint, lambda entry: _verify_provider_coalesced(entry, access_token),
         phase="verify" if audit else "bearer verify", log=_log, on_unreachable=_audit_unreachable)
 
 
-def _allows_native_app_token(provider, token: str) -> bool:
+def _allows_native_app_token(entry: ProviderEntry, token: str) -> bool:
     try:
-        return provider.issued_to_native_app(token=token)
+        return bool(entry.provider.issued_to_native_app(token=token))
     except Exception:  # health: allow BLE001 -- a broken hook answers no (a 401), not a 500 or 503
-        _log.warning("dashboard auth provider %s failed its native-app check", provider.name, exc_info=True)
+        _log.warning("dashboard auth provider %s failed its native-app check", entry.name, exc_info=True)
         return False
 
 
@@ -258,14 +259,10 @@ def verify_bearer(request: Request, token: str):
     if webapp_sign_in.access_token_works_alone(request, token):
         return _verify_access_token(request, access_token=token, audit=False)
 
-    def _native_app_session(entry):
-        provider = entry.provider
-        try:
-            admitted = provider.issued_to_native_app(token=token)
-        except Exception:  # health: allow BLE001 -- a broken hook answers no (a 401), not a 500 or 503
-            _log.warning("dashboard auth provider %s failed its native-app check", entry.name, exc_info=True)
-            return None
-        return keyed_identity(provider.verify_session(access_token=token), entry.name) if admitted else None
+    def _native_app_session(entry: ProviderEntry):
+        if _allows_native_app_token(entry, token):
+            return keyed_identity(entry.provider.verify_session(access_token=token), entry.name)
+        return None
 
     return scan_session_providers(None, _native_app_session, phase="native-app bearer verify", log=_log)
 
@@ -275,9 +272,9 @@ async def verify_bearer_async(request: Request, token: str):
     if await run_in_threadpool(webapp_sign_in.access_token_works_alone, request, token):
         return await verify_access_token_async(request, access_token=token, audit=False)
 
-    async def _native_app_session(provider):
-        if await run_in_threadpool(_allows_native_app_token, provider, token):
-            return await _verify_provider_coalesced(provider, token)
+    async def _native_app_session(entry: ProviderEntry):
+        if await run_in_threadpool(_allows_native_app_token, entry, token):
+            return await _verify_provider_coalesced(entry, token)
         return None
 
     return await scan_session_providers_async(None, _native_app_session, phase="native-app bearer verify", log=_log)
