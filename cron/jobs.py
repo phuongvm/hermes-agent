@@ -531,7 +531,10 @@ def _normalize_job_record(job: dict[str, Any]) -> dict[str, Any]:
 
 def _has_pause_marker(job: dict[str, Any]) -> bool:
     """True when the record carries any operator-facing pause signal."""
-    return _coerce_job_text(job.get("state")).strip() == "paused" or bool(job.get("paused_at"))
+    return (
+        _coerce_job_text(job.get("state")).strip().lower() in {"paused", "disabled"}
+        or bool(job.get("paused_at"))
+    )
 
 
 def is_job_runnable(job: dict[str, Any]) -> bool:
@@ -547,11 +550,11 @@ def effective_job_state(job: dict[str, Any]) -> str:
     if stored in {"completed", "error"}:
         return stored
     if not job.get("enabled", True):
-        if _has_pause_marker(job) or stored == "paused":
+        if _has_pause_marker(job) or stored.lower() in {"paused", "disabled"}:
             return "paused"
         return stored or "paused"
     # enabled=true is authoritative: never claim paused
-    if stored == "paused" or job.get("paused_at"):
+    if stored.lower() in {"paused", "disabled"} or job.get("paused_at"):
         return "scheduled"
     return stored or "scheduled"
 
@@ -2689,6 +2692,7 @@ def advance_next_runs(job_ids) -> int:
         for job in jobs:
             if (
                 job["id"] not in ids
+                or not is_job_runnable(job)
                 or (is_terminal_job(job) and not _is_recoverable_error_job(job))
                 or job.get("schedule", {}).get("kind") not in {"cron", "interval"}
                 or extra_fire.queued(job)  # the claim restores its slot; advancing erases the intent
@@ -2712,18 +2716,27 @@ def advance_next_run(job_id: str) -> bool:
     return advance_next_runs([job_id]) >= 1
 
 
-def _machine_id() -> str:
-    """Claim attribution/debugging id (NOT correctness — that comes from the file lock and the
-    fresh-claim check): ``HERMES_MACHINE_ID`` if set, else hostname:pid."""
-    explicit = os.getenv("HERMES_MACHINE_ID", "").strip()
-    if explicit:
-        return explicit
+_PROCESS_TOKEN = uuid.uuid4().hex
+
+
+def _local_host_pid() -> str:
+    """Unconditional ``hostname:pid`` for same-host process liveness probes, unaffected by
+    ``HERMES_MACHINE_ID``."""
     try:
         import socket
         host = socket.gethostname()
     except Exception:
         host = "unknown"
     return f"{host}:{os.getpid()}"
+
+
+def _machine_id() -> str:
+    """Claim attribution/debugging id (NOT correctness — that comes from the file lock and the
+    fresh-claim check): ``HERMES_MACHINE_ID`` if set, else hostname:pid."""
+    explicit = os.getenv("HERMES_MACHINE_ID", "").strip()
+    if explicit:
+        return explicit
+    return _local_host_pid()
 
 
 def claim_job_for_fire(
@@ -2755,6 +2768,12 @@ def claim_job_for_fire(
         # scheduler tick ``next_run_at`` is the NEXT occurrence, not the one being run, so
         # stamping it would make completed_occurrence() skip that slot when it arrives.
         manual_fire = force or manual or job.get("manual_run_at") == job.get("next_run_at")
+        pending = job.get("pending_slot")
+        pending_instant = (
+            scheduled_instant(pending.get("scheduled_at"))
+            if (not manual_fire and isinstance(pending, dict))
+            else None
+        )
         instant = None if manual_fire else scheduled_instant(job.get("next_run_at"))
         # A tick only fires when now >= next_run_at (_evaluate_due_job), so a claim BEFORE the stored
         # occurrence is a manual / dashboard / webhook fire and stays occurrence-free. Binding it would
@@ -2766,15 +2785,22 @@ def claim_job_for_fire(
         if (instant is not None
                 and datetime.fromisoformat(instant) - now >= timedelta(seconds=FIRE_CLAIM_SKEW_SECONDS)):
             instant = None
+        if instant is None and pending_instant is not None:
+            instant = pending_instant
         if not manual_fire and redelivered_occurrence_taken(job, occurrence, instant):
             return False
         if instant and completed_occurrence(job, instant):
+            had_pending = job.pop("pending_slot", None) is not None
             if job.get("schedule", {}).get("kind") in {"cron", "interval"}:
                 nxt = compute_next_run(
                     job["schedule"], now.isoformat(), timezone=job.get("timezone"))
                 if nxt:
                     job["next_run_at"] = nxt
                     save_jobs(jobs)
+                elif had_pending:
+                    save_jobs(jobs)
+            elif had_pending:
+                save_jobs(jobs)
             return False
         if force:
             _activate_job_record(job)
@@ -3154,12 +3180,36 @@ def _oneshot_dispatch_limit_reached(job: dict[str, Any], scan: _DueScan) -> bool
     return True
 
 
+def _tick_active_in_this_process() -> bool:
+    try:
+        from cron.scheduler import is_tick_active_for_home
+        return is_tick_active_for_home(_current_cron_store().cron_dir.parent)
+    except Exception:
+        return False
+
+
 def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str]:
     """Put an occurrence the dispatcher advanced past but never claimed back on the schedule
     (#107485); returns the restored ``next_run_at`` or None. Restored ONCE: the stamp is dropped
     here, so the slot then meets the ordinary late / fast-forward / ``cron.catch_up_missed``
     policy like any other overdue instant — never a replay of every missed slot."""
     from cron.occurrences import unclaimed_pending_slot
+
+    pending = job.get("pending_slot")
+    if isinstance(pending, dict):
+        if _claim_is_live(job.get("fire_claim"), scan.now, FIRE_CLAIM_TTL_SECONDS):
+            job.pop("pending_slot", None)
+            rj = scan.find(job["id"])
+            if rj is not None and rj.pop("pending_slot", None) is not None:
+                scan.needs_save = True
+            return None
+        proc_tok = pending.get("process_token")
+        if proc_tok:
+            if proc_tok != _PROCESS_TOKEN:
+                if _claim_is_live(pending, scan.now, FIRE_CLAIM_TTL_SECONDS):
+                    return None
+            elif _job_running_in_this_process(str(job.get("id", ""))) or _tick_active_in_this_process():
+                return None
 
     slot = unclaimed_pending_slot(job, scan.now)
     if slot is None:
@@ -3263,9 +3313,15 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         # stamp survives a process death in that window so the slot is restored, not lost.
         from cron.occurrences import pending_slot_stamp
 
+        pending_stamp = {
+            **pending_slot_stamp(next_run, now),
+            "adopted_by": _local_host_pid(),
+            "process_token": _PROCESS_TOKEN,
+        }
+        job["pending_slot"] = pending_stamp
         scan.persist(
             job["id"], last_dispatch=dispatch_stamp,
-            pending_slot=pending_slot_stamp(next_run, now))
+            pending_slot=pending_stamp)
     return True
 
 
