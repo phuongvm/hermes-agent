@@ -1890,6 +1890,8 @@ export interface HermesApiRequest {
   // Keep that intent separate from passive hydration so the pool can reserve a
   // slot for the user's visible request.
   priority?: 'foreground'
+  // Internal renderer-only coalescer partition key; stripped before IPC transport.
+  coalescePartition?: string
 }
 
 export interface HermesPreviewTarget {

@@ -27,6 +27,9 @@ import { isOnboardingChat } from '@/store/onboarding-session'
 import { answerParkedCard, skipParkedCards, yieldParkedCardsToMessage } from '@/store/parked-card-answers'
 import { isReplyPaused, useReplyPaused } from '@/store/paused-replies'
 import { hasBlockingPromptRequest } from '@/store/prompts'
+import { resolveLiveSurfaceAuthorityIdentity } from '@/store/review-binding'
+import { $selectedStoredSessionId } from '@/store/session'
+import { $sessionStates } from '@/store/session-states'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
 
 import { interruptAttachment } from '../busy-submit-state'
@@ -49,6 +52,71 @@ const sameOccurrence = (a: ComposerAttachment, b: ComposerAttachment) =>
 // to go away, and nothing is queued across the change. Like a typed message, it is not sent later by itself.
 const refusesExternalSubmit = (inputDisabled: boolean, backendTransition: BackendTransitionKind | null) =>
   inputDisabled || changesBackend(backendTransition)
+
+function resolveMountedComposerStoredSessionId(
+  target: string,
+  rawQueueKey: string | null,
+  runtimeSessionId: string | null | undefined
+): string | null {
+  if (target.startsWith('tile:')) {
+    return target.slice('tile:'.length).trim() || null
+  }
+
+  if (rawQueueKey && !isFreshDraftScope(rawQueueKey)) {
+    return rawQueueKey.trim() || null
+  }
+
+  if (runtimeSessionId) {
+    const mapped = $sessionStates.get()[runtimeSessionId]?.storedSessionId?.trim()
+
+    if (mapped) {
+      return mapped
+    }
+  }
+
+  return target === 'main' ? ($selectedStoredSessionId.get()?.trim() || null) : null
+}
+
+function verifyAndAckSubmitReceipt(
+  receipt: NonNullable<Parameters<Parameters<typeof onComposerSubmitRequest>[0]>[0]['receipt']>,
+  target: string,
+  scopeConnectionId: null | string | undefined,
+  scopeProfile: null | string | undefined,
+  surfaceId: string,
+  rawQueueKey: string | null,
+  runtimeSessionId: string | null | undefined
+): boolean {
+  const mountedStoredId = resolveMountedComposerStoredSessionId(target, rawQueueKey, runtimeSessionId)
+  const liveIdentity = resolveLiveSurfaceAuthorityIdentity({
+    kind: target.startsWith('tile:') ? 'tile' : 'primary',
+    scopeConnectionId,
+    scopeProfile,
+    sessionId: mountedStoredId,
+    surfaceId
+  })
+
+  if (liveIdentity.status !== 'verified') {
+    return false
+  }
+
+  const expected = receipt.expectedIdentity
+  const sessionMatches =
+    liveIdentity.identity.canonicalSessionId === expected.canonicalSessionId ||
+    liveIdentity.aliases.includes(expected.canonicalSessionId)
+
+  if (
+    liveIdentity.identity.authorityIncarnation !== expected.authorityIncarnation ||
+    liveIdentity.identity.connectionId !== expected.connectionId ||
+    liveIdentity.identity.profile !== expected.profile ||
+    !sessionMatches
+  ) {
+    return false
+  }
+
+  receipt.accepted = true
+
+  return true
+}
 
 // Whether `scope`'s stashed draft is still the message just sent. By the time
 // the send is accepted the user may have typed the next one and the debounce
@@ -295,14 +363,24 @@ export function useComposerSubmit({
 
   useLayoutEffect(
     () =>
-      onComposerSubmitRequest(({ surfaceId: requestedSurfaceId, target, text, displayKind }) => {
+      onComposerSubmitRequest(({ surfaceId: requestedSurfaceId, target, text, displayKind, receipt }) => {
         if (
           target === scope.target &&
           surfaceId !== null &&
           requestedSurfaceId === surfaceId &&
           paneVisible &&
           !sessionLoading &&
-          !refusesExternalSubmit(inputDisabled, backendTransition)
+          !refusesExternalSubmit(inputDisabled, backendTransition) &&
+          (!receipt ||
+            verifyAndAckSubmitReceipt(
+              receipt,
+              scope.target,
+              scope.connectionId,
+              scope.profile,
+              surfaceId,
+              activeQueueSessionKeyRef.current,
+              sessionId
+            ))
         ) {
           const current = externalSubmitRef.current
           const queueKey = activeQueueSessionKeyRef.current
@@ -378,7 +456,18 @@ export function useComposerSubmit({
           }
         }
       }),
-    [activeQueueSessionKeyRef, backendTransition, inputDisabled, paneVisible, scope.target, sessionId, sessionLoading, surfaceId]
+    [
+      activeQueueSessionKeyRef,
+      backendTransition,
+      inputDisabled,
+      paneVisible,
+      scope.connectionId,
+      scope.profile,
+      scope.target,
+      sessionId,
+      sessionLoading,
+      surfaceId
+    ]
   )
 
   // A phone keyboard the user put away stays down after a send, so the reply

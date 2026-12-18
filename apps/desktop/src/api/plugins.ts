@@ -135,6 +135,80 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
   )
 }
 
+export const REVIEW_BINDING_REVOKED_CODE = 'ERR_REVIEW_BINDING_REVOKED' as const
+
+export class ReviewBindingRevokedError extends Error {
+  readonly code = REVIEW_BINDING_REVOKED_CODE
+
+  constructor(message = 'Review binding revision is no longer current') {
+    super(message)
+    this.name = 'ReviewBindingRevokedError'
+  }
+}
+
+export function isReviewBindingRevokedError(error: unknown): error is ReviewBindingRevokedError {
+  return (
+    error instanceof ReviewBindingRevokedError ||
+    Boolean(error && typeof error === 'object' && (error as { code?: unknown }).code === REVIEW_BINDING_REVOKED_CODE)
+  )
+}
+
+/** Bound plugin REST dispatch for Option B `ctx.reviewBinding`.
+ *  Revalidates `bindingCheck()` synchronously before dispatch and after await,
+ *  pins `(connectionId, profile)` with zero ambient fallback, and partitions both
+ *  plugin-read throttling and API GET coalescing by `(authorityIncarnation, revision)`. */
+export async function pluginRestBound<T>(
+  pluginId: string,
+  bindingCheck: () => void,
+  pinnedRoute: { authorityIncarnation: string; connectionId: string; profile: string },
+  revision: string,
+  path: string,
+  opts: PluginRestOptions = {}
+): Promise<T> {
+  bindingCheck()
+
+  if (!window.hermesDesktop?.api) {
+    throw new Error('Hermes desktop bridge unavailable')
+  }
+
+  const suffix = pluginPathSuffix('pluginRestBound', path)
+  const connectionId = pinnedRoute.connectionId.trim()
+  const profile = pinnedRoute.profile.trim()
+
+  if (!connectionId || !profile || !pinnedRoute.authorityIncarnation.trim() || !revision.trim()) {
+    throw new ReviewBindingRevokedError('Review binding route is incomplete')
+  }
+
+  const partition = `${pinnedRoute.authorityIncarnation}\0${revision}`
+  const method = opts.method ?? (opts.upload ? 'POST' : 'GET')
+
+  const response = await executePluginRead<T>(
+    `${connectionId}\n${profile}`,
+    pluginId,
+    suffix,
+    method,
+    () => {
+      bindingCheck()
+
+      return hermesApi<T>({
+        path: `/api/plugins/${pluginId}${suffix}`,
+        method: opts.method,
+        body: opts.body,
+        upload: opts.upload,
+        timeoutMs: opts.timeoutMs,
+        connectionId,
+        profile,
+        coalescePartition: partition
+      })
+    },
+    { bypassBackoff: opts.bypassBackoff, partitionKey: partition }
+  )
+
+  bindingCheck()
+
+  return response
+}
+
 /** Refusals in a row that do not clear by themselves before the socket stops for its current
  *  (connection, profile) scope. Every attempt is gateway traffic that keeps an idle-exit gateway awake. */
 const MAX_REFUSED_PLUGIN_DIALS = 5

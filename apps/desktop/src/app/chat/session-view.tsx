@@ -18,6 +18,7 @@ import {
   $selectedStoredSessionId,
   $turnStartedAt
 } from '@/store/session'
+import type { SessionOwnerRoute } from '@/store/session-request-router'
 import { $sessionStates } from '@/store/session-states'
 
 import { lastVisibleMessageIsUser } from './thread-loading'
@@ -71,6 +72,8 @@ export interface SessionView {
   $reasoningEffortPending: ReadableAtom<boolean>
   /** Gateway-reported level the route sends for `$reasoningEffort` ('' = unknown). */
   $reasoningEffortWire: ReadableAtom<string>
+  /** Optional exact owner route pinned on this view surface (e.g. a session tile). */
+  $ownerRoute?: ReadableAtom<SessionOwnerRoute | undefined>
 }
 
 /** The active session's own slice, or `undefined` while it's a draft. */

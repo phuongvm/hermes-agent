@@ -94,6 +94,18 @@ const cssEscape = (value: string): string => {
   return value.replace(/[^a-zA-Z0-9_:-]/g, ch => `\\${ch}`)
 }
 
+export interface ExpectedComposerIdentity {
+  authorityIncarnation: string
+  canonicalSessionId: string
+  connectionId: string
+  profile: string
+}
+
+export interface ComposerSubmitReceipt {
+  accepted: boolean
+  expectedIdentity: ExpectedComposerIdentity
+}
+
 interface SubmitDetail {
   /** Unique mounted composer surface captured at click time. */
   surfaceId: string
@@ -102,6 +114,8 @@ interface SubmitDetail {
   /** `hidden` types the persisted user row so no bubble renders — the
    *  off-screen path for widget intents. Omit for normal visible sends. */
   displayKind?: 'hidden'
+  /** Optional synchronous receiver verification & acknowledgement box (`ctx.reviewBinding`). */
+  receipt?: ComposerSubmitReceipt
 }
 
 let activeTarget: ComposerTarget = 'main'
@@ -785,6 +799,42 @@ export const requestComposerSubmit = (
   })
 
   return true
+}
+
+/** Verified composer submission for Option B `ctx.reviewBinding`: requires an exact
+ *  visible surfaceId AND a live mounted `useComposerSubmit` receiver that verifies
+ *  matching authority-qualified identity and synchronously sets `receipt.accepted = true`. */
+export const requestComposerSubmitVerified = (
+  text: string,
+  {
+    expectedIdentity,
+    surfaceId,
+    target
+  }: {
+    expectedIdentity: ExpectedComposerIdentity
+    surfaceId: null | string | undefined
+    target: ComposerTarget
+  }
+): boolean => {
+  const trimmed = text.trim()
+
+  if (!trimmed || !surfaceId || !composerSurfaceIsVisible(target, surfaceId)) {
+    return false
+  }
+
+  const receipt: ComposerSubmitReceipt = {
+    accepted: false,
+    expectedIdentity
+  }
+
+  dispatchNow<SubmitDetail>(SUBMIT_EVENT, {
+    receipt,
+    surfaceId,
+    target,
+    text: trimmed
+  })
+
+  return receipt.accepted === true
 }
 
 // A popped-out Browser is a separate renderer, so its Comment Mode cannot use

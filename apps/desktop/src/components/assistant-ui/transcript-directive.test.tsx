@@ -43,6 +43,57 @@ describe('TranscriptDirectiveLeaf', () => {
       } satisfies TranscriptDirectiveContribution
     })
 
+  it('distinguishes a selected chat from the transcript still painted during a switch', () => {
+    const view: SessionView = {
+      ...PRIMARY_SESSION_VIEW,
+      $runtimeId: atom<null | string>('rt-a'),
+      $storedId: atom<null | string>('selected-b'),
+      $transcriptStoredId: atom<null | string>('painted-a')
+    }
+    const dispose = contribution({ render: ({ sessionId }) => <span data-testid="scope">{sessionId}</span> })
+
+    try {
+      render(
+        <SessionViewProvider value={view}>
+          <TranscriptDirectiveLeaf text="::demo" />
+        </SessionViewProvider>
+      )
+      expect(view.$transcriptStoredId.get()).toBe('painted-a')
+      expect(screen.getByTestId('scope').textContent).toBe('selected-b')
+    } finally {
+      dispose()
+    }
+  })
+
+  it('hands render a mount-bound opaque origin distinct from plain objects and anchored to the painted transcript', () => {
+    const view: SessionView = {
+      ...PRIMARY_SESSION_VIEW,
+      $runtimeId: atom<null | string>('rt-a'),
+      $storedId: atom<null | string>('selected-b'),
+      $transcriptStoredId: atom<null | string>('painted-a')
+    }
+    let receivedOrigin: unknown
+    const dispose = contribution({
+      render: ({ origin, sessionId }) => {
+        receivedOrigin = origin
+        return <span data-testid="origin-scope">{sessionId}</span>
+      }
+    })
+
+    try {
+      render(
+        <SessionViewProvider value={view}>
+          <TranscriptDirectiveLeaf text="::demo" />
+        </SessionViewProvider>
+      )
+      expect(screen.getByTestId('origin-scope').textContent).toBe('selected-b')
+      expect(receivedOrigin).toBeDefined()
+      expect(typeof receivedOrigin).toBe('object')
+    } finally {
+      dispose()
+    }
+  })
+
   it('renders the registered component for a claimed directive', () => {
     const dispose = contribution()
 

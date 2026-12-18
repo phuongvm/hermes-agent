@@ -223,6 +223,10 @@ function buildTileView(storedSessionId: string): SessionView {
     $reasoningEffortPending: computed($state, state => (state ? reasoningEffortPending(state) : true)),
     $reasoningEffortWire: computed($state, state => state?.reasoningEffortWire ?? ''),
     $runtimeId,
+    $ownerRoute: computed(
+      $sessionTiles,
+      tiles => tiles.find(t => t.storedSessionId === storedSessionId)?.ownerRoute
+    ),
     // Constant for the tile's lifetime — a plain atom, not a computed.
     $storedId: atom(storedSessionId),
     $transcriptStoredId: atom(storedSessionId),

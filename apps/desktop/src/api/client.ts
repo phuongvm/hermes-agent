@@ -13,7 +13,7 @@ import {
   type ServerRequestHandler,
   type UserDeviceDeclaration
 } from '@hermes/shared'
-import { atom, map, type MapStore } from 'nanostores'
+import { atom } from 'nanostores'
 
 import type { HermesApiRequest, HermesConnection } from '@/global'
 import { desktopClientIdentity } from '@/lib/client-identity'
@@ -1077,17 +1077,18 @@ function backgroundUnlessUser(request: HermesApiRequest): HermesApiRequest {
 
 function callApiCoalesced<T>(request: HermesApiRequest): Promise<T> {
   const resolved = backgroundUnlessUser(request)
+  const { coalescePartition, ...wireRequest } = resolved
   const transport = window.hermesDesktop.api
-  const method = (resolved.method ?? 'GET').toUpperCase()
+  const method = (wireRequest.method ?? 'GET').toUpperCase()
 
   // A transfer poll must not share an unpinned request for the same mutable connection ID.
   if (
     method !== 'GET' ||
-    resolved.body !== undefined ||
-    resolved.upload !== undefined ||
-    resolved.expectedTransferUrl !== undefined
+    wireRequest.body !== undefined ||
+    wireRequest.upload !== undefined ||
+    wireRequest.expectedTransferUrl !== undefined
   ) {
-    return transport<T>(resolved)
+    return transport<T>(wireRequest)
   }
 
   let inFlight = inFlightGetsByTransport.get(transport)
@@ -1097,14 +1098,14 @@ function callApiCoalesced<T>(request: HermesApiRequest): Promise<T> {
     inFlightGetsByTransport.set(transport, inFlight)
   }
 
-  const key = `${resolved.connectionId ?? ''}\0${resolved.profile ?? ''}\0${resolved.passive ? '1' : '0'}\0${resolved.priority ?? ''}\0${resolved.path}`
+  const key = `${wireRequest.connectionId ?? ''}\0${wireRequest.profile ?? ''}\0${wireRequest.passive ? '1' : '0'}\0${wireRequest.priority ?? ''}\0${wireRequest.path}${coalescePartition ? `\0${coalescePartition}` : ''}`
   const existing = inFlight.get(key)
 
   if (existing) {
     return existing as Promise<T>
   }
 
-  const pending = Promise.resolve(transport<T>(resolved)).finally(() => {
+  const pending = Promise.resolve(transport<T>(wireRequest)).finally(() => {
     if (inFlight.get(key) === pending) {
       inFlight.delete(key)
     }

@@ -21,6 +21,7 @@ import {
   requestComposerInsert,
   requestComposerInsertAcked,
   requestComposerSetDraft,
+  requestComposerSubmit,
   requestModelMenuToggle
 } from './focus'
 import { caretOffsetInEditor, placeCaretEnd, RICH_INPUT_SLOT } from './rich-editor'
@@ -61,6 +62,15 @@ afterEach(() => {
   // would otherwise decide the next one.
   markActiveComposer('main')
   $hoveredTreeGroup.set(null)
+})
+
+it.each(['main', 'tile:review'] as const)('submission to %s does not require a receiver acknowledgement', target => {
+  const surface = mountSurface(target)
+  surface.dataset.composerSurfaceId = 'original'
+  // There is deliberately no submit listener: a visible target is not a receipt.
+  expect(requestComposerSubmit('fixture', { surfaceId: 'original', target })).toBe(true)
+  surface.dataset.composerSurfaceId = 'replacement'
+  expect(requestComposerSubmit('fixture', { surfaceId: 'original', target })).toBe(false)
 })
 
 describe('focusComposerInput', () => {

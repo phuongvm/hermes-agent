@@ -1,5 +1,9 @@
 import type { ReactNode } from 'react'
 
+import type { ReviewDirectiveOrigin } from '@/store/review-binding'
+
+export type { ReviewDirectiveOrigin }
+
 /**
  * TRANSCRIPT DIRECTIVES — the transcript as a contribution area.
  *
@@ -37,6 +41,8 @@ export interface TranscriptDirectiveProps {
    *  feature-detect (`props.sessionId !== undefined`) and keep their old
    *  call otherwise. */
   sessionId: null | string
+  /** Opaque mount-bound handle owned by Desktop for `ctx.reviewBinding?.observe(origin)`. */
+  origin?: ReviewDirectiveOrigin
 }
 
 /** Payload of a `transcript.directives` contribution's `data`. */

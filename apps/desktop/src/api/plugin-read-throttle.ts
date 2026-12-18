@@ -14,6 +14,7 @@ const GATEWAY_5XX_MESSAGE_RE = /\b(?:502|503|504)\b/
 
 export interface PluginReadOptions {
   bypassBackoff?: boolean
+  partitionKey?: string
 }
 
 export interface PluginRouteBackoffError extends Error {
@@ -59,8 +60,10 @@ function ensureScopeListener(): void {
   })
 }
 
-function buildRouteKey(scopeKey: string, pluginId: string, suffix: string): string {
-  return `${scopeKey}\0${pluginId}\0${suffix}`
+function buildRouteKey(scopeKey: string, pluginId: string, suffix: string, partitionKey?: string): string {
+  return partitionKey
+    ? `${scopeKey}\0${pluginId}\0${suffix}\0${partitionKey}`
+    : `${scopeKey}\0${pluginId}\0${suffix}`
 }
 
 function clearPluginBackoff(scopeKey: string, pluginId: string): void {
@@ -155,7 +158,7 @@ export function executePluginRead<T>(
     return run()
   }
 
-  const routeKey = buildRouteKey(scopeKey, pluginId, suffix)
+  const routeKey = buildRouteKey(scopeKey, pluginId, suffix, opts?.partitionKey)
   const now = Date.now()
   const existingBackoff = backoffByRoute.get(routeKey)
 

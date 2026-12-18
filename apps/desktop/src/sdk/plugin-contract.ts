@@ -23,10 +23,14 @@ export type {
   PluginRequestDeclined,
   PluginRequestHandler,
   PluginRestOptions,
+  PluginReviewBinding,
   PluginRunActionResult,
   PluginSettingsPage,
   PluginSettingsSubpage,
-  PluginStorage
+  PluginStorage,
+  ReviewAuthorityIdentity,
+  ReviewBindingSnapshot,
+  ReviewDirectiveOrigin
 } from '@/contrib/plugin'
 
 export type { PluginWorkspaceOptions } from '@/contrib/types'

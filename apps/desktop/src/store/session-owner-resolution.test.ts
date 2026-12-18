@@ -2,12 +2,32 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $connectionsRegistry } from './connections'
+import { $focusedAgentOwner } from './focused-agent'
 import { $profiles } from './profile'
+import {
+  $corruptSessionStores,
+  $cronSessions,
+  $messagingSessions,
+  $selectedStoredSessionId,
+  $sessionProfilesTruncated,
+  $sessions,
+  $unlistedSessionOwnerRows,
+  _resetSessionOwnerHintsForTests,
+  getSessionOwnerHints,
+  ownerLookupSessionRows,
+  sessionMatchesStoredId,
+  setSessionOwnerHint
+} from './session'
 import {
   ambientGatewayOwnsEverySession,
   assertSessionOwnerResolved,
   sessionOwnerIsKnown
 } from './session-owner-resolution'
+import {
+  deleteRuntimeSessionOwner,
+  recordRuntimeSessionEventScope,
+  runtimeSessionOwner
+} from './session-runtime-owners'
 
 const registry = (...ids: string[]) =>
   ({
@@ -24,6 +44,72 @@ beforeEach(() => {
 
 afterEach(() => {
   delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+})
+
+describe('session evidence for review binding', () => {
+  const id = 'review-scope'
+  const owner = { connectionId: 'local', profile: 'alpha' }
+  const row = (profile: string, connection = 'local', stored = id) =>
+    ({ connection_id: connection, id: stored, profile }) as ReturnType<typeof $sessions.get>[number]
+
+  beforeEach(() => {
+    $connectionsRegistry.set(registry('local', 'other'))
+    $selectedStoredSessionId.set(id)
+    $sessions.set([row('alpha')])
+    setSessionOwnerHint(id, owner)
+  })
+
+  afterEach(() => {
+    $selectedStoredSessionId.set(null)
+    $sessions.set([])
+    $corruptSessionStores.set([])
+    $sessionProfilesTruncated.set({})
+    deleteRuntimeSessionOwner('rt-review')
+    $cronSessions.set([])
+    $messagingSessions.set([])
+    $unlistedSessionOwnerRows.set([])
+    _resetSessionOwnerHintsForTests({ storage: true })
+  })
+
+  it.each(['recent', 'cron', 'messaging'] as const)(
+    'reveals an alias conflict in %s independently of a fixed hint',
+    slice => {
+      const rows = { cron: $cronSessions, messaging: $messagingSessions, recent: $sessions }[slice]
+      const original = rows.get()
+      const matching = () => ownerLookupSessionRows().filter(candidate => sessionMatchesStoredId(candidate, id))
+      expect(matching()).toHaveLength(1)
+      expect($focusedAgentOwner.get()).toEqual(owner)
+      rows.set([...original, { ...row('alpha', 'other', 'compressed'), _lineage_ids: [id] }])
+      expect(matching().map(candidate => candidate.connection_id)).toEqual(['local', 'other'])
+      expect(getSessionOwnerHints(id)).toHaveLength(1)
+      expect($focusedAgentOwner.get()).toEqual(owner)
+      rows.set(original)
+      expect(matching()).toHaveLength(1)
+      expect(getSessionOwnerHints(id)).toHaveLength(1)
+    }
+  )
+
+  it('the receiving socket identifies its own runtime, not coverage of the other sources', () => {
+    recordRuntimeSessionEventScope({ ...owner, session_id: 'rt-review' })
+    expect(runtimeSessionOwner('rt-review')).toEqual(owner)
+    $sessionProfilesTruncated.set({ beta: true })
+    expect($focusedAgentOwner.get()).toEqual(owner)
+    $sessionProfilesTruncated.set({})
+    $corruptSessionStores.set(['beta'])
+    expect($focusedAgentOwner.get()).toEqual(owner)
+    $connectionsRegistry.set(registry('other'))
+    expect($focusedAgentOwner.get()).toEqual(owner)
+    deleteRuntimeSessionOwner('rt-review')
+    expect(runtimeSessionOwner('rt-review')).toBeUndefined()
+    expect($focusedAgentOwner.get()).toEqual(owner)
+  })
+
+  it('a listed ID shadows a contradictory unlisted owner in the lookup projection', () => {
+    $unlistedSessionOwnerRows.set([row('beta')])
+    expect($unlistedSessionOwnerRows.get()[0].profile).toBe('beta')
+    expect(ownerLookupSessionRows().map(candidate => candidate.profile)).toEqual(['alpha'])
+    expect($focusedAgentOwner.get()).toEqual(owner)
+  })
 })
 
 describe('session owner topology', () => {

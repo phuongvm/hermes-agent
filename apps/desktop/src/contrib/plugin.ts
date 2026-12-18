@@ -43,6 +43,15 @@ import type { Contribution } from './types'
 
 export type { PluginSettingsPage, PluginSettingsSubpage } from './settings-pages'
 export type { PluginRestOptions } from '@/hermes'
+import {
+  createPluginReviewBinding,
+  type PluginReviewBinding,
+  type ReviewAuthorityIdentity,
+  type ReviewBindingSnapshot,
+  type ReviewDirectiveOrigin
+} from '@/store/review-binding'
+
+export type { PluginReviewBinding, ReviewAuthorityIdentity, ReviewBindingSnapshot, ReviewDirectiveOrigin }
 export type { HermesOpenTarget } from '@/lib/hermes-open-target'
 export type { PluginAppActionId, PluginAppActionInfo, PluginRunActionResult } from '@/lib/keybinds/plugin-actions'
 export type { PluginNativeNotificationInput, PluginNotificationAction } from '@/store/native-notifications'
@@ -198,6 +207,9 @@ export interface PluginContext {
   /** Plugin-scoped i18n: ship + register locale bundles under this plugin,
    *  resolved against the app's active locale — no core `en.ts` edit. */
   i18n: PluginI18n
+  /** Read-only authority-qualified review ownership binding (Option B).
+   *  Feature-detect on older hosts: `ctx.reviewBinding?.observe(origin)`. */
+  reviewBinding?: PluginReviewBinding
 }
 
 export interface HermesPlugin {
@@ -413,6 +425,7 @@ export function createPluginContext(
     preview: createPluginPreview(pluginId, capabilities),
     storage: createPluginStorage(pluginId),
     files: createPluginFiles(pluginId),
-    i18n: createPluginI18n(pluginId, track)
+    i18n: createPluginI18n(pluginId, track),
+    reviewBinding: createPluginReviewBinding(pluginId, track)
   }
 }

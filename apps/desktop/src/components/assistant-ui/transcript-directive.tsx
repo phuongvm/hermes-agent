@@ -1,17 +1,34 @@
 import { useStore } from '@nanostores/react'
+import { atom } from 'nanostores'
 import type { FC, ReactNode } from 'react'
-import { useMemo } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef } from 'react'
 
+import { useComposerScope, useComposerSurfaceId } from '@/app/chat/composer/scope'
 import { useSessionView } from '@/app/chat/session-view'
+import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { type Contribution, useContributions } from '@/contrib'
 import { ContribBoundary } from '@/contrib/react/boundary'
 import {
   type ParsedTranscriptDirective,
+  type ReviewDirectiveOrigin,
   segmentTranscriptDirectives,
   TRANSCRIPT_DIRECTIVE_AREA,
   type TranscriptDirectiveContribution,
   type TranscriptParagraphSegment
 } from '@/lib/transcript-directives'
+import { createReviewDirectiveOrigin, type ReviewOriginController } from '@/store/review-binding'
+
+const NULL_SESSION_ATOM = atom<null | string>(null)
+
+function pluginIdFromContribution(contribution: Contribution): string {
+  const source = contribution.source ?? ''
+
+  if (source.startsWith('plugin:')) {
+    return source.slice('plugin:'.length)
+  }
+
+  return contribution.id.split(':', 1)[0] || source || 'unknown'
+}
 
 /**
  * The transcript's directive slot. Given text, renders the plugin component
@@ -52,9 +69,60 @@ const DirectiveEntry: FC<{
   // The surface this transcript renders in (primary pane or a tile) names the
   // chat that owns the card, so its actions can address that chat's composer.
   const view = useSessionView()
-  const storedId = useStore(view.$storedId)
-  const runtimeId = useStore(view.$runtimeId)
+  const storedId = useStore(view.$storedId ?? NULL_SESSION_ATOM)
+  const runtimeId = useStore(view.$runtimeId ?? NULL_SESSION_ATOM)
+  const transcriptStoredId = useStore(view.$transcriptStoredId ?? NULL_SESSION_ATOM)
+  const composerScope = useComposerScope()
+  const composerSurfaceId = useComposerSurfaceId()
+  const paneVisible = usePaneVisible()
+  const fallbackSurfaceId = useId()
   const sessionId = storedId || runtimeId || null
+  const pluginId = pluginIdFromContribution(contribution)
+
+  const originRef = useRef<{
+    controller: ReviewOriginController
+    pluginId: string
+    view: typeof view
+  } | null>(null)
+
+  if (!originRef.current || originRef.current.pluginId !== pluginId || originRef.current.view !== view) {
+    originRef.current?.controller.setMounted(false)
+    originRef.current = {
+      controller: createReviewDirectiveOrigin({
+        composerScope,
+        composerSurfaceId,
+        fallbackSurfaceId,
+        paneVisible,
+        pluginId,
+        runtimeId,
+        storedId,
+        transcriptStoredId,
+        view
+      }),
+      pluginId,
+      view
+    }
+  } else {
+    originRef.current.controller.update({
+      composerScope,
+      composerSurfaceId,
+      fallbackSurfaceId,
+      paneVisible,
+      runtimeId,
+      storedId,
+      transcriptStoredId
+    })
+  }
+
+  const originController = originRef.current.controller
+
+  useLayoutEffect(() => {
+    originController.setMounted(true)
+
+    return () => {
+      originController.setMounted(false)
+    }
+  }, [originController])
 
   // Stable component IDENTITY per (render, parsed) — a fresh type per parent
   // render would remount the widget (card-sized jump). Streaming and the owning
@@ -64,20 +132,24 @@ const DirectiveEntry: FC<{
   const Leaf = useMemo(
     () =>
       function DirectiveLeafHost({
+        origin,
         sessionId: owner,
         streaming: live
       }: {
+        origin: ReviewDirectiveOrigin
         sessionId: null | string
         streaming: boolean
       }) {
-        return <>{render({ attrs: parsed.attrs, sessionId: owner, source: parsed.source, streaming: live })}</>
+        return (
+          <>{render({ attrs: parsed.attrs, origin, sessionId: owner, source: parsed.source, streaming: live })}</>
+        )
       },
     [render, parsed]
   )
 
   return (
     <ContribBoundary id={contribution.id} variant="chip">
-      <Leaf sessionId={sessionId} streaming={streaming} />
+      <Leaf origin={originController.origin} sessionId={sessionId} streaming={streaming} />
     </ContribBoundary>
   )
 }
