@@ -262,8 +262,8 @@ class SingleflightSWRCache(Generic[T]):
         compute: Callable[[threading.Event], T],
         should_cache: Callable[[T], bool],
         soft_deadline_s: float,
-    ) -> T:
-        stale_fallback = copy.deepcopy(entry.value)
+        max_stale_s: float,
+    ) -> tuple[bool, Optional[T], float]:
         if entry.in_flight is None:
             entry.state = "STALE_REFRESHING"
             entry.gen += 1
@@ -289,7 +289,17 @@ class SingleflightSWRCache(Generic[T]):
             if rem <= 0:
                 break
             entry.cond.wait(timeout=rem)
-        return copy.deepcopy(entry.value) if entry.has_value else stale_fallback  # type: ignore[return-value]
+        post_now = self._clock()
+        if entry.has_value and (post_now - entry.ts) <= max_stale_s:
+            return True, copy.deepcopy(entry.value), entry.ts
+        entry.value = None
+        entry.has_value = False
+        entry.ts = 0.0
+        if entry.in_flight is None:
+            entry.state = "EMPTY"
+        elif entry.state == "STALE_REFRESHING" and entry.worker_gen == entry.gen:
+            entry.state = "COMPUTING_COLD"
+        return False, None, 0.0
 
     def _wait_cold_generation_locked(
         self,
@@ -322,10 +332,9 @@ class SingleflightSWRCache(Generic[T]):
         entry: _SWREntry[T],
         compute: Callable[[threading.Event], T],
         should_cache: Callable[[T], bool],
-        cold_timeout_s: float,
+        cold_deadline: float,
         cold_timeout_error: Callable[[], Exception],
-    ) -> T:
-        cold_deadline = _WALL_MONOTONIC() + cold_timeout_s
+    ) -> tuple[T, float]:
         while True:
             with entry.lock:
                 while entry.in_flight is not None and (
@@ -337,7 +346,7 @@ class SingleflightSWRCache(Generic[T]):
                     entry.cond.wait(timeout=rem)
 
                 if entry.state == "FRESH" and entry.has_value:
-                    return copy.deepcopy(entry.value)  # type: ignore[return-value]
+                    return copy.deepcopy(entry.value), entry.ts  # type: ignore[return-value]
 
                 if entry.in_flight is None:
                     entry.state = "COMPUTING_COLD"
@@ -367,11 +376,74 @@ class SingleflightSWRCache(Generic[T]):
 
                 if entry.error_gen == wait_gen and entry.last_error is not None:
                     raise entry.last_error
+                if entry.gen == wait_gen and entry.has_value:
+                    return copy.deepcopy(entry.value), entry.ts  # type: ignore[return-value]
                 if entry.transient_gen == wait_gen and entry.has_transient:
                     _ok, copied = _try_deepcopy(entry.transient_result, self.name)
-                    return copied  # type: ignore[return-value]
-                if entry.gen == wait_gen and entry.has_value:
-                    return copy.deepcopy(entry.value)  # type: ignore[return-value]
+                    return copied, self._clock()  # type: ignore[return-value]
+
+    def get_or_compute_with_ts(
+        self,
+        key: Hashable,
+        compute: Callable[[threading.Event], T],
+        *,
+        should_cache: Callable[[T], bool] = lambda _v: True,
+        ttl_s: Optional[float] = None,
+        swr_soft_deadline_s: Optional[float] = None,
+        cold_timeout_s: Optional[float] = None,
+        max_stale_s: Optional[float] = None,
+        cold_timeout_error: Callable[[], Exception] = _default_cold_timeout_error,
+    ) -> tuple[T, float]:
+        effective_ttl = self._ttl_s if ttl_s is None else float(ttl_s)
+        if effective_ttl <= 0:
+            res = compute(threading.Event())
+            return res, self._clock()
+        effective_soft_deadline = (
+            self._swr_soft_deadline_s if swr_soft_deadline_s is None else float(swr_soft_deadline_s)
+        )
+        effective_cold_timeout = (
+            self._cold_timeout_s if cold_timeout_s is None else float(cold_timeout_s)
+        )
+        effective_max_stale = self._max_stale_s if max_stale_s is None else float(max_stale_s)
+        cold_deadline = _WALL_MONOTONIC() + effective_cold_timeout
+
+        entry = self._get_entry(key)
+        now = self._clock()
+        snap_ts = 0.0
+
+        with entry.lock:
+            age = (now - entry.ts) if entry.has_value else float("inf")
+            if entry.state == "FRESH" and entry.has_value and age <= effective_ttl:
+                val_copy = copy.deepcopy(entry.value)
+                snap_ts = entry.ts
+                has_hit = True
+            else:
+                val_copy = None
+                has_hit = False
+
+            if not has_hit and entry.has_value and age <= effective_max_stale and entry.state in ("FRESH", "STALE_REFRESHING"):
+                served, stale_val, stale_ts = self._serve_stale_locked(
+                    entry, compute, should_cache, effective_soft_deadline, effective_max_stale
+                )
+                if served:
+                    return stale_val, stale_ts  # type: ignore[return-value]
+
+            elif not has_hit and entry.has_value and age > effective_max_stale:
+                entry.value = None
+                entry.has_value = False
+                entry.ts = 0.0
+                if entry.in_flight is None:
+                    entry.state = "EMPTY"
+                elif entry.state == "STALE_REFRESHING" and entry.worker_gen == entry.gen:
+                    entry.state = "COMPUTING_COLD"
+
+        if has_hit:
+            self._touch_lru(key)
+            return val_copy, snap_ts  # type: ignore[return-value]
+
+        return self._compute_cold(
+            entry, compute, should_cache, cold_deadline, cold_timeout_error
+        )
 
     def get_or_compute(
         self,
@@ -385,48 +457,17 @@ class SingleflightSWRCache(Generic[T]):
         max_stale_s: Optional[float] = None,
         cold_timeout_error: Callable[[], Exception] = _default_cold_timeout_error,
     ) -> T:
-        effective_ttl = self._ttl_s if ttl_s is None else float(ttl_s)
-        if effective_ttl <= 0:
-            return compute(threading.Event())
-        effective_soft_deadline = (
-            self._swr_soft_deadline_s if swr_soft_deadline_s is None else float(swr_soft_deadline_s)
+        val, _ts = self.get_or_compute_with_ts(
+            key,
+            compute,
+            should_cache=should_cache,
+            ttl_s=ttl_s,
+            swr_soft_deadline_s=swr_soft_deadline_s,
+            cold_timeout_s=cold_timeout_s,
+            max_stale_s=max_stale_s,
+            cold_timeout_error=cold_timeout_error,
         )
-        effective_cold_timeout = (
-            self._cold_timeout_s if cold_timeout_s is None else float(cold_timeout_s)
-        )
-        effective_max_stale = self._max_stale_s if max_stale_s is None else float(max_stale_s)
-
-        entry = self._get_entry(key)
-        now = self._clock()
-
-        with entry.lock:
-            age = (now - entry.ts) if entry.has_value else float("inf")
-            if entry.state == "FRESH" and entry.has_value and age <= effective_ttl:
-                val_copy = copy.deepcopy(entry.value)
-                has_hit = True
-            else:
-                val_copy = None
-                has_hit = False
-
-            if not has_hit and entry.has_value and age <= effective_max_stale and entry.state in ("FRESH", "STALE_REFRESHING"):
-                return self._serve_stale_locked(
-                    entry, compute, should_cache, effective_soft_deadline
-                )
-
-            if not has_hit and entry.has_value and age > effective_max_stale:
-                entry.value = None
-                entry.has_value = False
-                entry.ts = 0.0
-                if entry.in_flight is None:
-                    entry.state = "EMPTY"
-
-        if has_hit:
-            self._touch_lru(key)
-            return val_copy  # type: ignore[return-value]
-
-        return self._compute_cold(
-            entry, compute, should_cache, effective_cold_timeout, cold_timeout_error
-        )
+        return val
 
     def invalidate(self, key: Optional[Hashable] = None) -> int:
         with self._table_lock:

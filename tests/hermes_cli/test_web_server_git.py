@@ -2,11 +2,13 @@ import asyncio
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 
+import httpx
 import pytest
 
-from hermes_cli import web_server
+from hermes_cli import web_git, web_server
 from hermes_cli.web_routers import git as git_router
 
 pytest.importorskip("starlette.testclient")
@@ -102,6 +104,7 @@ def client():
 
 
 def _git(repo: Path, *args: str) -> None:
+    assert "push" not in args, "seed disposable origins by fetching local refs, never push"
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
 
 
@@ -110,6 +113,7 @@ def repo(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
     _git(root, "init", "-q")
+    _git(root, "config", "core.autocrlf", "false")
     _git(root, "config", "user.email", "t@example.com")
     _git(root, "config", "user.name", "Test")
     (root / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
@@ -128,6 +132,337 @@ def repo(tmp_path):
 
 
 
+
+
+@pytest.mark.parametrize("endpoint", ["status", "worktrees", "review/pr-list"])
+@pytest.mark.asyncio
+async def test_concurrent_git_polls_share_one_backend(client, tmp_path, monkeypatch, endpoint):
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    backends = {
+        "status": ("repo_status", {"branch": "topic"}),
+        "worktrees": ("worktree_list", [{"branch": "topic"}]),
+        "review/pr-list": ("review_pr_list", {"ghReady": True, "prs": []}),
+    }
+    name, payload = backends[endpoint]
+
+    def probe(cwd, *args):
+        calls.append((cwd, args))
+        started.set()
+        assert release.wait(5)
+        return payload
+
+    monkeypatch.setattr(web_git, name, probe)
+    transport = httpx.ASGITransport(app=web_server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers=client.headers) as api:
+        def poll(path):
+            url = f"/api/git/{endpoint}"
+            if endpoint == "review/pr-list":
+                return api.post(url, json={"path": path, "branches": ["topic"], "numbers": [42]})
+            return api.get(url, params={"path": path})
+
+        batch = asyncio.gather(*(poll(str(tmp_path)) for _ in range(7)))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+        finally:
+            release.set()
+        responses = await batch
+        expected = {"worktrees": payload} if endpoint == "worktrees" else payload
+        assert all(r.status_code == 200 and r.json() == expected for r in responses)
+        assert len(calls) == 1
+        start = time.perf_counter()
+        warm = await poll(str(tmp_path) + os.sep + ".")
+        print(f"{endpoint} warm: {(time.perf_counter() - start) * 1000:.2f} ms")
+        assert warm.json() == expected and len(calls) == 1
+        assert (await poll(str(tmp_path.parent))).status_code == 200
+        assert len(calls) == 2
+
+
+def test_pr_polls_key_effective_query_and_expire_after_15_seconds(client, tmp_path, monkeypatch):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    calls = []
+
+    def probe(cwd, branches, numbers):
+        calls.append((cwd, branches, numbers))
+        return {"ghReady": True, "prs": [{"title": str(len(calls))}]}
+
+    def poll(branches, numbers):
+        body = {"path": str(tmp_path), "branches": branches, "numbers": numbers}
+        return client.post("/api/git/review/pr-list", json=body).json()["prs"][0]["title"]
+
+    now = 1000.0
+    monkeypatch.setattr(git_router, "time", type("Clock", (), {"monotonic": lambda: now}))
+    monkeypatch.setattr(web_git, "review_pr_list", probe)
+    assert poll(["main"], [1]) == "1"
+    assert poll(["topic"], [1]) == "2"
+    assert poll(["main"], [2]) == "3"
+    token = set_hermes_home_override(tmp_path / "other")
+    try:
+        assert poll(["main"], [1]) == "4"
+    finally:
+        reset_hermes_home_override(token)
+    now += 14.9
+    assert poll(["main", "main"], [1, 1]) == "1"
+    now += 0.2
+    assert poll(["main"], [1]) == "5"
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_polls_follow_index_and_head_without_refreshing_index(client, repo, tmp_path, linked):
+    tree = repo
+    if linked:
+        tree = tmp_path / "linked"
+        _git(repo, "worktree", "add", "-qb", "linked", str(tree))
+    params = {"path": str(tree)}
+
+    def status():
+        return client.get("/api/git/status", params=params).json()
+
+    def branches():
+        return [t["branch"] for t in client.get("/api/git/worktrees", params=params).json()["worktrees"]]
+
+    tracked = tree / "a.txt"
+    index = Path(_out(tree, "rev-parse", "--absolute-git-dir")) / "index"
+    tracked.write_text("one\ntwo\n", encoding="utf-8")
+    os.utime(tracked, (1000000000, 1000000000))
+    before = index.stat().st_mtime_ns
+    first_status = status()
+    assert first_status["staged"] == 0
+    assert all(f["path"] != "a.txt" for f in first_status["files"])
+    assert index.stat().st_mtime_ns == before
+    assert "renamed" not in branches()
+    tracked.write_text("staged edit\n", encoding="utf-8")
+    _git(tree, "add", "a.txt")
+    assert status()["staged"] == 1
+    _git(tree, "branch", "-m", "renamed")
+    assert status()["branch"] == "renamed"
+    assert "renamed" in branches()
+
+
+@pytest.mark.parametrize("route, operation, extra", [
+    ("review/stage", "review_stage", {}),
+    ("review/unstage", "review_unstage", {}),
+    ("review/revert", "review_revert", {}),
+    ("review/commit", "review_commit", {"message": "test"}),
+    ("review/push", "review_push", {}),
+    ("review/create-pr", "review_create_pr", {}),
+    ("worktree/add", "worktree_add", {"name": "topic"}),
+    ("worktree/remove", "worktree_remove", {"worktreePath": "."}),
+    ("branch/switch", "branch_switch", {"branch": "topic"}),
+])
+def test_git_writes_fence_all_polls(client, tmp_path, monkeypatch, route, operation, extra):
+    revision = 0
+
+    def write(*args):
+        nonlocal revision
+        revision += 1
+        return {"ok": True}
+
+    monkeypatch.setattr(web_git, operation, write)
+    monkeypatch.setattr(web_git, "repo_status", lambda cwd: {"changed": revision})
+    monkeypatch.setattr(web_git, "worktree_list", lambda cwd: [{"branch": str(revision)}])
+    monkeypatch.setattr(web_git, "review_pr_list", lambda *args: {"prs": [{"number": revision}]})
+    body = {"path": str(tmp_path)}
+
+    def read():
+        status = client.get("/api/git/status", params=body).json()
+        trees = client.get("/api/git/worktrees", params=body).json()
+        prs = client.post("/api/git/review/pr-list", json={**body, "branches": ["main"]}).json()
+        return status["changed"], trees["worktrees"][0]["branch"], prs["prs"][0]["number"]
+
+    assert read() == (0, "0", 0)
+    assert client.post(f"/api/git/{route}", json={**body, **extra}).json() == {"ok": True}
+    assert read() == (1, "1", 1)
+
+
+@pytest.mark.asyncio
+async def test_git_write_overtakes_inflight_polls_even_after_disconnect(tmp_path, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    path = str(tmp_path)
+
+    def trees(cwd):
+        calls.append(cwd)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(10)
+            return [{"branch": "before"}]
+        return [{"branch": "after"}]
+
+    monkeypatch.setattr(web_git, "worktree_list", trees)
+    monkeypatch.setattr(web_git, "review_stage", lambda *args: {"ok": True})
+    pending = [asyncio.create_task(git_router.git_worktrees_route(path)) for _ in range(7)]
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        pending[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending[0]
+        async with asyncio.timeout(3):
+            assert await git_router.git_stage_route(git_router.GitFileBody(path=path)) == {"ok": True}
+            fresh = await git_router.git_worktrees_route(path)
+            assert fresh == {"worktrees": [{"branch": "after"}]}
+    finally:
+        release.set()
+        await asyncio.gather(*pending, return_exceptions=True)
+    assert await git_router.git_worktrees_route(path) == fresh
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_four_distinct_blocked_cold_polls_never_starve_git_stage_mutation(client, tmp_path, monkeypatch):
+    """Holding 4 distinct cold polls open must not starve /api/git/review/stage (< 0.5s entry & completion)."""
+    dirs = []
+    for idx in range(4):
+        d = tmp_path / f"cold_wt_{idx}"
+        d.mkdir()
+        dirs.append(str(d))
+
+    entered_lock = threading.Lock()
+    entered_count = 0
+    all_four_entered = threading.Event()
+    release_polls = threading.Event()
+    stage_entered = threading.Event()
+
+    def blocked_worktrees(cwd):
+        nonlocal entered_count
+        with entered_lock:
+            entered_count += 1
+            if entered_count >= 4:
+                all_four_entered.set()
+        assert release_polls.wait(timeout=5)
+        return [{"path": cwd, "branch": "cold"}]
+
+    def fast_stage(cwd, file_path):
+        stage_entered.set()
+        return {"ok": True}
+
+    monkeypatch.setattr(web_git, "worktree_list", blocked_worktrees)
+    monkeypatch.setattr(web_git, "review_stage", fast_stage)
+
+    transport = httpx.ASGITransport(app=web_server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers=client.headers) as api:
+        poll_tasks = [
+            asyncio.create_task(api.get("/api/git/worktrees", params={"path": d}))
+            for d in dirs
+        ]
+        try:
+            # Wait until all 4 distinct cold polls are simultaneously blocked in their workers.
+            assert await asyncio.to_thread(all_four_entered.wait, 5.0)
+            assert all(not t.done() for t in poll_tasks)
+
+            t0 = time.perf_counter()
+            stage_resp = await asyncio.wait_for(
+                api.post("/api/git/review/stage", json={"path": dirs[0], "file": "a.txt"}),
+                timeout=0.5,
+            )
+            elapsed_s = time.perf_counter() - t0
+            assert stage_entered.is_set()
+            assert elapsed_s < 0.5, f"Stage starved behind cold polls ({elapsed_s:.3f}s)"
+            assert stage_resp.status_code == 200
+            assert stage_resp.json() == {"ok": True}
+            assert all(not t.done() for t in poll_tasks)
+        finally:
+            release_polls.set()
+            poll_resps = await asyncio.gather(*poll_tasks)
+        assert all(r.status_code == 200 for r in poll_resps)
+
+
+@pytest.mark.parametrize("endpoint", ["status", "worktrees"])
+@pytest.mark.asyncio
+async def test_git_polls_enforce_hard_30s_max_stale_cutoff_across_29_9s_and_30_2s(
+    client, tmp_path, monkeypatch, endpoint
+):
+    """At t=29.9s stale fallback is allowed; at t=30.2s (>30.0s) callers must wait for fresh data."""
+    now = [1_000.0]
+    monkeypatch.setattr(git_router, "time", type("Clock", (), {"monotonic": staticmethod(lambda: now[0])}))
+    monkeypatch.setattr(git_router._poll_cache, "_swr_soft_deadline_s", 0.08)
+
+    # Subcase A: Request at steady t=29.9s receives stale v1 after soft deadline, while a follow-on
+    # request at t=30.2s blocks until the in-flight refresh releases fresh v2 (singleflight: 2 calls).
+    dir_steady = tmp_path / f"steady_{endpoint}"
+    dir_steady.mkdir()
+    calls_a: list[float] = []
+    entered_a = threading.Event()
+    release_a = threading.Event()
+
+    def probe_a(_cwd):
+        calls_a.append(round(now[0] - 1_000.0, 1))
+        seq = len(calls_a)
+        if seq >= 2:
+            entered_a.set()
+            assert release_a.wait(timeout=5)
+        return {"branch": f"b{seq}"} if endpoint == "status" else [{"branch": f"b{seq}"}]
+
+    attr = "repo_status" if endpoint == "status" else "worktree_list"
+    monkeypatch.setattr(web_git, attr, probe_a)
+
+    def unpack(resp):
+        body = resp.json()
+        return body["branch"] if endpoint == "status" else body["worktrees"][0]["branch"]
+
+    transport = httpx.ASGITransport(app=web_server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver", headers=client.headers) as api:
+        r0 = await api.get(f"/api/git/{endpoint}", params={"path": str(dir_steady)})
+        assert unpack(r0) == "b1"
+        assert calls_a == [0.0]
+
+        now[0] = 1_029.9
+        r_29_9 = await api.get(f"/api/git/{endpoint}", params={"path": str(dir_steady)})
+        assert entered_a.is_set()
+        assert unpack(r_29_9) == "b1"  # 29.9s <= 30.0s: stale fallback permitted at t=29.9s
+
+        now[0] = 1_030.2
+        late_task = asyncio.create_task(api.get(f"/api/git/{endpoint}", params={"path": str(dir_steady)}))
+        try:
+            await asyncio.sleep(0.15)
+            assert not late_task.done(), "t=30.2s request must not receive expired >30s snapshot"
+        finally:
+            release_a.set()
+        r_30_2 = await late_task
+        assert unpack(r_30_2) == "b2"
+        assert calls_a == [0.0, 29.9]
+
+        # Subcase B: Overlapping shared waiter — Caller 1 starts refresh at t=29.9s, then clock
+        # advances to t=30.2s and Caller 2 joins BEFORE Caller 1's soft deadline finishes.
+        # Neither caller may receive expired b1 after soft deadline; both resolve to b2 on release.
+        dir_overlap = tmp_path / f"overlap_{endpoint}"
+        dir_overlap.mkdir()
+        calls_b: list[float] = []
+        entered_b = threading.Event()
+        release_b = threading.Event()
+
+        def probe_b(_cwd):
+            calls_b.append(round(now[0] - 2_000.0, 1))
+            seq = len(calls_b)
+            if seq >= 2:
+                entered_b.set()
+                assert release_b.wait(timeout=5)
+            return {"branch": f"b{seq}"} if endpoint == "status" else [{"branch": f"b{seq}"}]
+
+        monkeypatch.setattr(web_git, attr, probe_b)
+        now[0] = 2_000.0
+        r_prime = await api.get(f"/api/git/{endpoint}", params={"path": str(dir_overlap)})
+        assert unpack(r_prime) == "b1"
+
+        now[0] = 2_029.9
+        monkeypatch.setattr(git_router._poll_cache, "_swr_soft_deadline_s", 0.15)
+        caller1 = asyncio.create_task(api.get(f"/api/git/{endpoint}", params={"path": str(dir_overlap)}))
+        try:
+            assert await asyncio.to_thread(entered_b.wait, 2.0)
+            now[0] = 2_030.2
+            caller2 = asyncio.create_task(api.get(f"/api/git/{endpoint}", params={"path": str(dir_overlap)}))
+            await asyncio.sleep(0.22)
+            assert not caller1.done(), "Caller 1 past 30s at soft-deadline resolution must wait for fresh b2"
+            assert not caller2.done(), "Caller 2 joining shared waiter at t=30.2s must wait for fresh b2"
+        finally:
+            release_b.set()
+        res1, res2 = await asyncio.gather(caller1, caller2)
+        assert unpack(res1) == "b2"
+        assert unpack(res2) == "b2"
+        assert calls_b == [0.0, 29.9]
 
 
 def test_stage_commit_roundtrip_clears_changes(client, repo):
@@ -221,9 +556,8 @@ def repo_with_remote(tmp_path):
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "init")
     _git(root, "remote", "add", "origin", str(origin))
-    _git(root, "push", "-q", "origin", "main")
     _git(root, "branch", "feature")
-    _git(root, "push", "-q", "origin", "feature")
+    _git(origin, "fetch", "-q", root.as_posix(), "refs/heads/*:refs/heads/*")
     _git(root, "branch", "-D", "feature")
     _git(root, "fetch", "-q", "origin")
     return root
@@ -301,7 +635,7 @@ _IDENT = ("-c", "user.email=t@example.com", "-c", "user.name=Test")
 
 def _seed_origin(tmp_path):
     """A bare origin whose `main` and `feature` sit one commit past tag `v0`, plus the work
-    repo that pushed it."""
+    repo that seeded it."""
     origin = tmp_path / "origin.git"
     origin.mkdir()
     _git(origin, "init", "-q", "-b", "main", "--bare")
@@ -312,7 +646,7 @@ def _seed_origin(tmp_path):
     _git(work, "tag", "v0")
     _git(work, *_IDENT, "commit", "-q", "--allow-empty", "-m", "c2")
     _git(work, "branch", "feature")
-    _git(work, "push", "-q", str(origin), "main", "feature", "v0")
+    _git(origin, "fetch", "-q", work.as_posix(), "refs/heads/*:refs/heads/*", "tag", "v0")
     return origin, work, _out(work, "rev-parse", "HEAD")
 
 
@@ -432,11 +766,11 @@ def test_worktree_add_base_refreshes_valid_branch_names_the_sanitizer_would_rewr
     """"fix+1" is a valid branch the sanitizer rewrites; its base must still be fetched."""
     origin, seed, _ = _seed_origin(tmp_path)
     _git(seed, "branch", "fix+1")
-    _git(seed, "push", "-q", str(origin), "fix+1")
+    _git(origin, "fetch", "-q", seed.as_posix(), "fix+1:refs/heads/fix+1")
     clone = tmp_path / "normal"
     _git(tmp_path, "clone", "-q", str(origin), str(clone))
     _git(seed, *_IDENT, "commit", "-q", "--allow-empty", "-m", "moved after the clone")
-    _git(seed, "push", "-q", str(origin), "HEAD:fix+1")
+    _git(origin, "fetch", "-q", seed.as_posix(), "HEAD:refs/heads/fix+1")
     from hermes_cli.web_git import worktree_add
 
     added = worktree_add(str(clone), {"base": "origin/fix+1", "name": "x"})
@@ -465,6 +799,7 @@ def test_diff_route_refuses_credential_file_outside_repo(client, repo, fake_ssh_
     assert "SECRET-KEY-BODY" not in resp.text
 
 
+@pytest.mark.require_symlinks
 @pytest.mark.parametrize("route", _DIFF_ROUTES)
 def test_diff_route_refuses_symlink_to_credential_file(client, repo, fake_ssh_key, route):
     (repo / "link").symlink_to(fake_ssh_key)
@@ -497,6 +832,7 @@ def test_diff_route_refuses_file_outside_repo(client, repo, outside_file, route,
     assert "OUTSIDE-REPO-BODY" not in resp.text
 
 
+@pytest.mark.require_symlinks
 @pytest.mark.parametrize("route", _DIFF_ROUTES)
 def test_diff_route_refuses_in_repo_symlink_leaving_repo(client, repo, outside_file, route):
     (repo / "notes-link").symlink_to(outside_file)
@@ -537,6 +873,14 @@ def test_diff_route_serves_repo_files_from_a_subdirectory(client, repo, route):
 
 
 @pytest.mark.parametrize("route", _DIFF_ROUTES)
+def test_diff_route_serves_untracked_file(client, repo, route):
+    untracked = client.get(route, params={"path": str(repo), "file": "new.py"})
+    assert untracked.status_code == 200
+    assert "+print(2)" in untracked.json()["diff"]
+
+
+@pytest.mark.require_symlinks
+@pytest.mark.parametrize("route", _DIFF_ROUTES)
 def test_diff_route_serves_untracked_file_and_in_repo_symlink(client, repo, route):
     (repo / "a-link").symlink_to(repo / "a.txt")
     linked = client.get(route, params={"path": str(repo), "file": "a-link"})
@@ -570,6 +914,7 @@ def test_diff_route_off_a_repository_stays_in_the_directory(client, tmp_path, ou
     assert "OUTSIDE-REPO-BODY" not in resp.text
 
 
+@pytest.mark.require_symlinks
 @pytest.mark.parametrize("route", _DIFF_ROUTES)
 @pytest.mark.parametrize("spelling", ["in-repo", "through-store"])
 def test_diff_route_refuses_credential_store_relocated_into_repo(client, repo, tmp_path, monkeypatch, route, spelling):

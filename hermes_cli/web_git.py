@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from hermes_constants import hermes_home_key
 from hermes_cli._subprocess_compat import (
     FILTER_DISCOVERY_FAILED,
     UPLOAD_PACK_ARGS,
@@ -55,6 +56,46 @@ def _clock() -> float:
 
 def _cache_cwd_key(cwd: str) -> str:
     return os.path.normcase(os.path.abspath(cwd))
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _checkout_layout(cwd: str) -> tuple[Path, Path] | None:
+    """Resolve ``(worktree_root, git_dir)`` stopping at the nearest enclosing ``.git`` boundary."""
+    base = Path(cwd)
+    for root in (base, *base.parents):
+        git_dir = root / ".git"
+        try:
+            if git_dir.is_file():
+                # Bound reads of a workspace-controlled pointer. Relative gitdirs
+                # (notably submodules) are relative to the pointer's parent.
+                with git_dir.open("rb") as pointer:
+                    line = pointer.readline(8192)
+                if not line.startswith(b"gitdir: ") or len(line) == 8192:
+                    break
+                git_dir = root / os.fsdecode(line[8:].rstrip(b"\r\n"))
+            elif not git_dir.is_dir():
+                continue
+            return root, git_dir
+        except (OSError, ValueError):
+            break
+    return None
+
+
+def checkout_key(cwd: str) -> tuple:
+    """Fingerprint this tree, not the common git dir shared by linked checkouts."""
+    key = _cache_cwd_key(cwd)
+    layout = _checkout_layout(cwd)
+    if layout is None:
+        return (key,)
+    _, git_dir = layout
+    return key, git_dir, _stamp(git_dir / "index"), _stamp(git_dir / "HEAD")
 
 
 def _invalidate_read_cache() -> None:
@@ -128,7 +169,12 @@ def _git(cwd: str, args: list[str], *, timeout: int = _GIT_TIMEOUT) -> tuple[int
     guarded = workspace_git(cwd)
     if guarded is None:
         return 1, "", FILTER_DISCOVERY_FAILED
-    return _git_in(cwd, args, timeout, guarded[1], guarded[0])
+    # A background refresh must not rewrite its own index fingerprint; git diff
+    # still refreshes stat-dirty index entries unless diff.autoRefreshIndex=false.
+    env = guarded[1]
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    readonly_args = ["--no-optional-locks", "-c", "diff.autoRefreshIndex=false", *args]
+    return _git_in(cwd, readonly_args, timeout, env, guarded[0])
 
 
 def _git_write(cwd: str, args: list[str], *, timeout: int = _GIT_TIMEOUT) -> tuple[int, str, str]:
@@ -301,11 +347,26 @@ def repo_status(cwd: str) -> dict | None:
     """Compact working-tree status for the coding rail. None on a non-repo."""
     if not _is_dir(cwd):
         return None
-    cache_key = ("repo_status", _cache_cwd_key(cwd))
+    layout = _checkout_layout(cwd)
+    if layout is None:
+        ck = (_cache_cwd_key(cwd),)
+        worktree_root = cwd
+    else:
+        root_path, git_dir = layout
+        ck = (_cache_cwd_key(cwd), git_dir, _stamp(git_dir / "index"), _stamp(git_dir / "HEAD"))
+        worktree_root = str(root_path)
+    cache_key = ("repo_status", hermes_home_key(), ck)
     cached, started_gen = _read_cache_get(cache_key)
     if cached is not _CACHE_MISS:
         return cached  # type: ignore[return-value]
-    code, raw = _status_z(cwd, "--branch")
+    # Keep gitlink changes, but don't walk every submodule for rail polls (including
+    # polls opened from a nested subdirectory below the enclosing checkout root).
+    ignore_dirty = (
+        ["--ignore-submodules=dirty"]
+        if os.path.isfile(os.path.join(worktree_root, ".gitmodules"))
+        else []
+    )
+    code, raw = _status_z(cwd, "--branch", *ignore_dirty)
     if code != 0:
         _read_cache_put(cache_key, None, started_gen)
         return None
@@ -327,10 +388,10 @@ def repo_status(cwd: str) -> dict | None:
 
     files = [_classify(tag, xy, path) for tag, xy, path in _walk_entries(raw)]
     # +/- vs HEAD, then fold in untracked insertions (`git diff HEAD` ignores them, so a
-    # new-file-only turn would read +0); bounded scan.
-    counts = _numstat(cwd, ["HEAD"]).values()
+    # new-file-only turn would read +0); porcelain-v2 paths are checkout-root-relative.
+    counts = _numstat(cwd, [*ignore_dirty, "HEAD"]).values()
     added = sum(a for a, _ in counts)
-    added += sum(_untracked_insertions(cwd, f["path"]) for f in files[:_UNTRACKED_SCAN_CAP] if f["untracked"])
+    added += sum(_untracked_insertions(worktree_root, f["path"]) for f in files[:_UNTRACKED_SCAN_CAP] if f["untracked"])
     result = {
         "branch": branch, "defaultBranch": _default_branch_name(cwd), "detached": detached,
         "ahead": ahead, "behind": behind,
@@ -655,17 +716,23 @@ def _own_pr(key: str, field: dict) -> dict | None:
     return next((n for n in (field.get("nodes") or []) if n and not n.get("isCrossRepository")), None)
 
 
+def pr_list_query(branches: list[str], numbers: list[int] | None) -> tuple[list[str], list[int]]:
+    """The ordered, capped query defines both the GraphQL request and its poll identity."""
+    wanted = list(dict.fromkeys(str(b) for b in (branches or []) if b))[:_PR_QUERY_BRANCH_CAP]
+    by_number = list(dict.fromkeys(int(n) for n in (numbers or []) if n))[:_PR_QUERY_BRANCH_CAP]
+    return wanted, by_number
+
+
 def review_pr_list(cwd: str, branches: list[str], numbers: list[int] | None = None) -> dict:
     """PRs on the given branches (plus any asked for by number) — queried per branch
     rather than paging the repo's newest PRs and hoping ours are in the page."""
     not_ready = {"ghReady": False, "prs": []}
     if not _is_dir(cwd):
         return not_ready
-    wanted = list(dict.fromkeys(str(b) for b in (branches or []) if b))[:_PR_QUERY_BRANCH_CAP]
-    by_number = list(dict.fromkeys(int(n) for n in (numbers or []) if n))[:_PR_QUERY_BRANCH_CAP]
+    wanted, by_number = pr_list_query(branches, numbers)
     if not wanted and not by_number:
         return not_ready
-    cache_key = ("review_pr_list", _cache_cwd_key(cwd), tuple(wanted), tuple(by_number))
+    cache_key = ("review_pr_list", hermes_home_key(), _cache_cwd_key(cwd), tuple(wanted), tuple(by_number))
     cached, started_gen = _read_cache_get(cache_key)
     if cached is not _CACHE_MISS:
         return cached  # type: ignore[return-value]

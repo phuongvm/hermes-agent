@@ -49,6 +49,107 @@ def git_repo(tmp_path):
     return root
 
 
+def test_repo_status_ignores_dirty_submodule_but_reports_gitlink_change(git_repo, tmp_path, clock):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    _git(parent, "init", "-q", "-b", "main")
+    _git(parent, "-c", "protocol.file.allow=always", "submodule", "add", git_repo.as_posix(), "child")
+    identity = ("-c", "user.name=Tester", "-c", "user.email=t@example.com")
+    _git(parent, *identity, "commit", "-qm", "record gitlink")
+    child = parent / "child"
+    (child / "a.txt").write_text("dirty\n", encoding="utf-8")
+    (child / "extra").touch()
+    assert web_git.repo_status(str(parent)) == {
+        "branch": "main", "defaultBranch": "main", "detached": False,
+        "ahead": 0, "behind": 0, "staged": 0, "unstaged": 0, "untracked": 0,
+        "conflicted": 0, "changed": 0, "added": 0, "removed": 0, "files": [],
+    }
+    nested = web_git.repo_status(str(child))
+    assert nested is not None and nested["changed"] == 2
+    _git(child, *identity, "commit", "-qam", "advance gitlink")
+    clock["now"] += 6
+    status = web_git.repo_status(str(parent))
+    assert status is not None
+    assert status["changed"] == status["unstaged"] == 1
+    assert status["files"] == [{
+        "path": "child", "staged": False, "unstaged": True, "untracked": False, "conflicted": False,
+    }]
+
+
+def test_repo_status_nested_subdirectory_uses_enclosing_checkout_gitmodules_and_stops_at_child_boundary(
+    git_repo, tmp_path, clock, monkeypatch
+):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    _git(parent, "init", "-q", "-b", "main")
+    _git(parent, "config", "core.autocrlf", "false")
+    _git(parent, "-c", "protocol.file.allow=always", "submodule", "add", git_repo.as_posix(), "child")
+    nested_dir = parent / "hermes_cli" / "web_routers"
+    nested_dir.mkdir(parents=True)
+    (nested_dir / "keep.py").write_text("x = 1\n", encoding="utf-8")
+    identity = ("-c", "user.name=Tester", "-c", "user.email=t@example.com")
+    _git(parent, "add", "-A")
+    _git(parent, *identity, "commit", "-qm", "record gitlink and subdir")
+
+    child = parent / "child"
+    child_sub = child / "pkg"
+    child_sub.mkdir()
+    (child / "a.txt").write_text("dirty\n", encoding="utf-8")
+    (child_sub / "extra.py").write_text("u1\nu2\n", encoding="utf-8")
+
+    observed_status_flags: list[tuple[str, tuple[str, ...]]] = []
+    observed_numstat_args: list[tuple[str, list[str]]] = []
+    real_status_z = web_git._status_z
+    real_numstat = web_git._numstat
+
+    def spy_status_z(cwd, *extra, run=web_git._git):
+        observed_status_flags.append((cwd, extra))
+        return real_status_z(cwd, *extra, run=run)
+
+    def spy_numstat(cwd, args):
+        observed_numstat_args.append((cwd, list(args)))
+        return real_numstat(cwd, args)
+
+    monkeypatch.setattr(web_git, "_status_z", spy_status_z)
+    monkeypatch.setattr(web_git, "_numstat", spy_numstat)
+
+    # Nested directory inside parent checkout must discover parent/.gitmodules
+    # and pass --ignore-submodules=dirty to both status and diff --numstat.
+    nested_clean = web_git.repo_status(str(nested_dir))
+    assert nested_clean == {
+        "branch": "main", "defaultBranch": "main", "detached": False,
+        "ahead": 0, "behind": 0, "staged": 0, "unstaged": 0, "untracked": 0,
+        "conflicted": 0, "changed": 0, "added": 0, "removed": 0, "files": [],
+    }
+    assert observed_status_flags[-1] == (str(nested_dir), ("--branch", "--ignore-submodules=dirty"))
+    assert observed_numstat_args[-1] == (str(nested_dir), ["--ignore-submodules=dirty", "HEAD"])
+
+    # Subdirectory inside child submodule must stop at child/.git boundary (no .gitmodules there).
+    child_status = web_git.repo_status(str(child_sub))
+    assert child_status is not None and child_status["changed"] == 2
+    assert observed_status_flags[-1] == (str(child_sub), ("--branch",))
+    assert observed_numstat_args[-1] == (str(child_sub), ["HEAD"])
+
+    # Advancing the gitlink + adding an untracked file under parent/hermes_cli must surface both
+    # with accurate line insertions and all Desktop fields when polled from nested_dir.
+    _git(child, "config", "core.autocrlf", "false")
+    _git(child, "add", "-A")
+    _git(child, *identity, "commit", "-qm", "advance child gitlink")
+    (parent / "hermes_cli" / "new_mod.py").write_bytes(b"line1\nline2\nline3\n")
+    clock["now"] += 6
+
+    nested_dirty = web_git.repo_status(str(nested_dir))
+    assert nested_dirty is not None
+    assert nested_dirty["branch"] == "main"
+    assert nested_dirty["defaultBranch"] == "main"
+    assert nested_dirty["changed"] == 2
+    assert nested_dirty["unstaged"] == 2
+    assert nested_dirty["untracked"] == 1
+    assert nested_dirty["added"] == 4  # 1 gitlink SHA update + 3 untracked lines
+    assert nested_dirty["removed"] == 1
+    assert {f["path"] for f in nested_dirty["files"]} == {"child", "hermes_cli/new_mod.py"}
+
+
 def test_repo_status_caches_within_3s_ttl_isolates_mutations_and_expires(git_repo, clock, monkeypatch):
     calls = {"n": 0}
     real_status_z = web_git._status_z
@@ -139,6 +240,33 @@ def test_review_pr_list_caches_normalized_keys_within_ttl_and_expires(tmp_path, 
     refreshed = web_git.review_pr_list(str(repo_dir), ["feat/cache"], [12])
     assert gh_calls["n"] > calls_after_distinct
     assert refreshed["prs"][0]["title"] != "PR call 2"
+
+
+def test_backend_read_snapshots_never_cross_profile_homes(tmp_path, monkeypatch):
+    from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+
+    def gh(cwd, args):
+        return get_hermes_home().name == "alice", "org/repo", ""
+
+    def status(cwd, *extra):
+        return 0, f"# branch.head {get_hermes_home().name}\0"
+
+    monkeypatch.setattr(web_git, "_git_argv0_unusable", lambda *a, **kw: False)
+    monkeypatch.setattr(web_git, "_gh", gh)
+    monkeypatch.setattr(web_git, "_status_z", status)
+    monkeypatch.setattr(web_git, "_numstat", lambda *args: {})
+    monkeypatch.setattr(web_git, "_default_branch_name", lambda cwd: "main")
+    snapshots = []
+    for name in ("alice", "bob", "alice"):
+        token = set_hermes_home_override(tmp_path / name)
+        try:
+            rail = web_git.repo_status(str(tmp_path))
+            assert rail is not None
+            prs = web_git.review_pr_list(str(tmp_path), ["main"])
+            snapshots.append((rail["branch"], prs["ghReady"]))
+        finally:
+            reset_hermes_home_override(token)
+    assert snapshots == [("alice", True), ("bob", False), ("alice", True)]
 
 
 def test_read_cache_is_bounded_to_64_entries(tmp_path, clock, monkeypatch):

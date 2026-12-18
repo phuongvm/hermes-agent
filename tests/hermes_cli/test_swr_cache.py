@@ -268,3 +268,50 @@ def test_lru_max_entries_evicts_oldest_inactive_entry():
         assert "k2-miss" in calls
     finally:
         cache.shutdown(wait=True, timeout_s=2.0)
+
+
+def test_max_stale_cutoff_enforced_after_soft_deadline_and_joins_inflight_refresh():
+    now = [0.0]
+    call_times: list[float] = []
+    refresh_entered = threading.Event()
+    refresh_release = threading.Event()
+    cache = SingleflightSWRCache(
+        name="test-hard-max-stale",
+        ttl_s=4.0,
+        swr_soft_deadline_s=0.06,
+        max_stale_s=30.0,
+        cold_timeout_s=5.0,
+        clock=lambda: now[0],
+    )
+    try:
+        def compute(_cancel):
+            call_times.append(now[0])
+            idx = len(call_times)
+            if idx >= 2:
+                refresh_entered.set()
+                assert refresh_release.wait(timeout=3.0)
+            return {"v": idx}
+
+        # 1) Prime at t=0.0 -> {"v": 1}
+        assert cache.get_or_compute("k", compute) == {"v": 1}
+        assert call_times == [0.0]
+
+        # 2) Caller A enters at t=29.9 (<= 30.0s); clock advances to 30.2 (> 30.0s)
+        #    during soft-deadline wait, and Caller B joins at t=30.2.
+        #    Neither caller may receive the >30s snapshot {"v": 1}; both join the single refresh.
+        now[0] = 29.9
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            fut_a = pool.submit(cache.get_or_compute, "k", compute)
+            assert refresh_entered.wait(timeout=2.0)
+            now[0] = 30.2
+            fut_b = pool.submit(cache.get_or_compute, "k", compute)
+            time.sleep(0.12)
+            assert not fut_a.done(), "Caller past 30s hard cutoff after soft deadline must not return expired snapshot"
+            assert not fut_b.done(), "Late caller joining at t=30.2s must not return expired snapshot"
+            refresh_release.set()
+            assert fut_a.result(timeout=2.0) == {"v": 2}
+            assert fut_b.result(timeout=2.0) == {"v": 2}
+        assert call_times == [0.0, 29.9]
+    finally:
+        refresh_release.set()
+        cache.shutdown(wait=True, timeout_s=2.0)

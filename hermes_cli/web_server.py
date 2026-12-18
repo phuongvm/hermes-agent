@@ -908,16 +908,29 @@ class PluginApiBudgetMiddleware:
         read_bytes_delta: int,
         max_read_bytes: int,
         cache_status: str,
-    ) -> str:
+        handler_ms: float,
+        over_time: bool,
+    ) -> str | None:
         if gate_refused and status_code == 404:
             return "disabled_plugin_404"
         if status_code == 504:
             return "handler_timeout"
         if status_code in (500, 502, 503):
             return "upstream_failure"
-        if read_bytes_delta > max_read_bytes:
+        # Process counters include unrelated concurrent reads. Exempt only the
+        # default 5 MiB process-wide budget on fast cache hits, preserving
+        # explicit stricter max_read_bytes overrides and elapsed warnings.
+        cache_hit = status_code == 304 or cache_status in ("hit", "304")
+        exempt_io = (
+            cache_hit
+            and handler_ms < 50.0
+            and max_read_bytes == _PLUGIN_BUDGET_MAX_READ_BYTES
+        )
+        if read_bytes_delta > max_read_bytes and not exempt_io:
             return "io_budget_exceeded"
-        if status_code == 304 or cache_status in ("hit", "stale-revalidating", "warming", "not-modified"):
+        if not over_time:
+            return None
+        if cache_hit or cache_status in ("stale-revalidating", "warming", "not-modified"):
             return "slow_cache_hit"
         return "slow_ok"
 
@@ -976,27 +989,30 @@ class PluginApiBudgetMiddleware:
                     read_bytes_delta=read_bytes_delta,
                     max_read_bytes=self.max_read_bytes,
                     cache_status=cache_status,
+                    handler_ms=handler_ms,
+                    over_time=elapsed_ms > budget_ms,
                 )
-                (self._logger or _log).warning(
-                    "[PLUGIN_BUDGET_EXCEEDED] plugin=%s method=%s path=%s "
-                    "elapsed_ms=%.2f read_bytes_delta=%d read_bytes=%d status=%d "
-                    "proc_read_ops_delta=%d gate_ms=%.2f handler_ms=%.2f loop_lag_ms=%.2f "
-                    "cache_status=%s outcome_class=%s budget_ms=%.1f",
-                    plugin_name,
-                    method,
-                    path,
-                    elapsed_ms,
-                    read_bytes_delta,
-                    read_bytes_delta,
-                    status_code,
-                    read_ops_delta,
-                    gate_ms,
-                    handler_ms,
-                    loop_lag_ms,
-                    cache_status,
-                    outcome_class,
-                    budget_ms,
-                )
+                if outcome_class is not None:
+                    (self._logger or _log).warning(
+                        "[PLUGIN_BUDGET_EXCEEDED] plugin=%s method=%s path=%s "
+                        "elapsed_ms=%.2f read_bytes_delta=%d read_bytes=%d status=%d "
+                        "proc_read_ops_delta=%d gate_ms=%.2f handler_ms=%.2f loop_lag_ms=%.2f "
+                        "cache_status=%s outcome_class=%s budget_ms=%.1f",
+                        plugin_name,
+                        method,
+                        path,
+                        elapsed_ms,
+                        read_bytes_delta,
+                        read_bytes_delta,
+                        status_code,
+                        read_ops_delta,
+                        gate_ms,
+                        handler_ms,
+                        loop_lag_ms,
+                        cache_status,
+                        outcome_class,
+                        budget_ms,
+                    )
 
 
 # Registered inside _LocalOriginCORSMiddleware and RadarIpPolicyMiddleware so CORS preflights

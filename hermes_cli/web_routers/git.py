@@ -7,8 +7,13 @@ wrappers (git/gh can block).
 """
 
 import asyncio
+import atexit
+import concurrent.futures
+import contextvars
+import copy
 import os
 import shutil
+import threading
 import time
 import weakref
 from functools import partial
@@ -21,6 +26,8 @@ from hermes_cli import github_pr_preview as _github_pr_preview
 from hermes_cli import web_git as _web_git
 from hermes_cli._subprocess_compat import bounded_probe_run
 from hermes_cli.config_backend import ConfigBackendUnavailable
+from hermes_cli.swr_cache import SingleflightSWRCache
+from hermes_constants import hermes_home_key
 from hermes_cli.web_deps import late
 from hermes_cli.web_routers._common import config_scoped_to_thread
 from hermes_cli.web_routers.files import _is_local_sensitive_path
@@ -40,31 +47,136 @@ router = APIRouter()
 # Late-bound so a test's monkeypatch on the owning module wins at call time.
 
 
+def _raise_git_http_error(exc: BaseException) -> None:
+    if isinstance(exc, ConfigBackendUnavailable):  # a SystemExit: no `except Exception` stops it
+        raise HTTPException(status_code=503, detail=f"Hermes could not read its settings: {exc}") from None
+    if isinstance(exc, _web_git.WorktreeLowDisk):
+        raise HTTPException(status_code=507, detail={
+            "code": "worktree_low_disk",
+            "message": f"{exc} Free some disk space, or create the worktree anyway.",
+            **exc.shortfall.as_detail(),
+        }) from None
+    if isinstance(exc, RuntimeError):
+        raise HTTPException(status_code=400, detail=str(exc) or "git operation failed") from None
+
+
 async def _git_op(fn, *args):
     """Run a (blocking) git op off the event loop via bounded probe pool; map a failed mutation to 400, a worktree the
     disk has no room for to 507 (the client may retry with ``ignoreDiskSpace``)."""
     try:
         from hermes_cli.web_server import offload_probe
         return await offload_probe(fn, *args)
-    except ConfigBackendUnavailable as exc:  # a SystemExit: no `except Exception` stops it
-        raise HTTPException(status_code=503, detail=f"Hermes could not read its settings: {exc}") from None
-    except _web_git.WorktreeLowDisk as exc:
-        raise HTTPException(status_code=507, detail={
-            "code": "worktree_low_disk",
-            "message": f"{exc} Free some disk space, or create the worktree anyway.",
-            **exc.shortfall.as_detail(),
-        }) from None
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc) or "git operation failed")
+    except (ConfigBackendUnavailable, _web_git.WorktreeLowDisk, RuntimeError) as exc:
+        _raise_git_http_error(exc)
+        raise
 
 
 def _git_path(path: str) -> str:
     return str(_fs_path(path))
 
 
+_POLL_MAX_STALE_S = 30.0
+_POLL_WAIT_MAX_WORKERS = 8
+_poll_executor_lock = threading.Lock()
+_poll_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
+
+def _shutdown_poll_executor() -> None:
+    global _poll_executor
+    with _poll_executor_lock:
+        ex = _poll_executor
+        _poll_executor = None
+    if ex is not None:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
+atexit.register(_shutdown_poll_executor)
+
+
+def _get_poll_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _poll_executor
+    with _poll_executor_lock:
+        if _poll_executor is None or getattr(_poll_executor, "_shutdown", False):
+            _poll_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_POLL_WAIT_MAX_WORKERS,
+                thread_name_prefix="hermes-git-poll",
+            )
+        return _poll_executor
+
+
+async def _offload_poll(fn, *args):
+    """Run read-only SWR poll waiters on a dedicated bounded pool so blocked polls never starve mutations."""
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    try:
+        return await loop.run_in_executor(_get_poll_executor(), lambda: ctx.run(fn, *args))
+    except (ConfigBackendUnavailable, _web_git.WorktreeLowDisk, RuntimeError) as exc:
+        _raise_git_http_error(exc)
+        raise
+
+
+_poll_epoch = object()
+_poll_cache = SingleflightSWRCache(
+    name="git-polls", ttl_s=4, swr_soft_deadline_s=2, max_stale_s=_POLL_MAX_STALE_S,
+    cold_timeout_s=60, max_entries=64, max_workers=4, clock=lambda: time.monotonic(),
+)
+
+
+# Coalesce identical per-loop/key poll waiters onto one poll-executor slot, while
+# re-checking snapshot age per caller so late callers past max_stale_s await fresh data.
+_poll_waiters: dict[tuple, asyncio.Task] = {}
+
+
+def _prepare_poll(fn, path: str, *query):
+    # Path resolution is itself blocking and must still run on every hit.
+    cwd = _git_path(path)
+    if query:
+        query = _web_git.pr_list_query(*query)
+        snapshot = (os.path.normcase(cwd), *map(tuple, query))
+    else:
+        snapshot = _web_git.checkout_key(cwd)
+    key = (_poll_epoch, hermes_home_key(), fn, snapshot)
+
+    def compute(_cancel):
+        try:
+            return fn(cwd, *query)
+        except ConfigBackendUnavailable as exc:
+            # SystemExit cannot be propagated by an SWR worker.
+            raise HTTPException(503, f"Hermes could not read its settings: {exc}") from None
+
+    return key, partial(
+        _poll_cache.get_or_compute_with_ts, key, compute, ttl_s=15 if query else None,
+        cold_timeout_error=lambda: HTTPException(504, "Git poll timed out"),
+    )
+
+
+async def _poll(fn, path: str, *query):
+    key, read = await _offload_poll(_prepare_poll, fn, path, *query)
+    slot = (asyncio.get_running_loop(), key)
+    for attempt in range(2):
+        task = None if attempt > 0 else _poll_waiters.get(slot)
+        if task is None or task.done():
+            task = asyncio.create_task(_offload_poll(read))
+            _poll_waiters[slot] = task
+
+            def finished(done, slot=slot):
+                if _poll_waiters.get(slot) is done:
+                    del _poll_waiters[slot]
+                if not done.cancelled():
+                    done.exception()  # observe failures even if every caller disconnected
+
+            task.add_done_callback(finished)
+        payload, snap_ts = await asyncio.shield(task)
+        if attempt > 0 or (time.monotonic() - snap_ts) <= _POLL_MAX_STALE_S:
+            return copy.deepcopy(payload)
+        if _poll_waiters.get(slot) is task:
+            del _poll_waiters[slot]
+    return copy.deepcopy(payload)
+
+
 @router.get("/api/git/status")
 async def git_status_route(path: str):
-    return await _git_op(_web_git.repo_status, _git_path(path))
+    return await _poll(_web_git.repo_status, path)
 
 
 # Cached `gh auth status` for the desktop composer's GitHub suggestion pill. The gh-CLI
@@ -164,7 +276,7 @@ async def github_pr_preview_route(
 
 @router.get("/api/git/worktrees")
 async def git_worktrees_route(path: str):
-    return {"worktrees": await _git_op(_web_git.worktree_list, _git_path(path))}
+    return {"worktrees": await _poll(_web_git.worktree_list, path)}
 
 
 @router.get("/api/git/branches")
@@ -239,37 +351,50 @@ async def git_ship_info_route(path: str):
 
 @router.post("/api/git/review/pr-list")
 async def git_pr_list_route(body: GitPrListBody):
-    return await _git_op(_web_git.review_pr_list, _git_path(body.path), body.branches, body.numbers)
+    return await _poll(_web_git.review_pr_list, body.path, body.branches, body.numbers)
+
+
+def _mutate(fn, path: str, *args):
+    global _poll_epoch
+    cwd = _git_path(path)
+    if fn is _web_git.worktree_remove:
+        args = (_git_path(args[0]), args[1])
+    try:
+        return fn(cwd, *args)
+    finally:
+        # Run in the worker even if the requester disconnected mid-write. A
+        # post-write reader must neither join nor reuse a pre-write flight.
+        _poll_epoch = object()
 
 
 @router.post("/api/git/review/stage")
 async def git_stage_route(body: GitFileBody):
-    return await _git_op(_web_git.review_stage, _git_path(body.path), body.file)
+    return await _git_op(_mutate, _web_git.review_stage, body.path, body.file)
 
 
 @router.post("/api/git/review/unstage")
 async def git_unstage_route(body: GitFileBody):
-    return await _git_op(_web_git.review_unstage, _git_path(body.path), body.file)
+    return await _git_op(_mutate, _web_git.review_unstage, body.path, body.file)
 
 
 @router.post("/api/git/review/revert")
 async def git_revert_route(body: GitFileBody):
-    return await _git_op(_web_git.review_revert, _git_path(body.path), body.file)
+    return await _git_op(_mutate, _web_git.review_revert, body.path, body.file)
 
 
 @router.post("/api/git/review/commit")
 async def git_commit_route(body: GitCommitBody):
-    return await _git_op(_web_git.review_commit, _git_path(body.path), body.message, body.push)
+    return await _git_op(_mutate, _web_git.review_commit, body.path, body.message, body.push)
 
 
 @router.post("/api/git/review/push")
 async def git_push_route(body: GitPathBody):
-    return await _git_op(_web_git.review_push, _git_path(body.path))
+    return await _git_op(_mutate, _web_git.review_push, body.path)
 
 
 @router.post("/api/git/review/create-pr")
 async def git_create_pr_route(body: GitPathBody):
-    return await _git_op(_web_git.review_create_pr, _git_path(body.path))
+    return await _git_op(_mutate, _web_git.review_create_pr, body.path)
 
 
 @router.post("/api/git/worktree/add")
@@ -280,16 +405,16 @@ async def git_worktree_add_route(body: GitWorktreeAddBody):
             include={"name", "branch", "base", "existingBranch", "ignoreDiskSpace"}).items()
         if value
     }
-    return await _git_op(_web_git.worktree_add, _git_path(body.path), options)
+    return await _git_op(_mutate, _web_git.worktree_add, body.path, options)
 
 
 @router.post("/api/git/worktree/remove")
 async def git_worktree_remove_route(body: GitWorktreeRemoveBody):
     return await _git_op(
-        _web_git.worktree_remove, _git_path(body.path), _git_path(body.worktreePath), body.force
+        _mutate, _web_git.worktree_remove, body.path, body.worktreePath, body.force
     )
 
 
 @router.post("/api/git/branch/switch")
 async def git_branch_switch_route(body: GitBranchSwitchBody):
-    return await _git_op(_web_git.branch_switch, _git_path(body.path), body.branch)
+    return await _git_op(_mutate, _web_git.branch_switch, body.path, body.branch)

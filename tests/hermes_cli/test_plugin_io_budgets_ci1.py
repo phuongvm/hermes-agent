@@ -530,6 +530,78 @@ def test_real_process_io_counters_and_rate_limited_failure_warning(tmp_path, mon
     ws._reset_io_counter_warn_for_tests()
 
 
+@pytest.mark.parametrize(
+    "cache, status, handler_ms, elapsed_ms, expected",
+    [
+        ("HIT", 200, 15, 15, None),
+        ("hit", 200, 49.99, 250, None),
+        ("304", 200, 15, 20, None),
+        ("miss", 304, 15, 20, None),
+        ("hit", 200, 15, 320, "slow_cache_hit"),
+        ("304", 200, 15, 320, "slow_cache_hit"),
+        (None, 304, 15, 320, "slow_cache_hit"),
+        ("hit", 200, 50, 60, "io_budget_exceeded"),
+        (None, 304, 51, 60, "io_budget_exceeded"),
+        ("miss", 200, 30, 30, "io_budget_exceeded"),
+        ("stale-revalidating", 200, 15, 20, "io_budget_exceeded"),
+        (None, 200, 15, 20, "io_budget_exceeded"),
+        ("hit", 502, 15, 20, "upstream_failure"),
+    ],
+)
+def test_process_reads_on_fast_cache_responses(caplog, cache, status, handler_ms, elapsed_ms, expected):
+    from hermes_cli.web_server import PluginApiBudgetMiddleware
+
+    ticks = iter([0, elapsed_ms / 1000])
+    reads = iter([0, 16 * 1024 * 1024])
+    app = FastAPI()
+    app.add_middleware(
+        PluginApiBudgetMiddleware, clock=ticks.__next__, read_bytes_reader=reads.__next__,
+        loop_lag_probe=lambda: 0,
+    )
+
+    @app.get("/api/plugins/demo/data")
+    async def data(request: Request):
+        request.scope["_plugin_budget_trace"]["handler_ms"] = handler_ms
+        return Response(status_code=status, headers={"X-Cache": cache} if cache else {})
+
+    with caplog.at_level(logging.WARNING):
+        assert TestClient(app).get("/api/plugins/demo/data").status_code == status
+    warnings = [msg for msg in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in msg]
+    if expected is None:
+        assert warnings == []
+    else:
+        assert len(warnings) == 1
+        assert f"outcome_class={expected}" in warnings[0]
+        assert "read_bytes_delta=16777216" in warnings[0]
+
+
+@pytest.mark.parametrize("delta_mib", [5, 6])
+def test_fast_hit_preserves_stricter_read_budget_at_five_and_six_mib(caplog, delta_mib):
+    from hermes_cli.web_server import PluginApiBudgetMiddleware
+
+    ticks = iter([0, 0.015])
+    reads = iter([0, delta_mib * 1024 * 1024])
+    app = FastAPI()
+    app.add_middleware(
+        PluginApiBudgetMiddleware,
+        clock=ticks.__next__,
+        read_bytes_reader=reads.__next__,
+        max_read_bytes=1024 * 1024,
+        loop_lag_probe=lambda: 0,
+    )
+
+    @app.get("/api/plugins/demo/data")
+    async def data():
+        return Response(headers={"X-Cache": "hit"})
+
+    with caplog.at_level(logging.WARNING):
+        assert TestClient(app).get("/api/plugins/demo/data").status_code == 200
+    warnings = [msg for msg in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in msg]
+    assert len(warnings) == 1
+    assert "outcome_class=io_budget_exceeded" in warnings[0]
+    assert f"read_bytes_delta={delta_mib * 1024 * 1024}" in warnings[0]
+
+
 def test_plugin_budget_middleware_staged_outcome_classes_and_route_class_budgets(caplog):
     """Task 1.2 / 1.3: Stage attribution, outcome_class taxonomy, and 250ms GET vs 5000ms POST budgets."""
     from fastapi.responses import JSONResponse
