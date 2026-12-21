@@ -459,20 +459,9 @@ def _get_scope_lock_path(scope: str, identity: str) -> Path:
 def _get_process_start_time(pid: int) -> Optional[int]:
     """Return a stable per-process start-time fingerprint, or None.
 
-    Used as a PID-reuse guard: a ``(pid, start_time)`` pair uniquely identifies
-    a process, so a recycled PID (same number, different process) yields a
-    different value and is never mistaken for the original.
-
-    On Linux this is field 22 of ``/proc/<pid>/stat`` (start time in clock
-    ticks since boot, an int).  On platforms without ``/proc`` (macOS, Windows)
-    we fall back to ``psutil.Process(pid).create_time()`` — a float epoch
-    timestamp — quantized to an int (centiseconds) for stable equality.
-
-    The two sources are never mixed on a single platform: ``/proc`` always
-    succeeds first on Linux, and always fails on macOS/Windows so psutil is
-    always used there.  Because the guard only compares the value recorded at
-    spawn against the live value *on the same host*, the differing units across
-    platforms are irrelevant — only same-source equality matters.
+    Used as a PID-reuse guard: field 22 of ``/proc/<pid>/stat`` (ticks) on Linux,
+    else ``psutil.Process(pid).create_time()`` quantized to centiseconds on macOS/Windows.
+    Sources are never mixed on a single host; only same-source equality matters.
     """
     ticks = process_start_time_stdlib(pid)
     if ticks is not None:
@@ -1537,14 +1526,8 @@ def _acquire_scoped_lock_at(
 
 
 # ── --replace takeover marker ─────────────────────────────────────────
-# SIGTERM exits the gateway with code 1 so Restart=on-failure revives it after unexpected
-# kills -- which would also revive a --replace target (flap loop against the replacer). The
-# replacer therefore writes a short-lived marker naming the target PID + start_time BEFORE
-# SIGTERM; the target's shutdown handler treats a matching marker as a planned takeover and
-# exits 0. Unlinked once consumed, so a stale one can grief at most one future shutdown on
-# the same PID, within _TAKEOVER_MARKER_TTL_S.
-# When a new gateway starts with ``--replace``, it SIGTERMs the existing gateway so it can take over the bot
-# token. ``hermes.service`` + ``hermes- gateway.service``). See #5646.
+# Replacer writes a short-lived marker naming target PID + start_time BEFORE SIGTERM so target exits 0
+# rather than code 1 (which would trigger Restart=on-failure flap loops against the replacer; #5646).
 _TAKEOVER_MARKER_FILENAME = ".gateway-takeover.json"
 _TAKEOVER_MARKER_TTL_S = 60  # Marker older than this is treated as stale
 _PLANNED_STOP_MARKER_FILENAME = ".gateway-planned-stop.json"
@@ -1570,11 +1553,8 @@ def _marker_is_stale(written_at: str, ttl_s: int) -> bool:
 
 
 def _read_live_pid_marker(path: Path, ttl_s: int) -> Optional[tuple[dict[str, Any], int, Any]]:
-    """``(record, target_pid, target_start_time)`` for a usable marker, else None. Malformed/expired
-    markers can never match anyone, so they are unlinked here (must not wedge a new instance) --
-    except a request stamped ``accepted`` (``update_pause_record.mark_stop_accepted``): expired, it
-    matches nobody, but it can be the only trace that a still-draining gateway accepted an update's
-    stop, so it stays until that pause is settled."""
+    """``(record, target_pid, target_start_time)`` for a usable marker, else None (unlinking expired markers
+    unless stamped ``accepted`` while an update pause remains on disk)."""
     record = _read_json_file(path)
     if not record:
         return None
@@ -1587,11 +1567,7 @@ def _read_live_pid_marker(path: Path, ttl_s: int) -> Optional[tuple[dict[str, An
 
 
 def _pid_marker_names_self(target_pid: int, target_start_time: Any) -> bool:
-    """PID match with an optional start-time PID-reuse guard (watcher probe + consume). Both start
-    times known -> must match; either unknown -> PID equality decides (bounded by the marker TTL):
-    ``_get_process_start_time`` is None without /proc (macOS, native Windows -- where the
-    planned-stop watcher matters most) and requiring a match there would misclassify a legitimate
-    ``hermes gateway stop`` as an unexpected exit revived by the service manager."""
+    """PID match with optional start-time PID-reuse guard (falls back to PID equality when start_time is None)."""
     if target_pid != os.getpid():
         return False
     our_start_time = _get_process_start_time(target_pid)
@@ -1603,10 +1579,7 @@ def _consume_pid_marker_for_self(path: Path, *, ttl_s: int, on_consume=None, kee
     if parsed is None:
         return False
     record, target_pid, target_start_time = parsed
-    # Cross-profile guard: new markers name the verified TARGET home, which permits a deliberate
-    # cross-HERMES_HOME --replace while ignoring a marker accidentally written into another
-    # profile's directory. Legacy markers have no target field: keep the same-replacer-home rule.
-    # See #29092.
+    # Cross-profile guard (#29092): match target_hermes_home when present, else legacy replacer_hermes_home.
     our_home = _get_process_hermes_home()
     target_home = record.get("target_hermes_home")
     if target_home is not None:
@@ -1627,10 +1600,7 @@ def _consume_pid_marker_for_self(path: Path, *, ttl_s: int, on_consume=None, kee
 def write_takeover_marker(
     target_pid: int, *, target_home: Optional[Path] = None, target_start_time: Any = _UNSET
 ) -> bool:
-    """Record that ``target_pid`` is being replaced by this process; True on success. Captures the
-    target's ``start_time`` (PID-reuse guard) + a timestamp for TTL. A verified cross-home handoff
-    passes ``target_home`` + validated ``target_start_time`` so the marker lands in the target's
-    home; such callers must fail closed on False (the target's supervisor could revive it)."""
+    """Record that ``target_pid`` is being replaced by this process; True on success."""
     try:
         marker_home = _canonical_hermes_home(target_home or _get_process_hermes_home())
         if target_start_time is _UNSET:
@@ -1659,9 +1629,35 @@ def consume_takeover_marker_for_self() -> bool:
     return _consume_pid_marker_for_self(_get_takeover_marker_path(), ttl_s=_TAKEOVER_MARKER_TTL_S)
 
 
+def _finalize_replaced_sentinel(marker_home: Path, marker_path: Path) -> None:
+    """Stamp ``clean_replace`` when ``--replace`` terminated ``target_pid`` without its Python exit hook."""
+    parsed = _read_live_pid_marker(marker_path, _TAKEOVER_MARKER_TTL_S)
+    if parsed is None or _pid_from_record(parsed[0], "replacer_pid") != os.getpid():
+        return
+    _record, target_pid, target_start_time = parsed
+    if target_pid == os.getpid():
+        return
+    sentinel_path = marker_home / "state" / "gateway.lifecycle.json"
+    sentinel = _read_json_file(sentinel_path)
+    if not isinstance(sentinel, dict) or sentinel.get("phase") != "running" or _pid_from_record(sentinel, "pid") != target_pid:
+        return
+    if _pid_exists(target_pid):
+        live_st = _get_process_start_time(target_pid)
+        if target_start_time is None or live_st is None or live_st == target_start_time:
+            return
+    exited = {"phase": "exited", "pid": target_pid, "exit_code": 0, "exit_reason": "clean_replace",
+              "replaced_by_pid": os.getpid(), "exited_at": _utc_now_iso(),
+              **{k: sentinel[k] for k in ("start_time", "create_time") if sentinel.get(k) is not None}}
+    with contextlib.suppress(OSError):
+        _write_json_file(sentinel_path, exited)
+
+
 def clear_takeover_marker(target_home: Optional[Path] = None) -> None:
-    """Remove the takeover marker unconditionally. Safe to call repeatedly."""
-    _unlink_quietly(_get_takeover_marker_path(target_home))
+    """Finalize replaced lifecycle sentinel if target exited under our takeover, then remove marker."""
+    marker_home = _canonical_hermes_home(target_home or _get_process_hermes_home())
+    marker_path = _get_takeover_marker_path(marker_home)
+    _finalize_replaced_sentinel(marker_home, marker_path)
+    _unlink_quietly(marker_path)
 
 
 def _validated_scoped_lock_gateway_owner(record: dict[str, Any]) -> Optional[tuple[int, int, Path]]:

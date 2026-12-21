@@ -2054,6 +2054,25 @@ def _env_enablement() -> Optional[dict]:
     return {"relay_url": relay, **seed, **home}
 
 
+_PRE_STORAGE_RELAY_UNAVAILABLE_RE = re.compile(
+    r"(?:\brelay error (?:502|503|530)\b|\berror code:\s*(?:502|503|530)\b|\bhttp(?: status)?\s*(?:502|503|530)\b"
+    r"|\bconnection refused\b|\beconnrefused\b|\bfailed to lookup address information\b"
+    r"|\bname or service not known\b|\bnodename nor servname provided\b"
+    r"|\btemporary failure in name resolution\b|\bdns (?:error|lookup failed|resolution failed)\b|\bno such host\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_pre_storage_relay_unavailable(cli_message: str, returncode: int, stdout: str) -> bool:
+    """True when CLI failure proves pre-storage relay/edge unavailability with no stored receipt."""
+    if returncode == 124 or _parse_send_receipt(stdout)[0] is not None:
+        return False
+    lowered = cli_message.lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        return False
+    return bool(_PRE_STORAGE_RELAY_UNAVAILABLE_RE.search(cli_message))
+
+
 async def _standalone_send(
     pconfig, chat_id: str, message: str, *, thread_id: Optional[str] = None,
     media_files: Optional[list[Any]] = None, force_document: bool = False,
@@ -2091,7 +2110,11 @@ async def _standalone_send(
     except OSError as e:
         return send_error(f"Buzz standalone send failed to launch CLI: {_bounded_cli_message(str(e))}")
     if code != 0:
-        return send_error(f"Buzz standalone send failed: {_cli_error_message(err, code)}")
+        detail = _cli_error_message(err, code)
+        return send_error(
+            f"Buzz standalone send failed: {detail}",
+            nothing_sent=_is_pre_storage_relay_unavailable(detail, code, out),
+        )
     event_id, receipt_error = _parse_send_receipt(out)
     if receipt_error:
         return send_error(f"Buzz standalone send failed: {receipt_error}")

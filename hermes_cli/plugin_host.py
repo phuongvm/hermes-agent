@@ -98,6 +98,24 @@ def _hosted_ambient_credentials(home: Path, own: Optional[bool] = None,
         return {name: value for name in sorted(names) if (value := get_secret(name))}
 
 
+def _plugin_host_popen_kwargs(env: dict[str, str], cwd: str, *, creationflags: int = 0) -> dict[str, Any]:
+    """Subprocess kwargs for the plugin host child; detaches console Ctrl+C group on Windows."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": env,
+        "cwd": cwd,
+        "bufsize": 0,
+    }
+    flags = int(creationflags)
+    if os.name == "nt":
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    if flags:
+        kwargs["creationflags"] = flags
+    return kwargs
+
+
 class PluginHost:
     """One host process for one :class:`~hermes_cli.plugins.PluginManager` (one profile home)."""
 
@@ -335,8 +353,7 @@ class PluginHost:
             if (moved := home_moved_refusal(self._home)) is not None:
                 raise PluginHomeMoved(moved)
             self._context_stale = False
-            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    env=env, cwd=str(self._home), bufsize=0)
+            proc = subprocess.Popen(argv, **_plugin_host_popen_kwargs(env, str(self._home)))
             threading.Thread(target=_pump_stderr, args=(proc, self._home.name), daemon=True,
                              name=f"plugin-host-{proc.pid}-stderr").start()
             self._generation += 1

@@ -21,6 +21,7 @@ from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
 from agent.usage_pricing import (
     CanonicalUsage, CostResult, estimate_usage_cost, normalize_usage, positive_finite_usd, with_served_service_tier,
 )
+from hermes_cli.plugin_host_wire import PluginHostUnavailable
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -350,19 +351,37 @@ def retire_moa_facade(agent: Any, old_client: Any, new_client: Any = None, *, mo
     return flush_pending_moa_usage(agent, moa_client=old_client, model=model, retire=True)
 
 
+def _compressor_getattr(compressor: Any, attr: str, default: Any = None) -> Any:
+    try:
+        return getattr(compressor, attr, default)
+    except (LookupError, PluginHostUnavailable) as exc:
+        logger.warning("Context engine %s read skipped after plugin reload/unavailable: %s", attr, exc)
+        return default
+
+
+def _update_compressor_from_response(compressor: Any, usage: dict[str, Any]) -> None:
+    try:
+        compressor.update_from_response(usage)
+    except (LookupError, PluginHostUnavailable) as exc:
+        logger.warning("Context engine update_from_response skipped after plugin reload/unavailable: %s", exc)
+
+
 def unlatch_compressor_on_usage_less_response(compressor: Any, *, accepted: bool = True) -> None:
     """A response without ``usage`` cannot adjudicate a pending compaction verdict; unlatch
     preflight deferral and notify the compressor (accepted output only)."""
     if not accepted or compressor is None:
         return
-    if getattr(compressor, "awaiting_real_usage_after_compression", False):
+    if _compressor_getattr(compressor, "awaiting_real_usage_after_compression", False):
         # No usage -> cannot adjudicate the prior compaction; consume the
         # pending verdict so later readings aren't charged to it and
         # preflight deferral isn't latched indefinitely.
-        compressor.update_from_response({})
-    _note_usage_less = getattr(compressor, "note_usage_less_response", None)
+        _update_compressor_from_response(compressor, {})
+    _note_usage_less = _compressor_getattr(compressor, "note_usage_less_response", None)
     if callable(_note_usage_less):
-        _note_usage_less()
+        try:
+            _note_usage_less()
+        except (LookupError, PluginHostUnavailable) as exc:
+            logger.warning("Context engine note_usage_less_response skipped: %s", exc)
 
 
 def _record_usage_less_response(agent: Any, compressor: Any, api_duration: float, *, accepted: bool) -> None:
@@ -453,9 +472,9 @@ def record_response_usage(
         # Capture the boundary latch before update_from_response() consumes it: only the real
         # prompt count right after a compaction rearms the budget.
         _completed_compaction_pending = bool(
-            getattr(compressor, "_verify_compaction_cleared_threshold", False)
+            _compressor_getattr(compressor, "_verify_compaction_cleared_threshold", False)
         )
-        compressor.update_from_response(usage_dict)
+        _update_compressor_from_response(compressor, usage_dict)
         # Usage-anchored accounting: snapshot exact provider usage against the durable
         # transcript (main-loop ONLY; MoA uses pre-fold aggregator usage). The display meter
         # anchors on the turn's FIRST response: later same-turn responses inflate
@@ -468,7 +487,7 @@ def record_response_usage(
         )
         if _new_anchor is not None:
             set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1)
-        _compression_threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
+        _compression_threshold = int(_compressor_getattr(compressor, "threshold_tokens", 0) or 0)
         if _loop_mod()._should_rearm_compression_budget(
             compression_attempts, completed_compaction_pending=_completed_compaction_pending,
             prompt_tokens=usage_dict["prompt_tokens"], threshold_tokens=_compression_threshold,

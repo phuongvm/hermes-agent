@@ -2868,9 +2868,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         reply_to: Optional[str], metadata: Optional[dict[str, Any]], *, file_name: Optional[str] = None,
     ) -> SendResult:
         """Shared default for send_voice/send_video/send_document/send_image_file. The local path is
-        logged but NEVER echoed into chat (host layout leak); only the caller's ``file_name`` is
-        shown."""
-        logger.warning("[%s] %s fallback: native %s send unavailable for %s", self.name, method, kind, path)
+        logged but NEVER echoed into chat (host layout leak); only the caller's ``file_name`` is shown."""
+        expected_local = getattr(self, "platform", None) == Platform.LOCAL or not getattr(self, "HAS_NATIVE_MEDIA_TRANSPORT", True)
+        (logger.info if expected_local else logger.warning)("[%s] %s fallback: native %s send unavailable for %s", self.name, method, kind, path)
         text = _media_failure_text(kind, file_name)
         return await self.emit_media_warning(chat_id, text, caption=caption, reply_to=reply_to, metadata=metadata,
                                              shown_metadata=metadata)
