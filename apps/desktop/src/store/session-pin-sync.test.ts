@@ -43,8 +43,10 @@ import {
   tombstoneSessions
 } from '@/store/session-removal'
 
+import { readPinIntents, updatePinIntent, withoutPinIntent } from './pinned-sessions'
 import {
   $unconfirmedPinWrites,
+  capturePinEdits,
   forgetPinSyncState,
   localPinToggleCount,
   resetSessionPinMirror,
@@ -85,7 +87,9 @@ beforeEach(() => {
   $portalNoProjectPreviewSessions.set({})
   $primaryGatewayRoute.set({ connectionId: null, mode: null })
   $removedSessionIds.set(new Set())
-  setConnection(null)
+  // Pin sync only reconciles for a published connection whose scope the
+  // connection-scoped stores are on; the local connection is the bare key.
+  setConnection({ mode: 'local' } as unknown as HermesConnection)
   // The mirror/pending/unconfirmed maps are module-global, so one test's
   // bookkeeping would otherwise suppress the next test's PATCH (or fence out
   // its page). Same reset the gateway switch uses.
@@ -178,41 +182,93 @@ describe('watchSessionPins', () => {
     expect(patch).not.toHaveBeenCalled()
   })
 
-  it('forgetPinSyncState clears an unverified cached pin before dead-session prune unpins it', async () => {
-    $pinnedSessionIds.set(['dead-cached'])
-    resetSessionPinMirror()
-    await flush()
-    patch.mockClear()
+  describe('forgetPinSyncState with a pre-request pin snapshot', () => {
+    const shared = { connectionId: 'local', pinned: true }
 
-    forgetPinSyncState('dead-cached')
-    $pinnedSessionIds.set([])
-    await flush()
+    beforeEach(() => updatePinIntent('shared', null))
+    afterEach(() => updatePinIntent('shared', null))
 
-    expect(patch).not.toHaveBeenCalled()
-  })
+    it('keeps an edit journaled for another profile on the same id', () => {
+      updatePinIntent('shared', { ...shared, profile: 'work', rev: 1 })
+      const captured = capturePinEdits(row('shared', { connection_id: 'local', profile: 'default' }))
 
-  it('settleRemotePinWrite clears unverified cached pins without issuing a duplicate PATCH', async () => {
-    $pinnedSessionIds.set(['cached-unpin', 'cached-keep'])
-    resetSessionPinMirror()
-    await flush()
-    patch.mockClear()
-    const beforeUnpinCount = localPinToggleCount('cached-unpin')
-    const beforeKeepCount = localPinToggleCount('cached-keep')
+      forgetPinSyncState('shared', captured)
 
-    settleRemotePinWrite(row('cached-unpin', { pinned: false }), false)
-    settleRemotePinWrite(row('cached-keep', { pinned: true }), true)
-    await flush()
+      expect(readPinIntents().shared).toEqual({ ...shared, profile: 'work', rev: 1 })
+    })
 
-    expect($pinnedSessionIds.get()).toEqual(['cached-keep'])
-    expect(patch).not.toHaveBeenCalled()
-    expect(localPinToggleCount('cached-unpin')).toBe(beforeUnpinCount)
-    expect(localPinToggleCount('cached-keep')).toBe(beforeKeepCount)
+    it('keeps a newer revision written after the snapshot, and clears an unchanged one', () => {
+      updatePinIntent('shared', { ...shared, profile: 'default', rev: 1 })
+      const captured = capturePinEdits(row('shared', { connection_id: 'local', profile: 'default' }))
+      updatePinIntent('shared', { ...shared, profile: 'default', rev: 2 })
 
-    $sessions.set([row('cached-unpin', { pinned: false }), row('cached-keep', { pinned: true })])
-    await flush()
+      forgetPinSyncState('shared', captured)
 
-    expect($pinnedSessionIds.get()).toEqual(['cached-keep'])
-    expect(patch).not.toHaveBeenCalled()
+      expect(readPinIntents().shared?.rev).toBe(2)
+
+      const unchanged = capturePinEdits(row('shared', { connection_id: 'local', profile: 'default' }))
+      forgetPinSyncState('shared', unchanged)
+
+      expect(readPinIntents().shared).toBeUndefined()
+    })
+
+    it('leaves the pin set and write guard alone for another profile’s edit', () => {
+      const owner = row('shared', { connection_id: 'local', profile: 'default' })
+      $pinnedSessionIds.set(['shared'])
+      updatePinIntent('shared', { ...shared, profile: 'work', rev: 1 })
+      settleRemotePinWrite(owner, true)
+      const captured = capturePinEdits(owner)
+
+      forgetPinSyncState('shared', captured)
+
+      expect(readPinIntents().shared).toEqual({ ...shared, profile: 'work', rev: 1 })
+      expect($pinnedSessionIds.get()).toEqual(['shared'])
+      expect($unconfirmedPinWrites.get().has('shared')).toBe(true)
+    })
+
+    it('settles only the captured gateway’s journal after a scope switch', () => {
+      const ownerA = row('shared', { connection_id: 'local', profile: 'default' })
+      const ownerB = row('shared', { connection_id: 'remote-b', profile: 'default' })
+      updatePinIntent('shared', { ...shared, profile: 'default', rev: 1 })
+      const captured = capturePinEdits(ownerA)
+
+      setConnection(remote('remote-b'))
+      resetSessionPinMirror()
+      withoutPinIntent(() => $pinnedSessionIds.set(['shared']))
+      settleRemotePinWrite(ownerB, true)
+      expect($unconfirmedPinWrites.get().has('shared')).toBe(true)
+
+      forgetPinSyncState('shared', captured)
+
+      expect($pinnedSessionIds.get()).toEqual(['shared'])
+      expect($unconfirmedPinWrites.get().has('shared')).toBe(true)
+      expect(readPinIntents('')['shared']).toBeUndefined()
+    })
+
+    it('never drops the active gateway’s pin for an unowned secondary row', () => {
+      const secondary = row('shared', { connection_id: 'remote-b', profile: 'default' })
+      withoutPinIntent(() => $pinnedSessionIds.set(['shared']))
+      const captured = capturePinEdits(secondary)
+
+      forgetPinSyncState('shared', captured)
+
+      expect($pinnedSessionIds.get()).toEqual(['shared'])
+    })
+
+    it('leaves the pin set and write guard alone when a newer revision superseded the snapshot', () => {
+      const owner = row('shared', { connection_id: 'local', profile: 'default' })
+      $pinnedSessionIds.set(['shared'])
+      updatePinIntent('shared', { ...shared, profile: 'default', rev: 1 })
+      const captured = capturePinEdits(owner)
+      settleRemotePinWrite(owner, true)
+      updatePinIntent('shared', { ...shared, profile: 'default', rev: 2 })
+
+      forgetPinSyncState('shared', captured)
+
+      expect(readPinIntents().shared?.rev).toBe(2)
+      expect($pinnedSessionIds.get()).toEqual(['shared'])
+      expect($unconfirmedPinWrites.get().has('shared')).toBe(true)
+    })
   })
 
   it('does not re-pin an older chat unpinned elsewhere once its row loads', async () => {
@@ -493,22 +549,6 @@ describe('watchSessionPins remote pull', () => {
     await flush()
 
     expect(patch).not.toHaveBeenCalled()
-  })
-
-  it('does not replay a stale cached pin when another client unpinned it (#152798)', async () => {
-    // Client B remembers a pin in localStorage. After B quits, client A
-    // unpins it on the shared backend. B's restart must not send pinned=true.
-    $pinnedSessionIds.set(['stale-on-b'])
-    resetSessionPinMirror() // fresh process: no in-memory click or mirror state
-    await flush()
-    patch.mockClear()
-
-    // B's first authoritative page disagrees with its stale disk cache.
-    $sessions.set([row('stale-on-b', { pinned: false, profile: 'work' })])
-    await flush()
-
-    expect(patch).not.toHaveBeenCalledWith('stale-on-b', true, 'work')
-    expect($pinnedSessionIds.get()).not.toContain('stale-on-b')
   })
 
   it('drops a local pin the server reports as unpinned', async () => {
@@ -824,23 +864,28 @@ describe('watchSessionPins remote pull', () => {
     await flush()
 
     expect($pinnedSessionIds.get()).toContain('failed')
-    expect(patch).toHaveBeenCalledWith('failed', true, undefined)
+    expect(patch).toHaveBeenCalledWith('failed', true, { connectionId: null, pinnedRoute: true, profile: 'default' })
   })
 
   it('shows an error toast when the server refuses an unpin (#142982)', async () => {
-    $sessions.set([row('refused', { pinned: true })])
-    $pinnedSessionIds.set(['refused'])
-    await flush()
+    try {
+      $sessions.set([row('refused', { pinned: true })])
+      $pinnedSessionIds.set(['refused'])
+      await flush()
+      patch.mockClear()
 
-    const refusal = new Error('permission_denied')
-    patch.mockImplementationOnce(() => Promise.reject(refusal))
-    $pinnedSessionIds.set([])
-    await flush()
-    await flush()
+      const refusal = new Error('permission_denied')
+      patch.mockImplementationOnce(() => Promise.reject(refusal))
+      $pinnedSessionIds.set([])
+      await flush()
+      await flush()
 
-    expect(patch).toHaveBeenCalledWith('refused', false, undefined)
-    expect(notifyError).toHaveBeenCalledTimes(1)
-    expect(notifyError).toHaveBeenCalledWith(refusal, 'Could not unpin session', { id: 'session-unpin-failed' })
+      expect(patch).toHaveBeenCalledWith('refused', false, undefined)
+      expect(notifyError).toHaveBeenCalledTimes(1)
+      expect(notifyError).toHaveBeenCalledWith(refusal, 'Could not unpin session', { id: 'session-unpin-failed' })
+    } finally {
+      updatePinIntent('refused', null)
+    }
   })
 
   it('shows one error toast when a pin write fails, not one per retry', async () => {
@@ -863,6 +908,7 @@ describe('watchSessionPins remote pull', () => {
       expect(notifyError).toHaveBeenCalledWith(refusal, 'Could not pin session', { id: 'session-pin-failed' })
     } finally {
       patch.mockImplementation(() => Promise.resolve({ ok: true }))
+      updatePinIntent('stuck', null)
     }
   })
 

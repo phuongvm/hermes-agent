@@ -61,6 +61,7 @@ def _record_task_start_identity_event(agent: Any, effective_task_id: str) -> Non
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
+    _adopted_turn: list[dict] | None = None
     _turn_origin: str | None = None  # Review forks set this before starting their turn.
 
     def run_conversation(
@@ -139,7 +140,7 @@ class TurnFacadeMixin:
             )
             if admission.early_result is not None:
                 carry_unadmitted_user_message(
-                    admission.early_result, user_message, persist_user_message,
+                    admission.early_result, None if admission.input_already_stored else user_message, persist_user_message,
                     timestamp=persist_user_timestamp, display_kind=persist_user_display_kind,
                     display_metadata=persist_user_display_metadata, platform_id=persist_user_platform_id,
                 )

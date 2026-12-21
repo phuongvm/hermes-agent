@@ -541,7 +541,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         for profile_name, profile_home in profile_homes:
             try:
                 from tools.mcp.manager import discover_mcp_tools
-                async with _async_profile_runtime_scope(Path(profile_home)):
+                async with _async_profile_runtime_scope(Path(profile_home)):  # off-loop; leaves it prepared (#152902)
                     with suppress_interactive_oauth():
                         await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
             except Exception:
