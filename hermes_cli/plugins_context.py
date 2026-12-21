@@ -795,10 +795,32 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
             if isinstance(mod, types.ModuleType):
                 owner_mod = mod
 
-        self._manager._platform_handler_factories.setdefault(key, []).append((factory, self.manifest.name))
+        factory_tuple = (factory, self.manifest.name)
+        self._manager._platform_handler_factories.setdefault(key, []).append(factory_tuple)
         entries = getattr(self._manager, "_platform_handler_factory_entries", None)
+        entry_tuple = (factory, self.manifest.name, owner_mod)
         if isinstance(entries, dict):
-            entries.setdefault(key, []).append((factory, self.manifest.name, owner_mod))
+            entries.setdefault(key, []).append(entry_tuple)
+
+        def _release_platform_handler() -> None:
+            factories_list = self._manager._platform_handler_factories.get(key)
+            if factories_list is not None:
+                self._manager._remove_identity(factories_list, factory_tuple)
+                if not factories_list:
+                    self._manager._platform_handler_factories.pop(key, None)
+            entries_map = getattr(self._manager, "_platform_handler_factory_entries", None)
+            if isinstance(entries_map, dict):
+                entry_list = entries_map.get(key)
+                if entry_list is not None:
+                    self._manager._remove_identity(entry_list, entry_tuple)
+                    if not entry_list:
+                        entries_map.pop(key, None)
+            if not getattr(self._manager, "_in_discovery_sweep", False):
+                publish_fn = getattr(self._manager, "_publish_platform_factories", None)
+                if callable(publish_fn):
+                    publish_fn()
+
+        self._track("platform_handler", key, _release_platform_handler)
         if not getattr(self._manager, "_in_discovery_sweep", False):
             publish = getattr(self._manager, "_publish_platform_factories", None)
             if callable(publish):

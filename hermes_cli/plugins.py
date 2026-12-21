@@ -574,6 +574,148 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         if reloaded_keys:
             self._notify_plugins_reloaded(reloaded_keys)
 
+    @staticmethod
+    def _matches_plugin_target(key: str, manifest: Optional[PluginManifest], target: str) -> bool:
+        """True when *target* names *key*, its leaf, *manifest.name*, or *manifest.path*'s basename."""
+        names = {key, key.rsplit("/", 1)[-1]}
+        if manifest is not None:
+            if manifest.name:
+                names.add(manifest.name)
+            if manifest.path:
+                names.add(Path(manifest.path).name)
+        return target in names
+
+    def _resolve_reload_targets(
+        self, name: str, winners: Mapping[str, PluginManifest],
+    ) -> tuple[set[str], bool]:
+        """Resolve canonical keys matching *name* across loaded plugins, ledger, and *winners*, plus
+        whether any other currently loaded plugin declares ``requires_plugins`` referencing them."""
+        target_keys = {
+            k for k, loaded in self._plugins.items()
+            if self._matches_plugin_target(k, loaded.manifest, name)
+        }
+        target_keys.update(
+            k for k in self._ownership_ledger
+            if k == name or k.rsplit("/", 1)[-1] == name
+        )
+        target_keys.update(
+            k for k, m in winners.items()
+            if self._matches_plugin_target(k, m, name)
+        )
+        target_ids = {name}
+        for key in target_keys:
+            target_ids.add(key)
+            target_ids.add(key.rsplit("/", 1)[-1])
+            if key in self._plugins and self._plugins[key].manifest.name:
+                target_ids.add(self._plugins[key].manifest.name)
+            if key in winners and winners[key].name:
+                target_ids.add(winners[key].name)
+        for key, loaded in self._plugins.items():
+            if key in target_keys or not loaded.enabled or loaded.error:
+                continue
+            for dep in loaded.manifest.requires_plugins or ():
+                dep_id = dep.get("id") if isinstance(dep, Mapping) else (dep if isinstance(dep, str) else None)
+                if dep_id and dep_id in target_ids:
+                    return target_keys, True
+        return target_keys, False
+
+    def _reload_target_keys_scoped(
+        self,
+        target_keys: set[str],
+        winners: Mapping[str, PluginManifest],
+        disabled: set[str],
+        enabled: Optional[set[str]],
+        *,
+        had_secret_source: bool,
+        touched_provider: bool,
+    ) -> None:
+        prev_in_sweep = self._in_discovery_sweep
+        self._in_discovery_sweep = True
+        try:
+            for key in sorted(target_keys):
+                self._unload_scoped(key)
+            winner_keys = frozenset(winners)
+            to_load = {
+                k: winners[k]
+                for k in sorted(target_keys)
+                if k in winners and self._gate_manifest(winners[k], disabled, enabled, winner_keys)
+            }
+            for lookup_key in resolve_plugin_load_order(to_load):
+                manifest = to_load[lookup_key]
+                self._warn_python_dependencies(manifest)
+                self._validate_plugin_config_schema(manifest)
+                self._load_plugin(manifest)
+            has_secret_source = any(
+                r.kind == "secret_source" and r.active
+                for k in target_keys for r in self._ownership_ledger.get(k, ())
+            )
+            if (had_secret_source or has_secret_source) and self._refresh_secret_sources_after_discovery():
+                self._reconcile_dashboard_auth_after_secret_refresh()
+            if touched_provider and (providers := sys.modules.get("providers")) is not None:
+                providers.refresh_bound_home()
+        finally:
+            self._in_discovery_sweep = prev_in_sweep
+            if not prev_in_sweep:
+                self._publish_platform_factories()
+
+    def reload_plugin(self, name: str) -> None:
+        """Unload and re-evaluate only the plugin(s) matching *name* when discovery has already run and
+        no other loaded plugin depends on *name*; otherwise delegate to :meth:`discover_and_load`."""
+        from agent.safe_worker_policy import safe_worker_enabled
+
+        if safe_worker_enabled() or plugin_discovery_suppressed():
+            return
+        fallback_force: Optional[bool] = None
+        with self._discovery_lock, _plugin_home_scope(self.owner_home):
+            if env_var_enabled("HERMES_SAFE_MODE"):
+                logger.info("HERMES_SAFE_MODE=1 — plugin reload skipped")
+                self._discovered = True
+                return
+            if not self._discovered:
+                fallback_force = False
+            else:
+                manifests = self._collect_directory_manifests()
+                directory_keys = {manifest_key(m) for m in manifests}
+                manifests.extend(m for m in self._scan_entry_points() if manifest_key(m) not in directory_keys)
+                disabled = _get_disabled_plugins()
+                enabled = _get_enabled_plugins()
+                winners = resolve_manifest_winners(manifests)
+                target_keys, has_reverse_dep = self._resolve_reload_targets(name, winners)
+                if has_reverse_dep:
+                    fallback_force = True
+                else:
+                    loaded_before = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
+                    had_secret_source = any(
+                        r.kind == "secret_source" and r.active
+                        for k in target_keys for r in self._ownership_ledger.get(k, ())
+                    )
+                    touched_provider = (
+                        not target_keys
+                        or any(
+                            self._plugins[k].manifest.kind == "model-provider"
+                            for k in target_keys if k in self._plugins
+                        )
+                        or any(winners[k].kind == "model-provider" for k in target_keys if k in winners)
+                    )
+                    self.tree_signature = plugin_tree_signature()
+                    self._reload_target_keys_scoped(
+                        target_keys, winners, disabled, enabled,
+                        had_secret_source=had_secret_source, touched_provider=touched_provider,
+                    )
+                    loaded_after = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
+                    reloaded_keys = [
+                        k for k, old_mod in loaded_before.items()
+                        if k not in loaded_after or loaded_after[k] is not old_mod or k in target_keys
+                    ]
+                    loaded_before_keys = frozenset(loaded_before)
+                    del loaded_before, loaded_after
+        if fallback_force is not None:
+            self.discover_and_load(force=fallback_force)
+            return
+        self._notify_plugin_loaded(loaded_before_keys)
+        if reloaded_keys:
+            self._notify_plugins_reloaded(reloaded_keys)
+
     def _re_register_config_hooks_after_force(self) -> None:
         """Restore config-owned shell hooks/outbound webhooks after a force clear; each guarded
         independently so one failing does not skip the other."""

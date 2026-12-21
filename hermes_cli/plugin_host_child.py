@@ -249,6 +249,7 @@ class HostRuntime:
     def __init__(self, reader, writer):
         self.refs: dict[int, Any] = {}
         self.owners: dict[int, str] = {}
+        self._gc_owned_refs: set[int] = set()
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self.unload_callbacks: dict[str, list[Callable[[], Any]]] = {}
@@ -264,11 +265,13 @@ class HostRuntime:
                                on_close=lambda _reason: self.stopped.set())
 
     # -- references -----------------------------------------------------------------------------
-    def _remember(self, plugin_key: str, value: Any) -> int:
+    def _remember(self, plugin_key: str, value: Any, *, gc_owned: bool = False) -> int:
         with self._lock:
             ref = next(self._ids)
             self.refs[ref] = value
             self.owners[ref] = plugin_key
+            if gc_owned:
+                self._gc_owned_refs.add(ref)
         return ref
 
     def ref_for(self, plugin_key: str, value: Any, *, allow_objects: bool) -> Optional[dict]:
@@ -283,7 +286,7 @@ class HostRuntime:
             return self._describe_object(plugin_key, value)
         return None
 
-    def _describe_object(self, plugin_key: str, obj: Any) -> dict:
+    def _describe_object(self, plugin_key: str, obj: Any, *, gc_owned: bool = False) -> dict:
         """Method table + attribute plan for a provider object; every method runs here, in the host."""
         methods: dict[str, Any] = {}
         instance = sorted(k for k in vars(obj) if not k.startswith("_")) if hasattr(obj, "__dict__") else []
@@ -302,7 +305,7 @@ class HostRuntime:
                 # Class-level defaults too: an engine that sets ``context_length`` only later in
                 # ``update_model()`` must not read as the base-class default forever in Hermes.
                 live.append(name)
-        return {"__object__": self._remember(plugin_key, obj), "methods": methods, "live": live,
+        return {"__object__": self._remember(plugin_key, obj, gc_owned=gc_owned), "methods": methods, "live": live,
                 "type": type(obj).__name__}
 
     def resolve_from_parent(self, ref: dict) -> Any:
@@ -387,7 +390,7 @@ class HostRuntime:
     def _encode_result(self, plugin_key: str, value: Any) -> Any:
         def refs(obj: Any) -> Optional[dict]:
             if _provider_base(obj) is not None:  # e.g. the engine ``clone_for_agent`` returns
-                return self._describe_object(plugin_key, obj)
+                return self._describe_object(plugin_key, obj, gc_owned=True)
             return self.ref_for(plugin_key, obj, allow_objects=False)
 
         return encode(value, refs)
@@ -677,8 +680,10 @@ class HostRuntime:
         """Drop objects whose Hermes-side proxies were garbage-collected."""
         with self._lock:
             for ref in params.get("refs") or ():
-                self.refs.pop(int(ref), None)
-                self.owners.pop(int(ref), None)
+                ref_id = int(ref)
+                self.refs.pop(ref_id, None)
+                self.owners.pop(ref_id, None)
+                self._gc_owned_refs.discard(ref_id)
 
     def op_config_schema(self, params: dict[str, Any]) -> Any:
         """A memory provider's ``config_schema.py`` ``CONFIG_SCHEMA`` (user code: it runs here)."""
@@ -707,7 +712,8 @@ class HostRuntime:
             except Exception as exc:
                 errors.append(f"{type(exc).__name__}: {exc}")
         with self._lock:
-            for ref in [r for r, owner in self.owners.items() if owner == plugin_key]:
+            for ref in [r for r, owner in self.owners.items()
+                        if owner == plugin_key and r not in self._gc_owned_refs]:
                 self.refs.pop(ref, None)
                 self.owners.pop(ref, None)
         self.loads.pop(plugin_key, None)
@@ -730,6 +736,10 @@ class HostRuntime:
         for plugin_key in list(self.unload_callbacks):
             self.op_unload({"plugin_key": plugin_key})
         self.close_asgi_clients()
+        with self._lock:
+            self.refs.clear()
+            self.owners.clear()
+            self._gc_owned_refs.clear()
         self.stopped.set()
 
 

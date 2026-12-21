@@ -165,3 +165,48 @@ def test_a_gateway_whose_checkout_moved_waits_for_its_restart(tmp_path, monkeypa
     monkeypatch.setattr(skew, "_fingerprint", lambda: "git:main:" + "1" * 40)  # restarted onto it
     gateway._housekeeping_plugin_update_check()
     assert len(checks) == 1
+
+
+def test_a_gateway_with_active_turns_defers_plugin_update_check_until_idle(tmp_path, monkeypatch):
+    """Unattended housekeeping plugin update checks defer while any live agent/cron turn is running,
+    leaving `last-run` unstamped so the next idle tick runs the due check immediately."""
+    from agent.review_idle_queue import QUEUE
+    import gateway.code_skew as skew
+    import gateway.run as gateway
+    import hermes_constants
+    from hermes_cli import plugins_updates
+
+    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: tmp_path)
+    checks = []
+    monkeypatch.setattr(plugins_updates, "run_checks", lambda d, **_k: checks.append(d) or [])
+    monkeypatch.setattr(skew, "_boot_fingerprint", "git:main:" + "1" * 40)
+    monkeypatch.setattr(skew, "_fingerprint", lambda: "git:main:" + "1" * 40)
+
+    started = 0
+    try:
+        QUEUE.note_turn_started()
+        started += 1
+        QUEUE.note_turn_started()
+        started += 1
+        assert QUEUE.has_active_turns() is True
+
+        gateway._housekeeping_plugin_update_check()
+        assert checks == [] and not (tmp_path / "plugin-update-checks" / "last-run").exists()
+
+        # One of two concurrent turns finishes; check must still defer until all turns finish.
+        QUEUE.note_turn_finished()
+        started -= 1
+        assert QUEUE.has_active_turns() is True
+        gateway._housekeeping_plugin_update_check()
+        assert checks == [] and not (tmp_path / "plugin-update-checks" / "last-run").exists()
+
+        QUEUE.note_turn_finished()
+        started -= 1
+        assert QUEUE.has_active_turns() is False
+    finally:
+        while started > 0:
+            QUEUE.note_turn_finished()
+            started -= 1
+
+    gateway._housekeeping_plugin_update_check()
+    assert len(checks) == 1 and (tmp_path / "plugin-update-checks" / "last-run").exists()

@@ -4023,12 +4023,12 @@ def _housekeeping_curator(idle_fence=None) -> None:
 
 
 def _housekeeping_plugin_update_check() -> None:
-    """Plugin update-check cadence (plugins_cadence): due-gated, receipt-surfaced, auto-apply via the
-    manual update pipeline. Skipped (stays due) while the checkout moved under this gateway: an
-    applied update would hot-load new plugin code into the pre-update process (#168534)."""
+    """Plugin update-check cadence (plugins_cadence): skipped (stays due) while code skew is present
+    (#168534) or live agent turns are running so unattended auto-apply never reloads mid-turn."""
+    from agent.review_idle_queue import QUEUE
     from gateway.code_skew import detect_code_skew
     from hermes_cli.plugins_cadence import maybe_run_gateway_check
-    if detect_code_skew() is None:
+    if detect_code_skew() is None and not QUEUE.has_active_turns():
         maybe_run_gateway_check(log=logger)
 
 

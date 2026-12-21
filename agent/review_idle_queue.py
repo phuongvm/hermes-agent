@@ -97,6 +97,11 @@ class ReviewIdleQueue:
                 self._quiet_since = self._now()
         self._wake.set()
 
+    def has_active_turns(self) -> bool:
+        """True while one or more live agent/cron turns are executing in this process."""
+        with self._lock:
+            return self._live_turns > 0
+
     def enqueue(self, agent: Any, session_key: str, kwargs: dict[str, Any],
                 dispatch: Optional[Callable[[], None]] = None) -> None:
         """Add (or replace — newest snapshot wins) a session's pending review, keeping the ORIGINAL

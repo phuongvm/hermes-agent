@@ -291,7 +291,7 @@ def _go_live(name: str) -> tuple[Optional[dict[str, Any]], bool]:
                 or getattr(getattr(manager._plugins.get(owner), "manifest", None), "name", None) == name
                 for owner in manager._portable_mcp_server_plugins.values()
             )
-            manager.discover_and_load(force=True)
+            manager.reload_plugin(name)
             activation = find_activation(activation_summaries(manager), name)
             blocked = None if activation else find_activation(dependency_blocked_summaries(manager), name)
             failed = activation is None and _plugin_load_failed(manager, name)

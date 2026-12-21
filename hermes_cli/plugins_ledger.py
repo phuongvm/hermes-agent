@@ -311,15 +311,39 @@ class PluginLedgerMixin:
         if unload_all:
             self._reset_after_unload_all(registrations)
         else:
+            remove_subs = getattr(self, "_remove_plugin_subscriptions", None)
             for key in target_keys:
                 self._plugins.pop(key, None)
+                if callable(remove_subs) and remove_subs(key):
+                    found = True
+                self._predeclared_modules.pop(key, None)
+                self._predeclared_tools.pop(key, None)
+            if target_keys and not getattr(self, "_in_discovery_sweep", False):
+                publish = getattr(self, "_publish_platform_factories", None)
+                if callable(publish):
+                    publish()
         return found
 
     def _unload_target_keys(self, requested: str) -> set[str]:
-        """Resolve a targeted-unload request to canonical plugin keys (exact key, else by name)."""
+        """Resolve a targeted-unload request to canonical plugin keys (exact key, else by name/leaf/dir)."""
         if requested in self._ownership_ledger or requested in self._plugins:
             return {requested}
-        return {key for key, loaded in self._plugins.items() if loaded.manifest.name == requested}
+        matched = {
+            key for key, loaded in self._plugins.items()
+            if requested in (
+                loaded.manifest.name,
+                key.rsplit("/", 1)[-1],
+                Path(loaded.manifest.path).name if loaded.manifest.path else None,
+            )
+        }
+        if matched:
+            return matched
+        return {
+            entry.owner
+            for entries in getattr(self, "_subscriptions", {}).values()
+            for entry in entries
+            if entry.owner == requested
+        }
 
     def _reset_after_unload_all(self, registrations: list[PluginRegistration]) -> None:
         """Sweep pre-ledger global state and clear every manager-local container."""
@@ -359,6 +383,14 @@ class PluginLedgerMixin:
         ):
             container.clear()
         self._context_engine = None
+        event_lock = getattr(self, "_event_lock", None)
+        subscriptions = getattr(self, "_subscriptions", None)
+        if isinstance(subscriptions, dict):
+            if event_lock is not None:
+                with event_lock:
+                    subscriptions.clear()
+            else:
+                subscriptions.clear()
         with self._hook_timeout_lock:
             self._hook_running_callbacks.clear()
             self._hook_abandoned.clear()
