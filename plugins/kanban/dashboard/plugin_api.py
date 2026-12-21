@@ -46,8 +46,8 @@ log = logging.getLogger(__name__)
 
 _BOARD_WORKSPACE_KIND_TTL_S = 60.0
 _BOARDS_LIST_CACHE_TTL_S = 5.0
-_BOARD_SNAPSHOT_CACHE_TTL_S = 15.0
-_ACTIVE_WORKERS_CACHE_TTL_S = 15.0
+_BOARD_SNAPSHOT_CACHE_TTL_S: Optional[float] = None
+_ACTIVE_WORKERS_CACHE_TTL_S: Optional[float] = None
 _kanban_cache_clock = time.monotonic
 _KANBAN_CACHE_LOCK = threading.Lock()
 _WORKSPACE_KIND_LOCK = threading.Lock()
@@ -158,7 +158,7 @@ def _if_none_match_hit(if_none_match: Optional[str], etag: str) -> bool:
     raw = if_none_match.strip()
     if raw == "*":
         return True
-    norm_target = etag[2:] if etag.startswith("W/") else etag
+    norm_target = etag.removeprefix("W/")
     return any((c[2:].strip() if (c := t.strip()).startswith("W/") else c) == norm_target for t in raw.split(","))
 
 

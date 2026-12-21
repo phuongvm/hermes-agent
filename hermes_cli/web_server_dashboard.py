@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from hermes_cli.config import cfg_get, get_process_hermes_home
+from hermes_cli.swr_cache import SingleflightSWRCache
+from tools.sliced_delegation import offload_plugin_gate
 from utils import env_var_enabled
 
 # Serve assets with explicit MIME types: the host's map (on Windows the
@@ -832,16 +834,53 @@ def _strip_dashboard_manifest(p: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in p.items() if not k.startswith("_")}
 
 
-_PLUGINS_HUB_CACHE_TTL_SECONDS = 5.0
-_plugins_hub_cache: dict[str, dict[str, Any]] = {}
-_plugins_hub_cache_expires_at: dict[str, float] = {}
-_plugins_hub_cache_lock = threading.Lock()
+_PLUGINS_HUB_CACHE_TTL_SECONDS = 15.0
+_PLUGINS_HUB_SWR: SingleflightSWRCache[dict[str, Any]] = SingleflightSWRCache(
+    name="plugins-hub",
+    ttl_s=_PLUGINS_HUB_CACHE_TTL_SECONDS,
+    swr_soft_deadline_s=0.25,
+    max_stale_s=60.0,
+    cold_timeout_s=20.0,
+    max_entries=16,
+    max_workers=2,
+)
+
+
+_HOSTED_PLUGIN_TARGET_CACHE_LOCK = threading.Lock()
+_HOSTED_PLUGIN_TARGET_CACHE: dict[tuple[str, str, int], tuple[Any, dict[str, Any], Optional[bool]]] = {}
+
+
+def _invalidate_hosted_plugin_target_cache() -> None:
+    with _HOSTED_PLUGIN_TARGET_CACHE_LOCK:
+        _HOSTED_PLUGIN_TARGET_CACHE.clear()
 
 
 def _invalidate_plugins_hub_cache() -> None:
-    with _plugins_hub_cache_lock:
-        _plugins_hub_cache.clear()
-        _plugins_hub_cache_expires_at.clear()
+    _PLUGINS_HUB_SWR.invalidate()
+    _invalidate_hosted_plugin_target_cache()
+
+
+def _try_peek_warm_plugins_hub(profile: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Return a defensive copy of the launch profile's fresh plugins-hub snapshot without a thread hop."""
+    from hermes_cli.config import get_hermes_home
+    from hermes_cli.web_server_profiles import _is_current_profile, _prepared_web_scope_for
+    from hermes_constants import get_hermes_home_override, hermes_home_key
+    from tools.sliced_delegation import swr_try_get_fresh
+
+    if _is_current_profile(profile):
+        cache_key = hermes_home_key(get_hermes_home())
+    else:
+        prepared = _prepared_web_scope_for(
+            profile,
+            named=False,
+            ambient_override=get_hermes_home_override(),
+            process_home=get_process_hermes_home(),
+        )
+        if prepared is None or prepared.is_secondary:
+            return None
+        cache_key = prepared.home_key
+    hit, payload = swr_try_get_fresh(_PLUGINS_HUB_SWR, cache_key, ttl_s=_PLUGINS_HUB_CACHE_TTL_SECONDS)
+    return payload if hit else None
 
 
 _plugins_hub_probe_inflight: set = set()
@@ -911,26 +950,10 @@ def _plugin_runtime_status(aliases: set, enabled_set: set, disabled_set: set) ->
     return "disabled" if aliases & disabled_set else "enabled" if aliases & enabled_set else "inactive"
 
 
-def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
-    """Agent discovery + dashboard manifests + provider picker metadata.
-
-    IMPORTANT: powers a dashboard request path, so it must stay read-only and cheap — never
-    execute tool ``check_fn`` probes here (imports, auth/network checks would starve the root
-    event loop). Only cached availability is consumed and the payload is memoized briefly to
-    collapse the dashboard's bursty duplicate fetches.
-    """
+def _build_plugins_hub_payload() -> dict[str, Any]:
     from hermes_cli.web_server_memory import _discover_memory_provider_statuses, _normalize_memory_provider_name
     from hermes_cli.web_server import _get_dashboard_plugins
     from hermes_cli.config import get_hermes_home, load_config
-    from hermes_constants import hermes_home_key
-
-    cache_key = hermes_home_key(get_hermes_home())
-    now = time.monotonic()
-    if not force_refresh:
-        with _plugins_hub_cache_lock:
-            cached = _plugins_hub_cache.get(cache_key)
-            if cached is not None and now < _plugins_hub_cache_expires_at.get(cache_key, 0.0):
-                return cached
 
     started_at = time.monotonic()
     from hermes_cli.plugins_cmd import (
@@ -1005,7 +1028,7 @@ def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
     memory_providers = _discover_memory_provider_statuses()
     try:
         context_engines = [{"name": n, "description": desc} for n, desc in _discover_context_engines()]
-    except Exception:
+    except Exception:  # health: allow BLE001 -- degrade to empty context_options list when context-engine discovery fails
         context_engines = []
 
     payload = {
@@ -1023,10 +1046,28 @@ def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
         _log.info(
             "plugins/hub rebuilt in %.3fs (plugins=%d memory_options=%d)", duration, len(rows), len(memory_providers)
         )
-    with _plugins_hub_cache_lock:
-        _plugins_hub_cache[cache_key] = payload
-        _plugins_hub_cache_expires_at[cache_key] = time.monotonic() + _PLUGINS_HUB_CACHE_TTL_SECONDS
     return payload
+
+
+def _merged_plugins_hub(force_refresh: bool = False) -> dict[str, Any]:
+    """Agent discovery + dashboard manifests + provider picker metadata.
+
+    IMPORTANT: powers a dashboard request path, so it must stay read-only and cheap — never
+    execute tool ``check_fn`` probes here (imports, auth/network checks would starve the root
+    event loop). Only cached availability is consumed and the payload is coalesced through
+    ``SingleflightSWRCache`` to collapse bursty duplicate fetches without thundering-herd rebuilds.
+    """
+    from hermes_cli.config import get_hermes_home
+    from hermes_constants import hermes_home_key
+
+    cache_key = hermes_home_key(get_hermes_home())
+    if force_refresh:
+        _PLUGINS_HUB_SWR.invalidate(cache_key)
+    return _PLUGINS_HUB_SWR.get_or_compute(
+        cache_key,
+        lambda _cancel: _build_plugins_hub_payload(),
+        ttl_s=_PLUGINS_HUB_CACHE_TTL_SECONDS,
+    )
 
 
 def _plugin_api_mount_skip_reason(plugin: dict[str, Any], enabled_set: set, disabled_set: set) -> Optional[str]:
@@ -1211,7 +1252,7 @@ async def _plugin_api_request_refused(name: str) -> bool:
     cached = _try_evaluate_plugin_refused_cached(name)
     if cached is not None:
         return cached
-    return await run_in_threadpool(_evaluate_plugin_refused_sync, name)
+    return await offload_plugin_gate(_evaluate_plugin_refused_sync, name)
 
 
 def _webapp_requires_plugin_ticket(ws: WebSocket) -> bool:
@@ -1412,7 +1453,7 @@ async def _plugin_route_secret_scope(conn: HTTPConnection, profile: Optional[str
     async with async_config_profile_scope(effective_profile):
         # The plugin must not run on a profile that disabled it (#134889), and this router is the
         # launch profile's copy: a secondary profile reaches it only for bundled plugins (PLG-3).
-        if ((ticket_bound or not _is_current_profile(effective_profile)) and await _plugin_api_request_refused(name)) or await run_in_threadpool(in_process_router_refused, name):
+        if ((ticket_bound or not _is_current_profile(effective_profile)) and await _plugin_api_request_refused(name)) or await offload_plugin_gate(in_process_router_refused, name):
             if conn.scope["type"] == "websocket":
                 raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
             raise HTTPException(status_code=404, detail="Plugin not found")
@@ -1436,7 +1477,10 @@ def _mount_hosted_plugin_api(app, plugin: dict, api_file_name: str) -> None:
             # Resolve the plugin again in the REQUESTING profile (the route is mounted once, from the
             # launch profile): gated by its own plugins.enabled, served by its own host. The copy is
             # still the launch profile's (discovery scans only the launch home and the root).
-            target = await run_in_threadpool(_hosted_plugin_for_request, name)
+            t_dep = time.perf_counter()
+            target = await offload_plugin_gate(_hosted_plugin_for_request, name)
+            if isinstance(trace, dict):
+                trace["dep_ms"] = max(0.0, (time.perf_counter() - t_dep) * 1000.0)
             if target is None:
                 return JSONResponse({"detail": f"plugin {name!r} is not enabled in this profile"}, status_code=404)
             host, dashboard_dir, api_file = target
@@ -1444,9 +1488,16 @@ def _mount_hosted_plugin_api(app, plugin: dict, api_file_name: str) -> None:
             body = await request.body()
             from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
             authenticated = admitted_for_sensitive_route(request)
-            return await run_hosted_request(host.home, name, lambda timeout: host.asgi_request(
-                name, dashboard_dir, api_file, request.method, "/" + path, query, headers, body,
-                timeout=timeout, authenticated=authenticated, revision=mounted_api_revision(name)))
+            t_proxy = time.perf_counter()
+            try:
+                return await run_hosted_request(host.home, name, lambda timeout: host.asgi_request(
+                    name, dashboard_dir, api_file, request.method, "/" + path, query, headers, body,
+                    timeout=timeout, authenticated=authenticated, revision=mounted_api_revision(name)))
+            finally:
+                if isinstance(trace, dict):
+                    pw_ms = max(0.0, (time.perf_counter() - t_proxy) * 1000.0)
+                    trace["proxy_wait_ms"] = pw_ms
+                    trace["handler_ms"] = pw_ms
         except HTTPException:
             raise
         except Exception as exc:  # health: allow BLE001 -- log traceback to Hermes logger and answer structured 502
@@ -1466,20 +1517,54 @@ def _hosted_plugin_for_request(name: str) -> Optional[tuple]:
     The plugin list is the launch profile's cached discovery (the copy the route was mounted from),
     rescanned once when it has no user copy of ``name`` or that copy's manifest files changed since
     the scan (installed again or updated); the enable check reads the requesting profile's lists on
-    every request."""
+    every request (memoized for the launch profile while ``config_write_generation()`` and manifest
+    mtime are unchanged)."""
+    from hermes_cli.config_backend import config_write_generation
     from hermes_cli.plugin_isolation import refuse_moved_plugin_dir, requested_plugin_host
     from hermes_cli.plugins_cmd import _get_disabled_set, _get_enabled_set
     from hermes_cli.web_server import _get_dashboard_plugins
+    from hermes_cli.web_server_plugin_profiles import secondary_profile_home
+    from hermes_constants import hermes_home_key
 
     def hosted_copy(plugins: list) -> Optional[dict]:
         return next((p for p in plugins if p.get("name") == name and p.get("_api_file")
                      and p.get("source") == "user"), None)
 
-    with _launch_profile_scope():
-        plugin = hosted_copy(_get_dashboard_plugins())
-        if plugin is None or plugin.get("_stamp") != _dashboard_stamp(Path(plugin["_dir"]).parent):
-            plugin = hosted_copy(_get_dashboard_plugins(force_rescan=True))
-    if plugin is None or _plugin_api_mount_skip_reason(plugin, _get_enabled_set(), _get_disabled_set()):
+    is_launch = secondary_profile_home() is None
+    cache_key = (hermes_home_key(get_process_hermes_home()), name, int(config_write_generation()))
+    plugin: Optional[dict] = None
+    cached_allowed: Optional[bool] = None
+
+    with _HOSTED_PLUGIN_TARGET_CACHE_LOCK:
+        cached = _HOSTED_PLUGIN_TARGET_CACHE.get(cache_key)
+    if cached is not None:
+        cached_stamp, cached_plugin, stored_allowed = cached
+        if _dashboard_stamp(Path(cached_plugin["_dir"]).parent) == cached_stamp:
+            plugin = cached_plugin
+            if is_launch:
+                cached_allowed = stored_allowed
+
+    if plugin is None:
+        with _launch_profile_scope():
+            plugin = hosted_copy(_get_dashboard_plugins())
+            if plugin is None or plugin.get("_stamp") != _dashboard_stamp(Path(plugin["_dir"]).parent):
+                plugin = hosted_copy(_get_dashboard_plugins(force_rescan=True))
+        if plugin is not None:
+            stamp_now = _dashboard_stamp(Path(plugin["_dir"]).parent)
+            launch_allowed = (
+                _plugin_api_mount_skip_reason(plugin, _get_enabled_set(), _get_disabled_set()) is None
+                if is_launch
+                else None
+            )
+            with _HOSTED_PLUGIN_TARGET_CACHE_LOCK:
+                _HOSTED_PLUGIN_TARGET_CACHE[cache_key] = (stamp_now, dict(plugin), launch_allowed)
+            cached_allowed = launch_allowed
+
+    if plugin is None:
+        return None
+    if cached_allowed is None:
+        cached_allowed = _plugin_api_mount_skip_reason(plugin, _get_enabled_set(), _get_disabled_set()) is None
+    if not cached_allowed:
         return None
     # A profile-local copy was read through the process's own home name. Once that name leads elsewhere (the launch
     # profile renamed and its old name reused, or repointed while this lookup read through it), it is another

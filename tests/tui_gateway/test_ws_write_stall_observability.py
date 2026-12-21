@@ -1117,3 +1117,89 @@ def test_loop_lag_ephemeral_unstopped_closed_loop_exits_sampler_and_gcs() -> Non
         timeout=1.5,
         what="sampler thread to exit automatically after unstopped loop close/GC",
     )
+
+
+def test_capture_thread_stack_24_frames_and_splices_hermes_caller_above_deep_transport_frames(
+    tmp_path: Path,
+) -> None:
+    """Task 8.1: _LOOP_STACK_MAX_FRAMES == 24 and _capture_thread_stack surfaces enclosing Hermes caller frames above deep third-party transport stacks without leaking FrameType/EventLoop refs."""
+    assert ws_mod._LOOP_STACK_MAX_FRAMES == 24
+
+    fake_third_party_file = str(tmp_path / "site_packages" / "httpcore" / "_sync" / "connection.py")
+    fake_socket_file = str(tmp_path / "stdlib" / "socket.py")
+    fake_bootstrap_file = str((WORKTREE_ROOT / "hermes_bootstrap.py").resolve())
+
+    ns: dict[str, object] = {}
+    exec(
+        compile(
+            "def fake_getaddrinfo(ready_ev, release_ev):\n"
+            "    ready_ev.set()\n"
+            "    release_ev.wait(timeout=3.0)\n",
+            fake_socket_file,
+            "exec",
+        ),
+        ns,
+    )
+    exec(
+        compile(
+            "def _happy_eyeballs_create_connection(fn, ready_ev, release_ev):\n"
+            "    return fn(ready_ev, release_ev)\n",
+            fake_bootstrap_file,
+            "exec",
+        ),
+        ns,
+    )
+    exec(
+        compile(
+            "def transport_depth(depth, boot_fn, sock_fn, ready_ev, release_ev):\n"
+            "    if depth <= 0:\n"
+            "        return boot_fn(sock_fn, ready_ev, release_ev)\n"
+            "    return transport_depth(depth - 1, boot_fn, sock_fn, ready_ev, release_ev)\n",
+            fake_third_party_file,
+            "exec",
+        ),
+        ns,
+    )
+    transport_depth = ns["transport_depth"]
+    boot_fn = ns["_happy_eyeballs_create_connection"]
+    sock_fn = ns["fake_getaddrinfo"]
+
+    ready_ev = threading.Event()
+    release_ev = threading.Event()
+    sampled_default: list[str | None] = []
+    sampled_narrow: list[str | None] = []
+    loop_ref_holder: list[weakref.ReferenceType[asyncio.AbstractEventLoop]] = []
+
+    def _hermes_repo_caller_above_httpx() -> None:
+        local_loop = asyncio.new_event_loop()
+        loop_ref_holder.append(weakref.ref(local_loop))
+        try:
+            # 12 third-party frames + hermes_bootstrap + socket.getaddrinfo = 14 frames below this caller.
+            transport_depth(11, boot_fn, sock_fn, ready_ev, release_ev)  # type: ignore[operator]
+        finally:
+            local_loop.close()
+            del local_loop
+
+    worker = threading.Thread(target=_hermes_repo_caller_above_httpx, name="test-deep-stack", daemon=True)
+    worker.start()
+    try:
+        assert ready_ev.wait(timeout=2.0)
+        assert worker.ident is not None
+        sampled_default.append(ws_mod._capture_thread_stack(worker.ident))
+        # Also verify >max_frames fallback when max_frames=8 (innermost 8 frames are only socket + hermes_bootstrap + 6 httpcore frames).
+        sampled_narrow.append(ws_mod._capture_thread_stack(worker.ident, max_frames=8))
+    finally:
+        release_ev.set()
+        worker.join(timeout=2.0)
+
+    stack_24 = sampled_default[0] or ""
+    assert "_hermes_repo_caller_above_httpx" in stack_24, f"Missing Hermes caller in 24-frame stack: {stack_24}"
+    assert "hermes_bootstrap.py:" in stack_24 and "fake_getaddrinfo" in stack_24, stack_24
+
+    stack_8 = sampled_narrow[0] or ""
+    assert "_hermes_repo_caller_above_httpx" in stack_8, f"App-frame-aware splice missing in narrow stack: {stack_8}"
+    assert "fake_getaddrinfo" in stack_8, stack_8
+
+    del sampled_default, sampled_narrow
+    gc.collect()
+    assert loop_ref_holder and loop_ref_holder[0]() is None, "_capture_thread_stack leaked strong frame/loop ref"

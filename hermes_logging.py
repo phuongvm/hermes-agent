@@ -160,6 +160,7 @@ def _safe_stderr():  # type: ignore[return]
         wrapped = io.TextIOWrapper(stream.buffer, encoding="utf-8", errors="replace", line_buffering=True)
         # Prevent the wrapper from closing the underlying buffer when garbage-collected.
         wrapped.close = lambda: None  # type: ignore[assignment]
+        wrapped._hermes_safe_stderr = True  # type: ignore[attr-defined]
         return wrapped
     except Exception:
         return stream  # best-effort: no buffer / wrapping failed -> original stream
@@ -183,10 +184,25 @@ class _RedactingStdio:
 
 def redact_detached_stdio() -> None:
     """Route a detached process's stdout/stderr through secret redaction (idempotent)."""
+    replaced: list[tuple[object, _RedactingStdio]] = []
     for name in ("stdout", "stderr"):
         stream = getattr(sys, name)
         if stream is not None and not isinstance(stream, _RedactingStdio):
-            setattr(sys, name, _RedactingStdio(stream))
+            wrapped = _RedactingStdio(stream)
+            setattr(sys, name, wrapped)
+            replaced.append((stream, wrapped))
+    if replaced:
+        with _queue_state_lock:
+            candidates = [*logging.getLogger().handlers, *_queued_file_handlers]
+        for h in candidates:
+            if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
+                for raw_s, red_s in replaced:
+                    if getattr(h, "stream", None) is raw_s:
+                        h.setStream(red_s)
+    with _queue_state_lock:
+        queue_active = _log_queue is not None or _queue_listener is not None
+    if queue_active:
+        offload_stdio_handlers_to_queue()
 
 
 def _is_windows_concurrent_log_lock_timeout(exc: BaseException | None) -> bool:
@@ -468,6 +484,9 @@ def setup_logging(
             _WINDOWS_CLH_FALLBACK_REASON or "portalocker probe failed",
         )
 
+    if mode in ("gateway", "gui") or isinstance(sys.stderr, _RedactingStdio) or isinstance(sys.stdout, _RedactingStdio):
+        offload_stdio_handlers_to_queue()
+
     if _logging_initialized and not force:
         return log_dir
 
@@ -485,13 +504,17 @@ def setup_verbose_logging() -> None:
 
     root = logging.getLogger()
 
-    if any(getattr(h, "_hermes_verbose", False) for h in root.handlers):
+    if any(getattr(h, "_hermes_verbose", False) for h in [*root.handlers, *_queued_file_handlers]):
         return
     handler = logging.StreamHandler(_safe_stderr())
     handler.setLevel(logging.DEBUG)
     handler.setFormatter(RedactingFormatter(_LOG_FORMAT_VERBOSE, datefmt="%H:%M:%S"))
     handler._hermes_verbose = True  # type: ignore[attr-defined]
     root.addHandler(handler)
+    with _queue_state_lock:
+        queue_active = _log_queue is not None or _queue_listener is not None
+    if queue_active or isinstance(sys.stderr, _RedactingStdio) or isinstance(sys.stdout, _RedactingStdio):
+        offload_stdio_handlers_to_queue()
 
     if root.level > logging.DEBUG:
         root.setLevel(logging.DEBUG)
@@ -989,6 +1012,53 @@ def _register_queued_handler(handler: logging.Handler) -> None:
             _queue_atexit_registered = True
 
 
+def _is_stdio_stream_handler(handler: logging.Handler) -> bool:
+    if not isinstance(handler, logging.StreamHandler):
+        return False
+    if isinstance(handler, (logging.FileHandler, QueueHandler)) or getattr(handler, "_hermes_queue", False):
+        return False
+    if getattr(handler, "_hermes_verbose", False) or getattr(handler, "_hermes_queued_stdio", False):
+        return True
+    stream = getattr(handler, "stream", None)
+    if stream is None:
+        return False
+    if isinstance(stream, _RedactingStdio) or getattr(stream, "_hermes_safe_stderr", False):
+        return True
+    known_stdio = {s for s in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__) if s is not None}
+    for s in list(known_stdio):
+        raw = getattr(s, "_stream", None)
+        if raw is not None:
+            known_stdio.add(raw)
+    return stream in known_stdio
+
+
+def offload_stdio_handlers_to_queue() -> int:
+    """Move console/detached-stdio ``StreamHandler`` instances off root onto ``QueueListener``."""
+    global _log_queue, _queue_atexit_registered
+    with _queue_state_lock:
+        root = logging.getLogger()
+        targets = [h for h in list(root.handlers) if _is_stdio_stream_handler(h)]
+        if not targets:
+            return 0
+        if _log_queue is None:
+            _log_queue = _BoundedLogQueue(maxsize=_LOG_QUEUE_MAXSIZE)
+            qh = _NonFormattingQueueHandler(_log_queue)
+            qh._hermes_queue = True  # type: ignore[attr-defined]
+            root.addHandler(qh)
+        moved = 0
+        for h in targets:
+            root.removeHandler(h)
+            h._hermes_queued_stdio = True  # type: ignore[attr-defined]
+            if h not in _queued_file_handlers:
+                _queued_file_handlers.append(h)
+            moved += 1
+        _start_queue_listener_locked()
+        if not _queue_atexit_registered:
+            atexit.register(_stop_queue_listener)
+            _queue_atexit_registered = True
+        return moved
+
+
 def flush_log_queue() -> None:
     """Block until all queued records have been written, then resume.
 
@@ -1107,7 +1177,10 @@ def _reset_queued_handlers() -> None:
             if getattr(h, "_hermes_queue", False):
                 root.removeHandler(h)
         for h in _queued_file_handlers:
-            _quietly(h.close)
+            if getattr(h, "_hermes_queued_stdio", False):
+                _quietly(h.flush)
+            else:
+                _quietly(h.close)
         _queued_file_handlers.clear()
         _log_queue = None
 

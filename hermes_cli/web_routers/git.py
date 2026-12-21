@@ -77,17 +77,22 @@ def _git_path(path: str) -> str:
 
 _POLL_MAX_STALE_S = 30.0
 _POLL_WAIT_MAX_WORKERS = 8
+_PR_POLL_MAX_STALE_S = 60.0
+_PR_POLL_WAIT_MAX_WORKERS = 4
+_PERF_COUNTER = time.perf_counter
 _poll_executor_lock = threading.Lock()
 _poll_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_pr_poll_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
 
 def _shutdown_poll_executor() -> None:
-    global _poll_executor
+    global _poll_executor, _pr_poll_executor
     with _poll_executor_lock:
-        ex = _poll_executor
-        _poll_executor = None
-    if ex is not None:
-        ex.shutdown(wait=False, cancel_futures=True)
+        ex, _poll_executor = _poll_executor, None
+        pr_ex, _pr_poll_executor = _pr_poll_executor, None
+    for pool in (ex, pr_ex):
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 atexit.register(_shutdown_poll_executor)
@@ -104,15 +109,45 @@ def _get_poll_executor() -> concurrent.futures.ThreadPoolExecutor:
         return _poll_executor
 
 
-async def _offload_poll(fn, *args):
-    """Run read-only SWR poll waiters on a dedicated bounded pool so blocked polls never starve mutations."""
+def _get_pr_poll_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _pr_poll_executor
+    with _poll_executor_lock:
+        if _pr_poll_executor is None or getattr(_pr_poll_executor, "_shutdown", False):
+            _pr_poll_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_PR_POLL_WAIT_MAX_WORKERS,
+                thread_name_prefix="hermes-git-pr-poll",
+            )
+        return _pr_poll_executor
+
+
+async def _offload_on_git_executor(
+    executor: concurrent.futures.ThreadPoolExecutor, pool_name: str, fn, *args
+):
+    from tools.sliced_delegation import record_pool_queue_wait
+
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
+    t_submit = _PERF_COUNTER()
+
+    def _run():
+        record_pool_queue_wait(pool_name, (_PERF_COUNTER() - t_submit) * 1000.0)
+        return fn(*args)
+
     try:
-        return await loop.run_in_executor(_get_poll_executor(), lambda: ctx.run(fn, *args))
+        return await loop.run_in_executor(executor, ctx.run, _run)
     except (ConfigBackendUnavailable, _web_git.WorktreeLowDisk, RuntimeError) as exc:
         _raise_git_http_error(exc)
         raise
+
+
+async def _offload_poll(fn, *args):
+    """Run read-only local SWR poll waiters on a dedicated bounded pool so blocked polls never starve mutations."""
+    return await _offload_on_git_executor(_get_poll_executor(), "git-poll", fn, *args)
+
+
+async def _offload_pr_poll(fn, *args):
+    """Run external GitHub PR-list SWR poll waiters on a dedicated pool isolated from local git status/worktrees."""
+    return await _offload_on_git_executor(_get_pr_poll_executor(), "git-pr-poll", fn, *args)
 
 
 _poll_epoch = object()
@@ -120,21 +155,29 @@ _poll_cache = SingleflightSWRCache(
     name="git-polls", ttl_s=4, swr_soft_deadline_s=2, max_stale_s=_POLL_MAX_STALE_S,
     cold_timeout_s=60, max_entries=64, max_workers=4, clock=lambda: time.monotonic(),
 )
+_pr_poll_cache = SingleflightSWRCache(
+    name="git-pr-polls", ttl_s=15, swr_soft_deadline_s=2, max_stale_s=_PR_POLL_MAX_STALE_S,
+    cold_timeout_s=45, max_entries=64, max_workers=4, clock=lambda: time.monotonic(),
+)
 
 
 # Coalesce identical per-loop/key poll waiters onto one poll-executor slot, while
 # re-checking snapshot age per caller so late callers past max_stale_s await fresh data.
 _poll_waiters: dict[tuple, asyncio.Task] = {}
+_pr_poll_waiters: dict[tuple, asyncio.Task] = {}
 
 
 def _prepare_poll(fn, path: str, *query):
     # Path resolution is itself blocking and must still run on every hit.
     cwd = _git_path(path)
-    if query:
+    is_pr_query = bool(query)
+    if is_pr_query:
         query = _web_git.pr_list_query(*query)
         snapshot = (os.path.normcase(cwd), *map(tuple, query))
+        cache = _pr_poll_cache
     else:
         snapshot = _web_git.checkout_key(cwd)
+        cache = _poll_cache
     key = (_poll_epoch, hermes_home_key(), fn, snapshot)
 
     def compute(_cancel):
@@ -145,33 +188,39 @@ def _prepare_poll(fn, path: str, *query):
             raise HTTPException(503, f"Hermes could not read its settings: {exc}") from None
 
     return key, partial(
-        _poll_cache.get_or_compute_with_ts, key, compute, ttl_s=15 if query else None,
+        cache.get_or_compute_with_ts, key, compute, ttl_s=15 if is_pr_query else None,
         cold_timeout_error=lambda: HTTPException(504, "Git poll timed out"),
     )
 
 
-async def _poll(fn, path: str, *query):
-    key, read = await _offload_poll(_prepare_poll, fn, path, *query)
+async def _run_coalesced_poll(offload_fn, waiters_map: dict[tuple, asyncio.Task], max_stale_s: float, fn, path: str, *query):
+    key, read = await offload_fn(_prepare_poll, fn, path, *query)
     slot = (asyncio.get_running_loop(), key)
     for attempt in range(2):
-        task = None if attempt > 0 else _poll_waiters.get(slot)
+        task = None if attempt > 0 else waiters_map.get(slot)
         if task is None or task.done():
-            task = asyncio.create_task(_offload_poll(read))
-            _poll_waiters[slot] = task
+            task = asyncio.create_task(offload_fn(read))
+            waiters_map[slot] = task
 
             def finished(done, slot=slot):
-                if _poll_waiters.get(slot) is done:
-                    del _poll_waiters[slot]
+                if waiters_map.get(slot) is done:
+                    del waiters_map[slot]
                 if not done.cancelled():
                     done.exception()  # observe failures even if every caller disconnected
 
             task.add_done_callback(finished)
         payload, snap_ts = await asyncio.shield(task)
-        if attempt > 0 or (time.monotonic() - snap_ts) <= _POLL_MAX_STALE_S:
+        if attempt > 0 or (time.monotonic() - snap_ts) <= max_stale_s:
             return copy.deepcopy(payload)
-        if _poll_waiters.get(slot) is task:
-            del _poll_waiters[slot]
+        if waiters_map.get(slot) is task:
+            del waiters_map[slot]
     return copy.deepcopy(payload)
+
+
+async def _poll(fn, path: str, *query):
+    if query:
+        return await _run_coalesced_poll(_offload_pr_poll, _pr_poll_waiters, _PR_POLL_MAX_STALE_S, fn, path, *query)
+    return await _run_coalesced_poll(_offload_poll, _poll_waiters, _POLL_MAX_STALE_S, fn, path)
 
 
 @router.get("/api/git/status")

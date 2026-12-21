@@ -21,23 +21,36 @@ are; each side's close reaches the other, and removing the connection closes it.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import concurrent.futures
 import contextlib
 import http.cookiejar
 import logging
+import os
 import threading
+import time
 import urllib.parse
 import weakref
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, WebSocket
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import AnyHttpUrl
 from starlette.background import BackgroundTask
 
 from hermes_cli import webapp_relay_target as reach
 from hermes_cli.gateway_connections_ssh_transport import WINDOWS_MUX_REQUIRED
+from hermes_cli.swr_cache import SingleflightSWRCache
 from hermes_cli.web_server_session_relay import _reason_text
+from tools.sliced_delegation import (
+    RELAY_HOP_ORIGIN_HEADER,
+    RELAY_INSTANCE_NONCE,
+    RELAY_SELF_HEADER,
+    mark_api_self_relay,
+    record_route_cache_status,
+    swr_try_get_fresh,
+)
 
 _log = logging.getLogger(__name__)
 router = APIRouter()
@@ -50,7 +63,8 @@ _HOP_BY_HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "prox
 #: provenance. The saved connection's credential replaces them.
 _DROP_REQUEST = _HOP_BY_HOP | frozenset({
     _TRANSFER_PIN, "host", "cookie", "authorization", "origin", "referer", "x-hermes-session-token", "forwarded",
-    "x-real-ip", "x-hermes-gateway-ticket", "x-hermes-window-ticket", "x-hermes-background"})
+    "x-real-ip", "x-hermes-gateway-ticket", "x-hermes-window-ticket", "x-hermes-background",
+    RELAY_HOP_ORIGIN_HEADER, RELAY_SELF_HEADER})
 #: Response headers that cross back from the gateway: what describes the body. Anything else would
 #: let the gateway act on this one's origin (cookies, CORS, HSTS, service workers, site-data
 #: clearing, refreshes, its own content policy, or caching that outlives the grant).
@@ -71,6 +85,72 @@ _DOT_DOT = frozenset({"..", ".%2e", "%2e.", "%2e%2e"})
 #: Credentials the browser may put on a relayed socket's query: this gateway's ticket, and any the
 #: page carried for a direct dial. The other gateway's credential is minted here instead.
 _CREDENTIAL_QUERY = frozenset({"relay_ticket", "ticket", "token"})
+
+_RELAY_PROFILES_TTL_S = 15.0
+_RELAY_PROFILES_BACKOFF_TTL_S = 15.0
+_RELAY_PROFILES_READ_TIMEOUT_S = 8.0
+_RELAY_PROFILES_TEST_TTL_S: Optional[float] = None
+_RELAY_PROFILES_SWR: SingleflightSWRCache[dict[str, Any]] = SingleflightSWRCache(
+    name="relay-profiles",
+    ttl_s=_RELAY_PROFILES_TTL_S,
+    swr_soft_deadline_s=1.5,
+    max_stale_s=60.0,
+    cold_timeout_s=9.0,
+    max_entries=64,
+    max_workers=2,
+)
+_RELAY_PROFILES_BACKOFF_LOCK = threading.Lock()
+_RELAY_PROFILES_BACKOFF: dict[tuple[str, str], tuple[float, int, bytes, dict[str, str]]] = {}
+_relay_profiles_wait_lock = threading.Lock()
+_relay_profiles_wait_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
+
+def _shutdown_relay_profiles_wait_pool() -> None:
+    global _relay_profiles_wait_pool
+    with _relay_profiles_wait_lock:
+        pool, _relay_profiles_wait_pool = _relay_profiles_wait_pool, None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+atexit.register(_shutdown_relay_profiles_wait_pool)
+
+
+def _get_relay_profiles_wait_pool() -> concurrent.futures.ThreadPoolExecutor:
+    global _relay_profiles_wait_pool
+    with _relay_profiles_wait_lock:
+        if _relay_profiles_wait_pool is None or getattr(_relay_profiles_wait_pool, "_shutdown", False):
+            _relay_profiles_wait_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=8,
+                thread_name_prefix="hermes-relay-profiles-wait",
+            )
+        return _relay_profiles_wait_pool
+
+
+def _effective_relay_profiles_ttl_s() -> float:
+    if _RELAY_PROFILES_TEST_TTL_S is not None:
+        return float(_RELAY_PROFILES_TEST_TTL_S)
+    return 0.0 if os.environ.get("PYTEST_CURRENT_TEST") is not None else _RELAY_PROFILES_TTL_S
+
+
+def _relay_profiles_timeout() -> httpx.Timeout:
+    return httpx.Timeout(connect=5.0, read=float(_RELAY_PROFILES_READ_TIMEOUT_S), write=10.0, pool=5.0)
+
+
+def invalidate_relay_profiles_cache(connection_id: Optional[str] = None) -> None:
+    with _RELAY_PROFILES_BACKOFF_LOCK:
+        if connection_id is None:
+            _RELAY_PROFILES_BACKOFF.clear()
+        else:
+            for k in [key for key in _RELAY_PROFILES_BACKOFF if key[0] == connection_id]:
+                _RELAY_PROFILES_BACKOFF.pop(k, None)
+    if connection_id is None:
+        _RELAY_PROFILES_SWR.invalidate()
+        return
+    with _RELAY_PROFILES_SWR._table_lock:
+        matching_keys = [k for k in _RELAY_PROFILES_SWR._entries if isinstance(k, tuple) and k[:1] == (connection_id,)]
+    for key in matching_keys:
+        _RELAY_PROFILES_SWR.invalidate(key)
 
 
 # ---- Shared client ----------------------------------------------------------------------------
@@ -203,7 +283,7 @@ def _transfer_base(value: str) -> str:
 
 
 async def _send(request: Request, row: reach.Target, method: str, target: str, headers: dict[str, str],
-                has_body: bool) -> tuple[reach.Target, httpx.Response]:
+                has_body: bool, *, timeout: Optional[httpx.Timeout] = None) -> tuple[reach.Target, httpx.Response]:
     """Send the request to *row*; a sign-in the remote answers 401 to earns one forced refresh and
     one resend (Desktop's ``oauth-rest-request.ts`` rule), when the request has no body to replay."""
     client = relay_client(request.app.state)
@@ -218,9 +298,15 @@ async def _send(request: Request, row: reach.Target, method: str, target: str, h
             if len(pins) != 1 or _transfer_base(pins[0]) != checked:
                 raise _TransferTargetChanged
             base = checked.rstrip("/")
+        out_headers = {**headers, **to.headers, RELAY_HOP_ORIGIN_HEADER: RELAY_INSTANCE_NONCE}
+        req_kwargs: dict[str, Any] = {
+            "headers": out_headers,
+            "content": request.stream() if has_body else None,
+        }
+        if timeout is not None:
+            req_kwargs["timeout"] = timeout
         try:
-            upstream = client.build_request(method, f"{base}{target}", headers={**headers, **to.headers},
-                                            content=request.stream() if has_body else None)
+            upstream = client.build_request(method, f"{base}{target}", **req_kwargs)
         except (httpx.InvalidURL, ValueError) as exc:
             if pins:
                 raise _TransferTargetChanged from exc
@@ -258,12 +344,191 @@ def _refusal(error: str, connection_id: str, detail: str, status: int, **extra: 
                         status_code=status, headers={RELAY_REFUSAL_HEADER: error})
 
 
+def _record_profiles_backoff(backoff_key: tuple[str, str], status: int, body: bytes, hdrs: dict[str, str], ttl: float) -> None:
+    if ttl <= 0.0 or status not in (409, 502, 503, 504):
+        return
+    with _RELAY_PROFILES_BACKOFF_LOCK:
+        _RELAY_PROFILES_BACKOFF[backoff_key] = (_RELAY_PROFILES_SWR._clock() + ttl, status, body, dict(hdrs))
+
+
+def _refusal_outcome(
+    backoff_key: tuple[str, str], ttl: float, resp: JSONResponse
+) -> dict[str, Any]:
+    hdrs = dict(resp.headers)
+    body = bytes(resp.body)
+    _record_profiles_backoff(backoff_key, resp.status_code, body, hdrs, ttl)
+    return {"ok": False, "status": resp.status_code, "body": body, "headers": hdrs, "self_relay": False}
+
+
+async def _fetch_peer_profiles_once(
+    request: Request,
+    connection_id: str,
+    target: str,
+    headers: dict[str, str],
+    actor: str,
+    is_bg: bool,
+    backoff_key: tuple[str, str],
+    ttl: float,
+) -> dict[str, Any]:
+    from hermes_cli.dashboard_auth.prefix import prefix_from_request
+
+    try:
+        row = await _resolve(request.app.state, connection_id, background=is_bg, actor_token=actor)
+    except reach.Asleep:
+        return _refusal_outcome(backoff_key, ttl, _refusal("machine_asleep", connection_id, "Open this machine to wake it.", 409))
+    except reach.SignInRequired as exc:
+        return _refusal_outcome(backoff_key, ttl, _refusal("cloud_signin_required", connection_id, _SIGN_IN_DETAIL, 409, reason=exc.reason))
+    except reach.Unreachable as exc:
+        return _refusal_outcome(backoff_key, ttl, _refusal("relay_reconnect", connection_id, _reconnect_detail(exc), 409))
+    if row is None:
+        raise HTTPException(404, "No such connection")
+    read_budget = float(_RELAY_PROFILES_READ_TIMEOUT_S)
+    response: Optional[httpx.Response] = None
+    try:
+        async def _send_and_buffer() -> tuple[reach.Target, httpx.Response, bytes]:
+            nonlocal response
+            sent_row, resp = await _send(
+                request, row, "GET", target, headers, False, timeout=_relay_profiles_timeout()
+            )
+            response = resp
+            if resp.status_code == 401:
+                return sent_row, resp, b""
+            data = await resp.aread()
+            return sent_row, resp, data
+
+        try:
+            row, response, body = await asyncio.wait_for(_send_and_buffer(), timeout=read_budget)
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout(f"Relay /api/profiles timed out after {read_budget}s") from exc
+    except _TransferTargetChanged:
+        return _refusal_outcome(backoff_key, ttl, _refusal("transfer_target_changed", connection_id, "Transfer gateway changed.", 409))
+    except reach.SignInRequired as exc:
+        return _refusal_outcome(backoff_key, ttl, _refusal("cloud_signin_required", connection_id, _SIGN_IN_DETAIL, 409, reason=exc.reason))
+    except reach.Unreachable as exc:
+        return _refusal_outcome(backoff_key, ttl, _refusal("relay_reconnect", connection_id, _reconnect_detail(exc), 409))
+    except httpx.HTTPError as exc:
+        if response is not None:
+            await response.aclose()
+        _log.info("Gateway relay to %s failed: %s", row.base_url, exc)
+        return _refusal_outcome(backoff_key, ttl, _refusal("relay_unreachable", connection_id, f"{row.label} is not reachable from this gateway.", 502))
+
+    assert response is not None
+    self_relay = response.headers.get(RELAY_SELF_HEADER) == "1"
+    try:
+        if response.status_code == 401:
+            return _refusal_outcome(
+                backoff_key,
+                ttl,
+                _refusal(
+                    "relay_reconnect",
+                    connection_id,
+                    f"{row.label} no longer accepts the saved credential. Update it in Settings → Gateways.",
+                    409,
+                ),
+            )
+        base = f"{prefix_from_request(request)}{_PREFIX}{connection_id}"
+        out = {
+            key: value
+            for key, value in response.headers.items()
+            if key.lower() in _KEEP_RESPONSE and key.lower() != "content-length"
+        }
+        if "location" in response.headers:
+            location = _relayed_location(response.headers["location"], row.base_url, base)
+            if location is None:
+                return _refusal_outcome(backoff_key, ttl, _refusal("relay_redirect", connection_id, f"{row.label} redirected outside itself.", 502))
+            out["Location"] = location
+        out.update(_RESPONSE_POLICY)
+    finally:
+        await response.aclose()
+
+    if response.status_code in (409, 502, 503, 504):
+        _record_profiles_backoff(backoff_key, response.status_code, body, out, ttl)
+    return {
+        "ok": response.status_code == 200,
+        "status": response.status_code,
+        "body": body,
+        "headers": out,
+        "self_relay": self_relay,
+    }
+
+
+async def _relay_peer_profiles_get(request: Request, connection_id: str, target: str) -> Response:
+    actor = _actor(request)
+    is_bg = _background(request)
+    ttl = _effective_relay_profiles_ttl_s()
+    backoff_key = (connection_id, actor)
+    swr_key = (connection_id, actor, target)
+
+    if not is_bg:
+        with _RELAY_PROFILES_BACKOFF_LOCK:
+            _RELAY_PROFILES_BACKOFF.pop(backoff_key, None)
+    elif ttl > 0.0:
+        now = _RELAY_PROFILES_SWR._clock()
+        with _RELAY_PROFILES_BACKOFF_LOCK:
+            bo = _RELAY_PROFILES_BACKOFF.get(backoff_key)
+            if bo is not None and now >= bo[0]:
+                _RELAY_PROFILES_BACKOFF.pop(backoff_key, None)
+                bo = None
+        if bo is not None:
+            record_route_cache_status("backoff")
+            return Response(content=bo[2], status_code=bo[1], headers=dict(bo[3]))
+
+    if ttl > 0.0:
+        hit, warm = swr_try_get_fresh(_RELAY_PROFILES_SWR, swr_key, ttl_s=ttl)
+        if hit:
+            record_route_cache_status("hit")
+            if warm.get("self_relay"):
+                mark_api_self_relay()
+            return Response(content=warm["body"], status_code=warm["status"], headers=dict(warm["headers"]))
+
+    headers = {
+        k: v
+        for k, v in request.headers.items()
+        if k.lower() not in _DROP_REQUEST and not k.lower().startswith("x-forwarded-")
+    }
+    if ttl <= 0.0:
+        outcome = await _fetch_peer_profiles_once(
+            request, connection_id, target, headers, actor, is_bg, backoff_key, 0.0
+        )
+        record_route_cache_status("miss")
+    else:
+        loop = asyncio.get_running_loop()
+        wait_timeout = max(9.0, float(_RELAY_PROFILES_READ_TIMEOUT_S) + 2.0)
+        outcome = await loop.run_in_executor(
+            _get_relay_profiles_wait_pool(),
+            lambda: _RELAY_PROFILES_SWR.get_or_compute(
+                swr_key,
+                lambda _cancel: asyncio.run_coroutine_threadsafe(
+                    _fetch_peer_profiles_once(
+                        request, connection_id, target, headers, actor, is_bg, backoff_key, ttl
+                    ),
+                    loop,
+                ).result(timeout=wait_timeout),
+                should_cache=lambda r: bool(r.get("ok")),
+                ttl_s=ttl,
+            ),
+        )
+        record_route_cache_status("miss")
+
+    if outcome.get("self_relay"):
+        mark_api_self_relay()
+    return Response(content=outcome["body"], status_code=outcome["status"], headers=dict(outcome["headers"]))
+
+
 @router.api_route(_PREFIX + "{connection_id}/{path:path}", methods=_METHODS)
 async def relay_http(request: Request, connection_id: str, path: str):
     from hermes_cli.dashboard_auth.prefix import prefix_from_request
 
     state = request.app.state
     _signed_in(request)
+    pre_target = _target(request.scope, connection_id)
+    if (
+        request.method.upper() == "GET"
+        and pre_target is not None
+        and _without_dot_segments(pre_target.split("?", 1)[0]) == "/api/profiles"
+        and request.headers.get("content-length") in (None, "0")
+    ):
+        return await _relay_peer_profiles_get(request, connection_id, pre_target)
     try:
         row = await _resolve(state, connection_id, background=_background(request), actor_token=_actor(request))
     except reach.Asleep:
@@ -293,6 +558,8 @@ async def relay_http(request: Request, connection_id: str, path: str):
         _log.info("Gateway relay to %s failed: %s", row.base_url, exc)
         return _refusal("relay_unreachable", connection_id, f"{row.label} is not reachable from this gateway.", 502)
     row, response = sent
+    if response.headers.get(RELAY_SELF_HEADER) == "1":
+        mark_api_self_relay()
     if response.status_code == 401:
         await response.aclose()
         return _refusal("relay_reconnect", connection_id, f"{row.label} no longer accepts the saved credential. "
@@ -319,6 +586,7 @@ _live: dict[int, tuple[weakref.ref, asyncio.AbstractEventLoop, str]] = {}
 def close_gateway_sockets(gateway_id: str) -> int:
     """Close every relayed socket to connection *gateway_id* (it was removed or re-pointed); returns
     how many. Called by the saved-connections routes on remove and on an edit that moves the dial."""
+    invalidate_relay_profiles_cache(gateway_id)
     with _live_lock:
         live = [(key, entry) for key, entry in _live.items() if entry[2] == gateway_id]
         for key, _entry in live:

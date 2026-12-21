@@ -10,12 +10,28 @@ IO error) the boot snapshot stays ``None`` and detection no-ops — never a fals
 
 from __future__ import annotations
 
+import asyncio
+import atexit
+import concurrent.futures
+import contextvars
+import os
 from pathlib import Path
+import threading
+import time
 
 from hermes_cli._startup_fast import project_root_str
 
 _PROJECT_ROOT = Path(project_root_str())
 _boot_fingerprint: str | None = None
+
+_CODE_SKEW_CACHE_TTL_S = 2.0
+_CODE_SKEW_MAX_STALE_S = 30.0
+_CODE_SKEW_TEST_TTL_S: float | None = None
+
+_skew_cache_lock = threading.Lock()
+_skew_cached: tuple[float, str | None, tuple[str, str] | None, str | None] | None = None
+_skew_refresh_in_flight = False
+_skew_executor: concurrent.futures.ThreadPoolExecutor | None = None
 
 
 def _fingerprint() -> str | None:
@@ -25,7 +41,7 @@ def _fingerprint() -> str | None:
         from hermes_cli.main import _read_git_revision_fingerprint
 
         return _read_git_revision_fingerprint(_PROJECT_ROOT)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- non-git installs or transient git-dir IO must fail open cleanly
         return None
 
 
@@ -42,13 +58,16 @@ def _short(fingerprint: str) -> str:
     return sha[:10] if sha and sha != "unresolved" and len(sha) > 10 else (sha or fingerprint)
 
 
-def current_code_sha() -> str | None:
-    """Full SHA for the checkout currently on disk, or None when unresolved."""
-    fingerprint = _fingerprint()
+def _sha_from_fingerprint(fingerprint: str | None) -> str | None:
     if fingerprint is None:
         return None
     sha = fingerprint.rsplit(":", 1)[-1]
     return sha if sha and sha != "unresolved" else None
+
+
+def current_code_sha() -> str | None:
+    """Full SHA for the checkout currently on disk, or None when unresolved."""
+    return _sha_from_fingerprint(_fingerprint())
 
 
 def detect_code_skew() -> tuple[str, str] | None:
@@ -57,3 +76,135 @@ def detect_code_skew() -> tuple[str, str] | None:
     if current is None or current == _boot_fingerprint:
         return None
     return _short(_boot_fingerprint), _short(current)
+
+
+_DEFAULT_FINGERPRINT = _fingerprint
+_DEFAULT_CURRENT_CODE_SHA = current_code_sha
+_DEFAULT_DETECT_CODE_SKEW = detect_code_skew
+
+
+def _hooks_monkeypatched() -> bool:
+    return (
+        _fingerprint is not _DEFAULT_FINGERPRINT
+        or current_code_sha is not _DEFAULT_CURRENT_CODE_SHA
+        or detect_code_skew is not _DEFAULT_DETECT_CODE_SKEW
+    )
+
+
+def _effective_ttl_s() -> float:
+    if _CODE_SKEW_TEST_TTL_S is not None:
+        return float(_CODE_SKEW_TEST_TTL_S)
+    if os.environ.get("PYTEST_CURRENT_TEST") is not None or _hooks_monkeypatched():
+        return 0.0
+    return _CODE_SKEW_CACHE_TTL_S
+
+
+def _get_skew_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _skew_executor
+    with _skew_cache_lock:
+        if _skew_executor is None or getattr(_skew_executor, "_shutdown", False):
+            _skew_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="hermes-code-skew",
+            )
+        return _skew_executor
+
+
+def _shutdown_skew_executor() -> None:
+    global _skew_executor
+    with _skew_cache_lock:
+        ex, _skew_executor = _skew_executor, None
+    if ex is not None:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
+atexit.register(_shutdown_skew_executor)
+
+
+def invalidate_code_skew_cache() -> None:
+    """Clear the cached ``(disk_commit, skew)`` snapshot."""
+    global _skew_cached
+    with _skew_cache_lock:
+        _skew_cached = None
+
+
+def _compute_snapshot(*, include_disk_commit: bool = True) -> tuple[str | None, tuple[str, str] | None]:
+    if current_code_sha is _DEFAULT_CURRENT_CODE_SHA and detect_code_skew is _DEFAULT_DETECT_CODE_SKEW:
+        fp = _fingerprint()
+        disk_commit = _sha_from_fingerprint(fp)
+        if _boot_fingerprint is None or fp is None or fp == _boot_fingerprint:
+            skew = None
+        else:
+            skew = (_short(_boot_fingerprint), _short(fp))
+        return disk_commit, skew
+    skew = detect_code_skew()
+    disk_commit = current_code_sha() if include_disk_commit else None
+    return disk_commit, skew
+
+
+def _background_refresh_worker() -> None:
+    global _skew_cached, _skew_refresh_in_flight
+    try:
+        boot_fp = _boot_fingerprint
+        disk_commit, skew = _compute_snapshot(include_disk_commit=True)
+        with _skew_cache_lock:
+            _skew_cached = (time.monotonic(), disk_commit, skew, boot_fp)
+    finally:
+        with _skew_cache_lock:
+            _skew_refresh_in_flight = False
+
+
+def _try_peek_or_refresh_stale(ttl: float) -> tuple[bool, str | None, tuple[str, str] | None]:
+    global _skew_refresh_in_flight
+    if ttl <= 0.0:
+        return False, None, None
+    now = time.monotonic()
+    should_refresh = False
+    hit_val: tuple[str | None, tuple[str, str] | None] | None = None
+    with _skew_cache_lock:
+        cached = _skew_cached
+        if cached is not None and cached[3] == _boot_fingerprint:
+            age = now - cached[0]
+            if age <= ttl:
+                return True, cached[1], cached[2]
+            if age <= _CODE_SKEW_MAX_STALE_S:
+                hit_val = (cached[1], cached[2])
+                if not _skew_refresh_in_flight:
+                    _skew_refresh_in_flight = True
+                    should_refresh = True
+    if should_refresh:
+        try:
+            _get_skew_executor().submit(_background_refresh_worker)
+        except RuntimeError:
+            with _skew_cache_lock:
+                _skew_refresh_in_flight = False
+    if hit_val is not None:
+        return True, hit_val[0], hit_val[1]
+    return False, None, None
+
+
+def code_skew_snapshot(*, include_disk_commit: bool = True) -> tuple[str | None, tuple[str, str] | None]:
+    """Thread-safe ``(disk_commit, skew)`` snapshot with 2.0s SWR TTL (0.0s under pytest)."""
+    global _skew_cached
+    ttl = _effective_ttl_s()
+    hit, cached_sha, cached_skew = _try_peek_or_refresh_stale(ttl)
+    if hit:
+        return cached_sha, cached_skew
+    boot_fp = _boot_fingerprint
+    disk_commit, skew = _compute_snapshot(include_disk_commit=include_disk_commit)
+    if ttl > 0.0 and include_disk_commit:
+        with _skew_cache_lock:
+            _skew_cached = (time.monotonic(), disk_commit, skew, boot_fp)
+    return disk_commit, skew
+
+
+async def async_code_skew_snapshot(*, include_disk_commit: bool = True) -> tuple[str | None, tuple[str, str] | None]:
+    """Non-blocking ``(disk_commit, skew)`` snapshot: warm/stale in memory, cold on 1-worker ``hermes-code-skew``."""
+    ttl = _effective_ttl_s()
+    hit, cached_sha, cached_skew = _try_peek_or_refresh_stale(ttl)
+    if hit:
+        return cached_sha, cached_skew
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    return await loop.run_in_executor(
+        _get_skew_executor(), ctx.run, lambda: code_skew_snapshot(include_disk_commit=include_disk_commit),
+    )

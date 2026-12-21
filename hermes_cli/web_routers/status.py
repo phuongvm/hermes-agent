@@ -314,9 +314,9 @@ def _safe_call(mod, fn_name: str, default):
 
 async def _status_active_sessions() -> int:
     try:
-        from hermes_cli.web_server import offload_probe
+        from hermes_cli.web_server import offload_status_probe
         return await asyncio.wait_for(
-            offload_probe(_count_status_active_sessions),
+            offload_status_probe(_count_status_active_sessions),
             timeout=_STATUS_ACTIVE_SESSIONS_TIMEOUT)
     except TimeoutError:
         _log.debug("/api/status active session count exceeded %.2fs; returning 0",
@@ -443,13 +443,18 @@ async def get_health():
 
     info = get_version_info()
     has_boot_commit = info.commit is not None
+    disk_commit, skew = (None, None)
+    if has_boot_commit:
+        from gateway.code_skew import async_code_skew_snapshot
+
+        disk_commit, skew = await async_code_skew_snapshot()
     return {
         "ok": True,
         "version": info.base_version,
         "displayVersion": info.display_version,
         "commit": info.commit,
-        "disk_commit": current_code_sha() if has_boot_commit else None,
-        "code_skew": bool(detect_code_skew()) if has_boot_commit else False,
+        "disk_commit": disk_commit,
+        "code_skew": bool(skew),
         "draining": retirement.snapshot().draining,
         "auth_required": bool(getattr(app.state, "auth_required", False)),
     }
@@ -760,7 +765,8 @@ async def _component_health(
     else:
         try:
             from gateway.readiness import _probe_state_db
-            storage_check = await run_in_threadpool(_probe_state_db, get_hermes_home())
+            from hermes_cli.web_server import offload_status_probe
+            storage_check = await offload_status_probe(_probe_state_db, get_hermes_home())
             components["storage"] = {"status": storage_check.get("status", "degraded")}
             # The one reason enum consumers key off; same latch as readiness and the session lists.
             if storage_check.get("detail") == "corrupt":
@@ -803,8 +809,9 @@ async def _advisory_pressure(
             status["fts_rebuild"] = fts_rebuild
     else:
         try:
-            # SQLite open + read: off the loop like the rest of the probe.
-            _rebuild = await run_in_threadpool(_fts_rebuild_status)
+            # SQLite open + read: off the loop on the isolated status probe pool.
+            from hermes_cli.web_server import offload_status_probe
+            _rebuild = await offload_status_probe(_fts_rebuild_status)
             if _rebuild is not None:
                 status["fts_rebuild"] = _rebuild
         except Exception as exc:
@@ -896,8 +903,8 @@ async def _collect_canonical_status_snapshot(
         fts_rebuild = None
         fts_precomputed = False
     else:
-        from hermes_cli.web_server import offload_probe
-        db_res = await offload_probe(probe_state_db_status, db_path)
+        from hermes_cli.web_server import offload_status_probe
+        db_res = await offload_status_probe(probe_state_db_status, db_path)
         active_sessions = db_res["active_sessions"]
         storage_component = db_res["storage_component"]
         fts_rebuild = db_res["fts_rebuild"]

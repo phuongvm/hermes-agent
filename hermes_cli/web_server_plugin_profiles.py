@@ -25,10 +25,10 @@ from urllib.parse import parse_qsl, urlencode
 from fastapi.responses import JSONResponse, Response
 from starlette import status
 from starlette._utils import get_route_path
-from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocket
 
 from hermes_cli.config import get_process_hermes_home
+from tools.sliced_delegation import offload_plugin_gate
 
 _log = logging.getLogger("hermes_cli.web_server")
 
@@ -294,7 +294,7 @@ async def forward_secondary_plugin_request(request, name: str) -> Optional[Respo
     """Serve ``/api/plugins/<name>/`` for a secondary profile through its own plugin host, or None
     when the in-process router answers (the launch profile, or a bundled plugin). Consent has been
     checked in the request's scope already."""
-    plugin = await run_in_threadpool(_secondary_hosted_plugin, name)
+    plugin = await offload_plugin_gate(_secondary_hosted_plugin, name)
     home = secondary_profile_home()
     if plugin is None or home is None:
         return None
@@ -330,7 +330,7 @@ async def refuse_secondary_plugin_socket(scope, receive, send, name: str) -> boo
     """Answer a secondary profile's socket to a plugin its host serves, and return True; False when
     the in-process router takes it. An authenticated dial is refused by name (HTTP 501 before
     accept, so Desktop's reconnect budget counts it); any other gets the plain policy close."""
-    if (await run_in_threadpool(_secondary_hosted_plugin, name)) is None:
+    if (await offload_plugin_gate(_secondary_hosted_plugin, name)) is None:
         return False
     from hermes_cli.web_server_chat import _ws_auth_ok_async
     socket = WebSocket(scope, receive, send)

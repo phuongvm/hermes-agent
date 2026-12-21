@@ -18,8 +18,9 @@ from hermes_cli.config import cfg_get
 from hermes_cli.web_routers._common import config_scoped_to_thread, config_write_allowed_or_409
 from hermes_cli.web_server_dashboard import (
     _BUILTIN_DASHBOARD_THEMES, _discover_user_themes, _invalidate_plugins_hub_cache, _merged_plugins_hub,
-    _plugin_consent_withheld,
+    _plugin_consent_withheld, _try_peek_warm_plugins_hub,
 )
+from tools.sliced_delegation import record_route_cache_status
 from hermes_cli.web_server_memory import _normalize_memory_provider_name, _require_memory_provider_ready
 from hermes_cli.web_models import (
     FontSetBody, ThemeSetBody, _AgentPluginInstallBody, _PluginAutoUpdateBody, _PluginProvidersPutBody,
@@ -134,11 +135,17 @@ async def rescan_dashboard_plugins(profile: Optional[str] = None):
 async def get_plugins_hub(request: Request, profile: Optional[str] = None):
     """Unified agent plugins + dashboard extension metadata (session protected)."""
     _require_token(request)
+    warm = _try_peek_warm_plugins_hub(profile)
+    if warm is not None:
+        record_route_cache_status("hit")
+        return warm
     try:
-        return await config_scoped_to_thread(profile, _merged_plugins_hub)
+        payload = await config_scoped_to_thread(profile, _merged_plugins_hub)
+        record_route_cache_status("miss")
+        return payload
     except HTTPException:
         raise  # an unknown ?profile= is the scope's 404, not a hub failure
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- convert unexpected hub build failure into clean HTTP 500
         _log.warning("plugins/hub failed: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to build plugins hub.") from exc
 

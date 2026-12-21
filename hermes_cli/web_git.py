@@ -44,10 +44,14 @@ _TRUNK_BRANCHES = ("main", "master")
 
 _READ_CACHE_TTL_S = 3.0
 _READ_CACHE_MAX_ENTRIES = 64
+_GH_REPO_SLUG_TTL_S = 300.0
+_GH_REPO_SLUG_MAX_ENTRIES = 128
 _CACHE_MISS = object()
 _read_cache_lock = threading.Lock()
 _read_cache: OrderedDict[tuple, tuple[float, object]] = OrderedDict()
 _read_cache_generation = 0
+_gh_repo_slug_lock = threading.Lock()
+_GH_REPO_SLUG_CACHE: OrderedDict[tuple, tuple[float, tuple[str, str]]] = OrderedDict()
 
 
 def _clock() -> float:
@@ -716,6 +720,54 @@ def _own_pr(key: str, field: dict) -> dict | None:
     return next((n for n in (field.get("nodes") or []) if n and not n.get("isCrossRepository")), None)
 
 
+def invalidate_gh_repo_slug_cache() -> None:
+    """Clear the 300s positive ``gh repo view`` ``nameWithOwner`` cache."""
+    with _gh_repo_slug_lock:
+        _GH_REPO_SLUG_CACHE.clear()
+
+
+def _git_config_stamp_key(cwd: str) -> tuple:
+    key = _cache_cwd_key(cwd)
+    layout = _checkout_layout(cwd)
+    if layout is None:
+        return (key, None)
+    _, git_dir = layout
+    commondir_file = git_dir / "commondir"
+    common_cfg_stamp = None
+    try:
+        if commondir_file.is_file():
+            raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if raw:
+                common_cfg_stamp = _stamp((git_dir / raw).resolve() / "config")
+    except OSError:
+        common_cfg_stamp = None
+    return (key, str(git_dir), _stamp(git_dir / "config"), common_cfg_stamp, _stamp(git_dir / "config.worktree"))
+
+
+def _resolve_gh_repo_slug(cwd: str) -> tuple[str, str] | None:
+    slug_key = (hermes_home_key(), _git_config_stamp_key(cwd))
+    now = _clock()
+    with _gh_repo_slug_lock:
+        entry = _GH_REPO_SLUG_CACHE.get(slug_key)
+        if entry is not None:
+            expires_at, slug = entry
+            if now < expires_at:
+                _GH_REPO_SLUG_CACHE.move_to_end(slug_key)
+                return slug
+            _GH_REPO_SLUG_CACHE.pop(slug_key, None)
+    repo_ok, repo_out, _repo_err = _gh(cwd, ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
+    owner, _, name = repo_out.strip().partition("/")
+    if not repo_ok or not owner or not name:
+        return None
+    slug = (owner, name)
+    with _gh_repo_slug_lock:
+        _GH_REPO_SLUG_CACHE.pop(slug_key, None)
+        while len(_GH_REPO_SLUG_CACHE) >= _GH_REPO_SLUG_MAX_ENTRIES:
+            _GH_REPO_SLUG_CACHE.popitem(last=False)
+        _GH_REPO_SLUG_CACHE[slug_key] = (_clock() + _GH_REPO_SLUG_TTL_S, slug)
+    return slug
+
+
 def pr_list_query(branches: list[str], numbers: list[int] | None) -> tuple[list[str], list[int]]:
     """The ordered, capped query defines both the GraphQL request and its poll identity."""
     wanted = list(dict.fromkeys(str(b) for b in (branches or []) if b))[:_PR_QUERY_BRANCH_CAP]
@@ -739,12 +791,12 @@ def review_pr_list(cwd: str, branches: list[str], numbers: list[int] | None = No
     if _git_argv0_unusable(["git"], cwd=cwd):  # gh reads the repo from git
         _read_cache_put(cache_key, not_ready, started_gen)
         return not_ready
-    repo_ok, repo_out, _repo_err = _gh(cwd, ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
-    owner, _, name = repo_out.strip().partition("/")
-    if not repo_ok or not owner or not name:
+    slug = _resolve_gh_repo_slug(cwd)
+    if slug is None:
         # gh missing, unauthenticated, or no GitHub remote — all "nothing to badge".
         _read_cache_put(cache_key, not_ready, started_gen)
         return not_ready
+    owner, name = slug
 
     prs: list[dict] = []
     step = _PR_QUERY_BRANCH_CHUNK

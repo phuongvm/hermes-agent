@@ -239,11 +239,22 @@ _loop_lag_lock = threading.Lock()
 _loop_lag_monitors: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopLagMonitor] = (
     weakref.WeakKeyDictionary()
 )
-_LOOP_STACK_MAX_FRAMES = 8
+_LOOP_STACK_MAX_FRAMES = 24
 _LOOP_SAMPLER_MAX_SLEEP_S = 0.2
 _WS_REPO_ROOT_PREFIX = (
     os.path.normcase(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))).rstrip("\\/") + os.sep
 )
+
+
+def _classify_repo_frame(frame: types.FrameType) -> tuple[bool, bool]:
+    raw_file = frame.f_code.co_filename or ""
+    if not raw_file or raw_file.startswith("<"):
+        return False, False
+    norm_file = os.path.normcase(os.path.abspath(raw_file))
+    if not norm_file.startswith(_WS_REPO_ROOT_PREFIX):
+        return False, False
+    rel = norm_file[len(_WS_REPO_ROOT_PREFIX):].replace("\\", "/")
+    return True, rel != "hermes_bootstrap.py"
 
 
 def _format_loop_frame(frame: types.FrameType) -> str:
@@ -257,7 +268,9 @@ def _format_loop_frame(frame: types.FrameType) -> str:
 
 
 def _capture_thread_stack(thread_id: int, *, max_frames: int = _LOOP_STACK_MAX_FRAMES) -> str | None:
-    """Format the innermost *max_frames* of *thread_id* as ``caller -> ... -> callee``.
+    """Format the innermost *max_frames* of *thread_id* as ``caller -> ... -> callee``,
+    splicing up to 4 enclosing Hermes repo frames ahead when deep third-party transport
+    frames otherwise push the Hermes caller past *max_frames*.
 
     Clears ``FrameType`` locals before returning so ``f_locals`` on the event-loop stack
     can never retain a strong reference to the ``AbstractEventLoop``.
@@ -267,12 +280,29 @@ def _capture_thread_stack(thread_id: int, *, max_frames: int = _LOOP_STACK_MAX_F
         return None
     cur: types.FrameType | None = frame
     try:
-        frames: list[str] = []
-        while cur is not None and len(frames) < max_frames:
-            frames.append(_format_loop_frame(cur))
+        inner: list[str] = []
+        has_app_frame = False
+        scanned = 0
+        while cur is not None and len(inner) < max_frames:
+            _is_repo, is_app = _classify_repo_frame(cur)
+            if is_app:
+                has_app_frame = True
+            inner.append(_format_loop_frame(cur))
             cur = cur.f_back
-        frames.reverse()
-        return " -> ".join(frames) if frames else None
+            scanned += 1
+        outer_app: list[str] = []
+        if cur is not None and not has_app_frame:
+            while cur is not None and scanned < 64 and len(outer_app) < 4:
+                is_repo, _is_app = _classify_repo_frame(cur)
+                if is_repo:
+                    outer_app.append(_format_loop_frame(cur))
+                cur = cur.f_back
+                scanned += 1
+        inner.reverse()
+        if outer_app:
+            outer_app.reverse()
+            return " -> ".join([*outer_app, "...", *inner])
+        return " -> ".join(inner) if inner else None
     finally:
         frame = None
         cur = None

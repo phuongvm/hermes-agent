@@ -634,7 +634,7 @@ def test_hosted_plugin_proxy_exempts_default_parent_reads_and_splits_secondary_h
         assert resp.status_code == 200
         assert [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m] == []
 
-    next_cache_header["value"] = "warming"
+    next_cache_header["value"] = "stale-revalidating"
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         assert hosted_client.get("/api/plugins/redline/recent").status_code == 200
@@ -674,7 +674,7 @@ def test_hosted_plugin_proxy_exempts_default_parent_reads_and_splits_secondary_h
     gate_steps = iter([0.004, 0.003, 0.002])
     fwd_steps = iter([0.290, 0.040, 0.001])
     fwd_results = iter([
-        Response(content=b"{}", media_type="application/json", headers={"X-Cache": "warming"}),
+        Response(content=b"{}", media_type="application/json", headers={"X-Cache": "stale-revalidating"}),
         Response(content=b"{}", media_type="application/json", headers={"X-Cache": "warming"}),
         None,  # fallthrough to in-process router must NOT mark hosted_proxy=True
     ])
@@ -904,6 +904,7 @@ def test_warm_disabled_crew_404_runtime_gate_bypasses_threadpool_and_tags_outcom
         raise AssertionError("run_in_threadpool must not be called on warm launch-profile gate hit")
 
     monkeypatch.setattr(wsd, "run_in_threadpool", _forbid_threadpool)
+    monkeypatch.setattr(wsd, "offload_plugin_gate", _forbid_threadpool)
     try:
         t0 = time.perf_counter()
         refused = asyncio.run(wsd._plugin_api_request_refused("crew"))
@@ -1245,3 +1246,91 @@ def test_ci1_warm_plugin_io_budgets_etag_ttl_and_ast_purity(tmp_path, monkeypatc
             fn: Callable | None = getattr(mod, cleanup_name, None)
             if callable(fn):
                 fn()
+
+
+def test_disabled_plugin_404_exempts_default_5mib_read_noise_and_logs_when_over_time(caplog):
+    """Task 7.2: Fast gate_refused 404 under concurrent process read_bytes_delta emits 0 warnings unless over_time or custom max_read_bytes."""
+    from fastapi.responses import JSONResponse
+    from hermes_cli.web_server import PluginApiBudgetMiddleware
+
+    # 1. Fast (8.8ms) disabled-plugin 404 with 47 MB concurrent read_bytes_delta under default 5 MiB cap -> 0 warnings!
+    app_fast = FastAPI()
+
+    @app_fast.get("/api/plugins/crew/board.json")
+    async def refused_fast(request: Request):
+        trace = request.scope.get("_plugin_budget_trace")
+        trace["gate_refused"] = True
+        trace["gate_ms"] = 1.2
+        return JSONResponse({"detail": "Plugin not found"}, status_code=404)
+
+    app_fast.add_middleware(
+        PluginApiBudgetMiddleware,
+        clock=iter([0.0, 0.0088, 1.0, 1.310]).__next__,
+        read_bytes_reader=iter([0, 47_000_000, 0, 47_000_000]).__next__,
+        loop_lag_probe=lambda: 0.0,
+    )
+    client = TestClient(app_fast)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert client.get("/api/plugins/crew/board.json").status_code == 404
+    assert [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m] == []
+
+    # 2. Slow (310ms > 250ms) disabled-plugin 404 -> logs outcome_class=disabled_plugin_404.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert client.get("/api/plugins/crew/board.json").status_code == 404
+    warns = [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m]
+    assert len(warns) == 1
+    assert "outcome_class=disabled_plugin_404" in warns[0]
+
+
+def test_cold_warm_1500ms_budget_and_hosted_proxy_wait_telemetry(caplog):
+    """Task 7.2: X-Cache: warming uses 1500.0ms cold_warm budget and logs dep_ms and proxy_wait_ms."""
+    from hermes_cli.web_server import PluginApiBudgetMiddleware
+
+    state = {"cache": "warming", "dep_ms": 120.0, "proxy_wait_ms": 1800.0}
+    app = FastAPI()
+
+    @app.get("/api/plugins/openspec/sources")
+    async def hosted_endpoint(request: Request):
+        trace = request.scope.get("_plugin_budget_trace")
+        trace["hosted_proxy"] = True
+        trace["dep_ms"] = state["dep_ms"]
+        trace["proxy_wait_ms"] = state["proxy_wait_ms"]
+        trace["handler_ms"] = state["proxy_wait_ms"]
+        return Response(content=b'{"ok":true}', media_type="application/json", headers={"X-Cache": state["cache"]})
+
+    app.add_middleware(
+        PluginApiBudgetMiddleware,
+        clock=iter([0.0, 0.650, 10.0, 12.100, 20.0, 20.320]).__next__,
+        read_bytes_reader=iter([0, 16 * 1024 * 1024, 0, 16 * 1024 * 1024, 0, 16 * 1024 * 1024]).__next__,
+        loop_lag_probe=lambda: 0.0,
+    )
+    client = TestClient(app)
+
+    # 1. 650ms <= 1500ms warming -> 0 warnings!
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert client.get("/api/plugins/openspec/sources").status_code == 200
+    assert [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m] == []
+
+    # 2. 2100ms > 1500ms warming -> logs outcome_class=cold_warm with dep_ms=120.00 and proxy_wait_ms=1800.00!
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert client.get("/api/plugins/openspec/sources").status_code == 200
+    warns = [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m]
+    assert len(warns) == 1
+    assert "outcome_class=cold_warm" in warns[0]
+    assert "dep_ms=120.00" in warns[0]
+    assert "proxy_wait_ms=1800.00" in warns[0]
+
+    # 3. Warm X-Cache: hit at 320ms > 250ms continues to log slow_cache_hit.
+    state["cache"] = "hit"
+    state["dep_ms"] = 1.5
+    state["proxy_wait_ms"] = 310.0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert client.get("/api/plugins/openspec/sources").status_code == 200
+    hit_warns = [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m]
+    assert len(hit_warns) == 1
+    assert "outcome_class=slow_cache_hit" in hit_warns[0]

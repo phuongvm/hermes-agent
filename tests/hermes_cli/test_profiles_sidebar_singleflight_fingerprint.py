@@ -462,7 +462,7 @@ def test_sidebar_singleflight_coalesces_concurrent_requests_and_catches_mid_flig
 
     def run_worker(idx: int) -> None:
         try:
-            results[idx] = profiles_routes.get_profiles_sessions_sidebar(
+            results[idx] = profiles_routes._sidebar_sessions_payload(
                 recents_profile="default", recents_limit=24
             )
         except BaseException as exc:  # pragma: no cover - surfaced below
@@ -475,7 +475,7 @@ def test_sidebar_singleflight_coalesces_concurrent_requests_and_catches_mid_flig
     assert entered.wait(timeout=5)
     _wait_all_in_wrapper(
         {t.ident for t in threads if t.ident is not None},
-        profiles_routes.get_profiles_sessions_sidebar,
+        profiles_routes._sidebar_sessions_payload,
     )
     release.set()
     for t in threads:
@@ -495,7 +495,7 @@ def test_sidebar_singleflight_coalesces_concurrent_requests_and_catches_mid_flig
 
     def run_inflight() -> None:
         inflight_out.append(
-            profiles_routes.get_profiles_sessions_sidebar(
+            profiles_routes._sidebar_sessions_payload(
                 recents_profile="default", recents_limit=25
             )
         )
@@ -511,7 +511,7 @@ def test_sidebar_singleflight_coalesces_concurrent_requests_and_catches_mid_flig
     assert _recent_ids(inflight_out[0]) == {"parent-concurrent", "parent-inflight"}
 
     monkeypatch.setattr(profiles_routes, "_read_profile_db", real_read)
-    after = profiles_routes.get_profiles_sessions_sidebar(
+    after = profiles_routes._sidebar_sessions_payload(
         recents_profile="default", recents_limit=25
     )
     assert _recent_ids(after) == {"parent-concurrent", "parent-inflight", "midflight-branch"}

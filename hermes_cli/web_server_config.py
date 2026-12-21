@@ -585,7 +585,11 @@ def _aux_task_slots() -> tuple[str, ...]:
     return _AUX_TASK_SLOTS + tuple(entry["key"] for entry in _plugin_aux_tasks())
 
 
-def _dashboard_code_skew_guard() -> Optional[str]:
+# "Field omitted" sentinel for optional assignment/skew fields whose None is an explicit value.
+_UNSET: Any = object()
+
+
+def _dashboard_code_skew_guard(*, skew: Any = _UNSET) -> Optional[str]:
     """Return a "restart required" message when this process runs stale code, else None.
 
     Long-lived dashboard / Desktop-owned ``hermes serve`` processes freeze ``sys.modules``
@@ -597,9 +601,10 @@ def _dashboard_code_skew_guard() -> Optional[str]:
     ``/api/model/options`` 500 after the update added ``agent.model_metadata.is_grok_46_family`` while the
     running process kept serving the pre-update module (#86207).
     """
-    from gateway.code_skew import detect_code_skew
+    if skew is _UNSET:
+        from gateway.code_skew import detect_code_skew
 
-    skew = detect_code_skew()
+        skew = detect_code_skew()
     if not skew:
         return None
     boot_rev, disk_rev = skew
@@ -1315,10 +1320,6 @@ def _apply_main_assignment_sync(cfg: dict, provider: str, model: str, base_url: 
         "gateway_tools": gateway_tools,
         "stale_aux": _stale_aux_pins(cfg, new_provider),
     }
-
-
-# "Field omitted" sentinel for optional assignment fields whose None means "clear".
-_UNSET: Any = object()
 
 
 def _normalize_aux_reasoning_effort(value: Optional[str]) -> Optional[str]:

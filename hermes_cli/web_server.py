@@ -713,7 +713,7 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
 
 
 _PLUGIN_BUDGET_PREFIX = "/api/plugins/"
-_PLUGIN_BUDGET_MAX_ELAPSED_MS = 250.0
+_PLUGIN_BUDGET_MAX_ELAPSED_MS, _PLUGIN_BUDGET_COLD_WARM_ELAPSED_MS = 250.0, 1500.0
 _PLUGIN_BUDGET_ACTION_ELAPSED_MS = 5000.0
 _PLUGIN_BUDGET_MAX_READ_BYTES = 5 * 1024 * 1024
 _API_ROUTE_SLOW_THRESHOLD_MS = 2000.0
@@ -723,7 +723,7 @@ _IO_COUNTER_WARN_INTERVAL_S = 300.0
 _io_counter_warn_lock = threading.Lock()
 _io_counter_last_warn_mono: float = 0.0
 _win_io_lock = threading.Lock()
-_win_io_bindings: Optional[Tuple[Any, Any, Any]] = None
+_win_io_bindings: Optional[tuple[Any, Any, Any]] = None
 
 
 def _reset_io_counter_warn_for_tests() -> None:
@@ -838,89 +838,79 @@ def _extract_response_header(headers, target_lower: bytes) -> str:
 
 
 class ApiSlowRouteMiddleware:
-    """Pure-ASGI telemetry middleware emitting [API_ROUTE_SLOW] on non-plugin /api/* routes >2000ms."""
+    """Pure-ASGI telemetry middleware emitting staged [API_ROUTE_SLOW] on non-plugin /api/* routes."""
 
-    def __init__(
-        self,
-        asgi_app,
-        *,
-        threshold_ms: float = _API_ROUTE_SLOW_THRESHOLD_MS,
-        clock=time.perf_counter,
-        loop_lag_probe=None,
-        logger=None,
-    ) -> None:
-        self.app = asgi_app
-        self.threshold_ms = float(threshold_ms)
-        self._clock = clock
-        self._loop_lag_probe = loop_lag_probe
-        self._logger = logger
+    def __init__(self, asgi_app, *, threshold_ms: float = _API_ROUTE_SLOW_THRESHOLD_MS,
+                 relay_threshold_ms: float = 5000.0, external_git_threshold_ms: float = 5000.0,
+                 clock=time.perf_counter, loop_lag_probe=None, logger=None) -> None:
+        self.app, self.threshold_ms = asgi_app, float(threshold_ms)
+        self.relay_threshold_ms, self.external_git_threshold_ms = float(relay_threshold_ms), float(external_git_threshold_ms)
+        self._clock, self._loop_lag_probe, self._logger = clock, loop_lag_probe, logger
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope.get("type") != "http":
-            await self.app(scope, receive, send)
-            return
-        path = str(scope.get("path") or "")
+        path = str(scope.get("path") or "") if scope.get("type") == "http" else ""
         if not path.startswith("/api/") or path.startswith(_PLUGIN_BUDGET_PREFIX):
             await self.app(scope, receive, send)
             return
-
+        from tools.sliced_delegation import (
+            RELAY_HOP_ORIGIN_HEADER, RELAY_INSTANCE_NONCE, RELAY_SELF_HEADER,
+            bind_api_slow_trace, classify_api_slow_outcome, classify_api_slow_route_class, reset_api_slow_trace,
+        )
         method = str(scope.get("method") or "GET")
-        status_code = 500
-        is_sse = False
+        is_self_hop = _extract_response_header(scope.get("headers"), RELAY_HOP_ORIGIN_HEADER.encode("ascii")) == RELAY_INSTANCE_NONCE
+        route_class, eff_threshold = classify_api_slow_route_class(
+            method, path, local_threshold_ms=self.threshold_ms,
+            relay_threshold_ms=self.relay_threshold_ms, external_git_threshold_ms=self.external_git_threshold_ms)
+        status_code, is_sse, x_cache, trace = 500, False, "", {}
+        token = bind_api_slow_trace(trace)
 
         async def _tracking_send(message) -> None:
-            nonlocal status_code, is_sse
+            nonlocal status_code, is_sse, x_cache
             if message.get("type") == "http.response.start":
-                status_code = int(message.get("status", 200))
-                ctype = _extract_response_header(message.get("headers"), b"content-type").lower()
-                if ctype.startswith("text/event-stream"):
-                    is_sse = True
+                status_code, hdrs = int(message.get("status", 200)), message.get("headers")
+                is_sse = _extract_response_header(hdrs, b"content-type").lower().startswith("text/event-stream")
+                x_cache = _extract_response_header(hdrs, b"x-cache").lower()
+                if is_self_hop:
+                    message = {**message, "headers": [*(hdrs or ()), (RELAY_SELF_HEADER.encode("ascii"), b"1")]}
             await send(message)
 
         t0 = self._clock()
         try:
             await self.app(scope, receive, _tracking_send)
         finally:
+            reset_api_slow_trace(token)
             elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
-            if not is_sse and elapsed_ms > self.threshold_ms:
+            if not is_sse and not (route_class == "relay_proxy" and trace.get("self_relay")) and elapsed_ms > eff_threshold:
                 loop_lag_ms = await _eval_loop_lag_ms(self._loop_lag_probe)
+                queue_wait_ms = max(0.0, float(trace.get("queue_wait_ms") or 0.0))
+                handler_ms, pool_name = max(0.0, elapsed_ms - queue_wait_ms - loop_lag_ms), str(trace.get("pool") or "none")
+                raw_cache = str(trace.get("cache_status") or "none")
+                cache_status = raw_cache if raw_cache != "none" else ("not-modified" if status_code == 304 else (x_cache or "none"))
+                outcome_class = classify_api_slow_outcome(
+                    route_class=route_class, status_code=status_code, elapsed_ms=elapsed_ms, threshold_ms=eff_threshold,
+                    loop_lag_ms=loop_lag_ms, queue_wait_ms=queue_wait_ms, cache_status=cache_status)
                 (self._logger or _log).warning(
-                    "[API_ROUTE_SLOW] method=%s path=%s elapsed_ms=%.2f status=%d "
-                    "loop_lag_ms=%.2f threshold_ms=%.1f",
-                    method,
-                    path,
-                    elapsed_ms,
-                    status_code,
-                    loop_lag_ms,
-                    self.threshold_ms,
-                )
+                    "[API_ROUTE_SLOW] method=%s path=%s elapsed_ms=%.2f status=%d loop_lag_ms=%.2f threshold_ms=%.1f "
+                    "queue_wait_ms=%.2f handler_ms=%.2f pool=%s route_class=%s cache_status=%s outcome_class=%s",
+                    method, path, elapsed_ms, status_code, loop_lag_ms, eff_threshold, queue_wait_ms, handler_ms,
+                    pool_name, route_class, cache_status, outcome_class)
 
 
 class PluginApiBudgetMiddleware:
     """Pure-ASGI telemetry middleware emitting [PLUGIN_BUDGET_EXCEEDED] on /api/plugins/* breaches."""
 
-    def __init__(
-        self,
-        asgi_app,
-        *,
-        max_elapsed_ms: float = _PLUGIN_BUDGET_MAX_ELAPSED_MS,
-        max_action_elapsed_ms: float = _PLUGIN_BUDGET_ACTION_ELAPSED_MS,
-        max_read_bytes: int = _PLUGIN_BUDGET_MAX_READ_BYTES,
-        clock=time.perf_counter,
-        read_bytes_reader=None,
-        io_counters_reader=read_process_io_counters,
-        loop_lag_probe=None,
-        logger=None,
-    ) -> None:
-        self.app = asgi_app
-        self.max_elapsed_ms = float(max_elapsed_ms)
+    def __init__(self, asgi_app, *, max_elapsed_ms: float = _PLUGIN_BUDGET_MAX_ELAPSED_MS,
+                 max_action_elapsed_ms: float = _PLUGIN_BUDGET_ACTION_ELAPSED_MS,
+                 max_cold_warm_elapsed_ms: float = _PLUGIN_BUDGET_COLD_WARM_ELAPSED_MS,
+                 max_read_bytes: int = _PLUGIN_BUDGET_MAX_READ_BYTES, clock=time.perf_counter,
+                 read_bytes_reader=None, io_counters_reader=read_process_io_counters,
+                 loop_lag_probe=None, logger=None) -> None:
+        self.app, self.max_elapsed_ms = asgi_app, float(max_elapsed_ms)
         self.max_action_elapsed_ms = float(max_action_elapsed_ms)
-        self.max_read_bytes = int(max_read_bytes)
-        self._clock = clock
-        self._read_bytes_reader = read_bytes_reader
-        self._io_counters_reader = io_counters_reader
-        self._loop_lag_probe = loop_lag_probe
-        self._logger = logger
+        self.max_cold_warm_elapsed_ms = float(max_cold_warm_elapsed_ms)
+        self.max_read_bytes, self._clock = int(max_read_bytes), clock
+        self._read_bytes_reader, self._io_counters_reader = read_bytes_reader, io_counters_reader
+        self._loop_lag_probe, self._logger = loop_lag_probe, logger
 
     def _read_counters(self) -> tuple[int, int]:
         if self._read_bytes_reader is not None:
@@ -932,9 +922,11 @@ class PluginApiBudgetMiddleware:
     def _classify_outcome(
         *, status_code: int, gate_refused: bool, read_bytes_delta: int, max_read_bytes: int,
         cache_status: str, handler_ms: float, over_time: bool, hosted_proxy: bool = False,
+        elapsed_ms: float = 0.0, max_cold_warm_elapsed_ms: float = _PLUGIN_BUDGET_COLD_WARM_ELAPSED_MS,
     ) -> str | None:
         if gate_refused and status_code == 404:
-            return "disabled_plugin_404"
+            custom_io_breach = max_read_bytes != _PLUGIN_BUDGET_MAX_READ_BYTES and read_bytes_delta > max_read_bytes
+            return "disabled_plugin_404" if (over_time or custom_io_breach) else None
         if status_code == 504:
             return "handler_timeout"
         if status_code in (500, 502, 503):
@@ -947,17 +939,16 @@ class PluginApiBudgetMiddleware:
         )
         if read_bytes_delta > max_read_bytes and not exempt_io:
             return "io_budget_exceeded"
+        if cache_status == "warming":
+            return "cold_warm" if elapsed_ms > max_cold_warm_elapsed_ms else None
         if not over_time:
             return None
-        if cache_hit or cache_status in ("stale-revalidating", "warming", "not-modified"):
+        if cache_hit or cache_status in ("stale-revalidating", "not-modified"):
             return "slow_cache_hit"
         return "slow_ok"
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope.get("type") != "http":
-            await self.app(scope, receive, send)
-            return
-        path = str(scope.get("path") or "")
+        path = str(scope.get("path") or "") if scope.get("type") == "http" else ""
         if not path.startswith(_PLUGIN_BUDGET_PREFIX):
             await self.app(scope, receive, send)
             return
@@ -965,14 +956,12 @@ class PluginApiBudgetMiddleware:
         parts = path.split("/")
         plugin_name = parts[3] if len(parts) > 3 and parts[3] else "unknown"
         method = str(scope.get("method") or "GET")
-        budget_ms = (
-            self.max_action_elapsed_ms
-            if method.upper() in _ACTION_HTTP_METHODS
-            else self.max_elapsed_ms
-        )
-        status_code = 500
-        x_cache_header = ""
-        trace: dict[str, Any] = {"gate_ms": 0.0, "gate_refused": False, "handler_ms": None, "hosted_proxy": False}
+        budget_ms = self.max_action_elapsed_ms if method.upper() in _ACTION_HTTP_METHODS else self.max_elapsed_ms
+        status_code, x_cache_header = 500, ""
+        trace: dict[str, Any] = {
+            "gate_ms": 0.0, "gate_refused": False, "handler_ms": None,
+            "hosted_proxy": False, "dep_ms": 0.0, "proxy_wait_ms": 0.0,
+        }
         scope["_plugin_budget_trace"] = trace
 
         async def _tracking_send(message) -> None:
@@ -990,45 +979,30 @@ class PluginApiBudgetMiddleware:
             elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
             ops_after, bytes_after = self._read_counters()
             scope.pop("_plugin_budget_trace", None)
-            read_ops_delta = max(0, ops_after - ops_before)
-            read_bytes_delta = max(0, bytes_after - bytes_before)
+            read_ops_delta, read_bytes_delta = max(0, ops_after - ops_before), max(0, bytes_after - bytes_before)
             if elapsed_ms > budget_ms or read_bytes_delta > self.max_read_bytes:
                 loop_lag_ms = await _eval_loop_lag_ms(self._loop_lag_probe)
                 gate_ms = max(0.0, float(trace.get("gate_ms") or 0.0))
+                dep_ms = max(0.0, float(trace.get("dep_ms") or 0.0))
+                proxy_wait_ms = max(0.0, float(trace.get("proxy_wait_ms") or 0.0))
                 raw_handler_ms = trace.get("handler_ms")
-                handler_ms = (
-                    max(0.0, float(raw_handler_ms))
-                    if raw_handler_ms is not None
-                    else max(0.0, elapsed_ms - gate_ms - loop_lag_ms)
-                )
+                handler_ms = max(0.0, float(raw_handler_ms)) if raw_handler_ms is not None else max(0.0, elapsed_ms - gate_ms - loop_lag_ms)
                 cache_status = "not-modified" if status_code == 304 else (x_cache_header or "miss")
                 outcome_class = self._classify_outcome(
                     status_code=status_code, gate_refused=bool(trace.get("gate_refused")),
                     read_bytes_delta=read_bytes_delta, max_read_bytes=self.max_read_bytes,
-                    cache_status=cache_status, handler_ms=handler_ms,
-                    over_time=elapsed_ms > budget_ms, hosted_proxy=bool(trace.get("hosted_proxy")),
-                )
+                    cache_status=cache_status, handler_ms=handler_ms, over_time=elapsed_ms > budget_ms,
+                    hosted_proxy=bool(trace.get("hosted_proxy")), elapsed_ms=elapsed_ms,
+                    max_cold_warm_elapsed_ms=self.max_cold_warm_elapsed_ms)
                 if outcome_class is not None:
                     (self._logger or _log).warning(
-                        "[PLUGIN_BUDGET_EXCEEDED] plugin=%s method=%s path=%s "
-                        "elapsed_ms=%.2f read_bytes_delta=%d read_bytes=%d status=%d "
-                        "proc_read_ops_delta=%d gate_ms=%.2f handler_ms=%.2f loop_lag_ms=%.2f "
-                        "cache_status=%s outcome_class=%s budget_ms=%.1f",
-                        plugin_name,
-                        method,
-                        path,
-                        elapsed_ms,
-                        read_bytes_delta,
-                        read_bytes_delta,
-                        status_code,
-                        read_ops_delta,
-                        gate_ms,
-                        handler_ms,
-                        loop_lag_ms,
-                        cache_status,
-                        outcome_class,
-                        budget_ms,
-                    )
+                        "[PLUGIN_BUDGET_EXCEEDED] plugin=%s method=%s path=%s elapsed_ms=%.2f "
+                        "read_bytes_delta=%d read_bytes=%d status=%d proc_read_ops_delta=%d gate_ms=%.2f "
+                        "handler_ms=%.2f loop_lag_ms=%.2f cache_status=%s outcome_class=%s budget_ms=%.1f "
+                        "dep_ms=%.2f proxy_wait_ms=%.2f",
+                        plugin_name, method, path, elapsed_ms, read_bytes_delta, read_bytes_delta,
+                        status_code, read_ops_delta, gate_ms, handler_ms, loop_lag_ms, cache_status,
+                        outcome_class, budget_ms, dep_ms, proxy_wait_ms)
 
 
 # Registered inside _LocalOriginCORSMiddleware and RadarIpPolicyMiddleware so CORS preflights
@@ -1147,7 +1121,7 @@ def get_install_id() -> Optional[str]:
 # Slice 4 / Module D3: synchronous git / sqlite / filesystem probes run on a bounded 4-worker pool via
 # ``offload_probe`` (``asyncio.to_thread`` semantics) so the dashboard event loop never blocks on them and the
 # loop-heartbeat watchdog below keeps its stall p99 < 1.0s. Routers import the seam from here.
-from tools.sliced_delegation import PROBE_POOL_MAX_WORKERS, offload_probe, probe_pool
+from tools.sliced_delegation import PROBE_POOL_MAX_WORKERS, STATUS_PROBE_POOL_MAX_WORKERS, offload_probe, offload_status_probe, probe_pool, status_probe_pool
 async def offload_eager_reconcile() -> None:
     """Run eager state.db schema reconcile on the bounded probe pool."""
     return await offload_probe(_eager_reconcile_own_session_db)

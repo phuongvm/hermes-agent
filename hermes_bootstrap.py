@@ -16,20 +16,199 @@ here may pull in a Hermes package that a project-local directory could shadow.
 from __future__ import annotations
 from typing import Any
 
+from collections import OrderedDict
+import asyncio
+import concurrent.futures
 import errno
 import importlib.abc
 import importlib.util
+import logging
 import os
+import queue
 import selectors
 import shutil
 import socket
 import sys
+import threading
 import time
+import types
 
 _IS_WINDOWS = sys.platform == "win32"
 _bootstrap_applied = False
 _HAPPY_EYEBALLS_DELAY_SECONDS = 0.25
 _URLLIB3_CONNECTION_MODULE = "urllib3.util.connection"
+
+_DNS_RESOLVER_TIMEOUT_S = 3.0
+_DNS_RESOLVER_MAX_WORKERS = 8
+_DNS_CACHE_POSITIVE_TTL_S = 30.0
+_DNS_CACHE_NEGATIVE_TTL_S = 3.0
+_DNS_CACHE_MAX_ENTRIES = 256
+_DNS_SYNC_LOOP_WARN_INTERVAL_S = 60.0
+_DNS_CACHE_TEST_ENABLED = False
+_dns_clock = time.monotonic
+_BOOTSTRAP_FILE_NORM = os.path.normcase(os.path.abspath(__file__))
+_BOOTSTRAP_REPO_PREFIX = os.path.normcase(os.path.dirname(os.path.abspath(__file__))).rstrip("\\/") + os.sep
+
+
+class _DaemonDnsResolverPool:
+    """Bounded daemon-thread resolver pool so hung OS getaddrinfo calls never block interpreter exit."""
+
+    def __init__(self, max_workers: int) -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._lock = threading.Lock()
+        self._queue: queue.SimpleQueue[tuple[concurrent.futures.Future[Any], Any]] = queue.SimpleQueue()
+        self._workers = 0
+        self._idle = 0
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._lock:
+                self._idle += 1
+            fut, fn = self._queue.get()
+            with self._lock:
+                self._idle -= 1
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                res = fn()
+            except BaseException as exc:  # health: allow BLE001 -- transfer any resolver exception onto Future
+                fut.set_exception(exc)
+            else:
+                fut.set_result(res)
+
+    def submit(self, fn) -> concurrent.futures.Future[Any]:
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        spawn_idx: int | None = None
+        with self._lock:
+            if self._idle == 0 and self._workers < self._max_workers:
+                self._workers += 1
+                spawn_idx = self._workers
+        if spawn_idx is not None:
+            t = threading.Thread(  # health: allow HX012 -- hermes_bootstrap is stdlib-only and process-wide DNS workers carry no profile ContextVars
+                target=self._worker_loop,
+                name=f"hermes-dns-resolve-{spawn_idx}",
+                daemon=True,
+            )
+            t.start()
+        self._queue.put((fut, fn))
+        return fut
+
+
+_DNS_RESOLVER_POOL = _DaemonDnsResolverPool(_DNS_RESOLVER_MAX_WORKERS)
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: OrderedDict[tuple[Any, int, int], tuple[float, bool, Any]] = OrderedDict()
+_DNS_WARN_LAST: dict[tuple[str, str], float] = {}
+
+
+def _dns_cache_enabled() -> bool:
+    if _DNS_CACHE_TEST_ENABLED:
+        return True
+    return os.environ.get("PYTEST_CURRENT_TEST") is None
+
+
+def invalidate_dns_cache() -> None:
+    """Clear cached Happy-Eyeballs DNS lookups and sync-DNS warning rate-limit windows."""
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE.clear()
+        _DNS_WARN_LAST.clear()
+
+
+def _dns_cache_put_locked(key: tuple[Any, int, int], expires_at: float, ok: bool, payload: Any) -> None:
+    _DNS_CACHE.pop(key, None)
+    while len(_DNS_CACHE) >= _DNS_CACHE_MAX_ENTRIES:
+        _DNS_CACHE.popitem(last=False)
+    _DNS_CACHE[key] = (expires_at, ok, payload)
+
+
+def _find_dns_caller_frame() -> tuple[str, str]:
+    cur: types.FrameType | None = sys._getframe(1)
+    fallback = ("<unknown>:0:<unknown>", "<unknown>:<unknown>")
+    try:
+        while cur is not None:
+            raw_file = cur.f_code.co_filename or ""
+            norm_file = os.path.normcase(os.path.abspath(raw_file)) if raw_file and not raw_file.startswith("<") else ""
+            if norm_file and norm_file != _BOOTSTRAP_FILE_NORM:
+                if fallback[0].startswith("<unknown>"):
+                    base = os.path.basename(raw_file.replace("\\", "/")) or raw_file
+                    fallback = (f"{base}:{cur.f_lineno}:{cur.f_code.co_name}", f"{base}:{cur.f_code.co_name}")
+                if norm_file.startswith(_BOOTSTRAP_REPO_PREFIX):
+                    rel = os.path.abspath(raw_file)[len(_BOOTSTRAP_REPO_PREFIX):].replace("\\", "/")
+                    return (f"{rel}:{cur.f_lineno}:{cur.f_code.co_name}", f"{rel}:{cur.f_code.co_name}")
+            cur = cur.f_back
+        return fallback
+    finally:
+        cur = None
+
+
+def _maybe_warn_event_loop_sync_dns(host: Any, port: Any) -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    caller, caller_bucket = _find_dns_caller_frame()
+    warn_key = (str(host), caller_bucket)
+    now = _dns_clock()
+    with _DNS_CACHE_LOCK:
+        last_ts = _DNS_WARN_LAST.get(warn_key)
+        if last_ts is not None and (now - last_ts) < _DNS_SYNC_LOOP_WARN_INTERVAL_S:
+            return
+        _DNS_WARN_LAST[warn_key] = now
+    logging.getLogger("hermes_bootstrap").warning(
+        "[EVENT_LOOP_SYNC_DNS] host=%s port=%s caller=%s", host, port, caller
+    )
+
+
+def _resolve_addrinfos_bounded(
+    host: Any,
+    port: Any,
+    *,
+    timeout: float | None,
+    family: int = 0,
+    socktype: int = socket.SOCK_STREAM,
+) -> list[tuple]:
+    cache_on = _dns_cache_enabled()
+    cache_key = ((host, port), int(family), int(socktype))
+    if cache_on:
+        now = _dns_clock()
+        with _DNS_CACHE_LOCK:
+            item = _DNS_CACHE.get(cache_key)
+            if item is not None:
+                exp, ok, payload = item
+                if now < exp:
+                    _DNS_CACHE.move_to_end(cache_key)
+                    if ok:
+                        return list(payload)
+                    exc_cls, exc_args = payload
+                    raise exc_cls(*exc_args)
+                _DNS_CACHE.pop(cache_key, None)
+
+    _maybe_warn_event_loop_sync_dns(host, port)
+    eff_timeout = (
+        min(float(timeout), _DNS_RESOLVER_TIMEOUT_S)
+        if (timeout is not None and timeout > 0)
+        else _DNS_RESOLVER_TIMEOUT_S
+    )
+    fut = _DNS_RESOLVER_POOL.submit(lambda: socket.getaddrinfo(host, port, family=family, type=socktype))
+    try:
+        infos = fut.result(timeout=eff_timeout)
+    except concurrent.futures.TimeoutError:
+        msg = f"DNS resolution timed out for {host}"
+        if cache_on:
+            with _DNS_CACHE_LOCK:
+                _dns_cache_put_locked(cache_key, _dns_clock() + _DNS_CACHE_NEGATIVE_TTL_S, False, (TimeoutError, (msg,)))
+        raise TimeoutError(msg) from None
+    except OSError as exc:
+        if cache_on:
+            with _DNS_CACHE_LOCK:
+                _dns_cache_put_locked(
+                    cache_key, _dns_clock() + _DNS_CACHE_NEGATIVE_TTL_S, False, (type(exc), exc.args)
+                )
+        raise
+
+    if cache_on:
+        with _DNS_CACHE_LOCK:
+            _dns_cache_put_locked(cache_key, _dns_clock() + _DNS_CACHE_POSITIVE_TTL_S, True, tuple(infos))
+    return list(infos)
 
 
 def _interleave_addrinfos(addrinfos: list[tuple]) -> list[tuple]:
@@ -62,7 +241,9 @@ def _happy_eyeballs_create_connection(address: tuple[str, int], timeout: float |
     advertised IPv6 can burn the whole timeout per AAAA record before IPv4.
     """
     host, port = address
-    addrinfos = _interleave_addrinfos(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+    addrinfos = _interleave_addrinfos(
+        _resolve_addrinfos_bounded(host, port, timeout=timeout, socktype=socket.SOCK_STREAM)
+    )
     if not addrinfos:
         raise OSError(f"getaddrinfo returned no addresses for {host}")
 
@@ -80,7 +261,9 @@ def _happy_eyeballs_create_connection(address: tuple[str, int], timeout: float |
         candidate = socket.socket(family, socktype, proto)
         try:
             if source_address is not None:
-                local_infos = socket.getaddrinfo(source_address[0], source_address[1], family=family, type=socktype)
+                local_infos = _resolve_addrinfos_bounded(
+                    source_address[0], source_address[1], timeout=timeout, family=family, socktype=socktype
+                )
                 if not local_infos:
                     raise OSError(f"getaddrinfo returned no local {family} address for {source_address[0]}")
                 candidate.bind(local_infos[0][4])

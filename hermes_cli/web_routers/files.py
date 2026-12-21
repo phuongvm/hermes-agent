@@ -58,6 +58,7 @@ from hermes_cli.web_models import (
     ManagedFileUpload,
 )
 from hermes_cli.web_fs_rename import AtomicRenameUnsupportedError, rename_local, validate_rename_name
+from tools.sliced_delegation import BoundedLRUTTLCache, offload_probe, record_route_cache_status
 from utils import atomic_write_bytes, atomic_write_text
 
 # v0.23.3 and earlier gateways cache agent.file_safety at boot before hermes_credential_homes and
@@ -1846,24 +1847,14 @@ async def fs_stat(
     backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
     if backend is not None:
         target, size, stamp = await asyncio.to_thread(_remote_stat_target, backend, path)
-        return JSONResponse(
-            {"path": target, "size": size, "stamp": stamp},
-            headers={"Cache-Control": "no-store"},
-        )
+        return JSONResponse({"path": target, "size": size, "stamp": stamp}, headers={"Cache-Control": "no-store"})
     profile_home = _fs_profile_home(profile)
     target = await _fs_download_path(path, profile, session_id, session=session)
     if not await asyncio.to_thread(_is_host_file, str(target), profile):
         await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     target, st, stamp = await asyncio.to_thread(_fs_regular_file_with_stamp, target, profile_home)
-    return JSONResponse(
-        {
-            "mtimeMs": st.st_mtime_ns / 1_000_000,
-            "path": str(target),
-            "size": st.st_size,
-            "stamp": stamp,
-        },
-        headers={"Cache-Control": "no-store"},
-    )
+    return JSONResponse({"mtimeMs": st.st_mtime_ns / 1_000_000, "path": str(target), "size": st.st_size, "stamp": stamp},
+                        headers={"Cache-Control": "no-store"})
 
 
 def _if_none_match(request: Request) -> set[str]:
@@ -1976,12 +1967,8 @@ async def _ticketed_fs_download(
         return target, None
 
     return OpenedFileResponse(
-        path=str(authority.target),
-        opener=lambda: _pin_ticket_file(authority, checked),
-        media_type=_fs_mime_type(authority.target),
-        filename=authority.target.name,
-        content_disposition_type="attachment",
-    )
+        path=str(authority.target), opener=lambda: _pin_ticket_file(authority, checked),
+        media_type=_fs_mime_type(authority.target), filename=authority.target.name, content_disposition_type="attachment")
 
 
 @router.get("/api/fs/download")
@@ -2003,33 +1990,44 @@ async def fs_download(
     await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     target, _st = await asyncio.to_thread(_fs_regular_file, target, _fs_profile_home(profile))
     return OpenedFileResponse(
-        path=str(target),
-        opener=lambda: _open_regular_file(target),
-        media_type=_fs_mime_type(target),
-        filename=target.name,
-        content_disposition_type="attachment",
-    )
+        path=str(target), opener=lambda: _open_regular_file(target),
+        media_type=_fs_mime_type(target), filename=target.name, content_disposition_type="attachment")
+
+
+_FS_GIT_ROOT_TTL_S, _FS_GIT_ROOT_TEST_TTL_S, _FS_GIT_ROOT_CACHE = 15.0, None, BoundedLRUTTLCache(max_entries=256)
+
+def invalidate_fs_git_root_cache() -> None:
+    _FS_GIT_ROOT_CACHE.clear()
+
+def _resolve_fs_git_root_sync(path: str, profile: Optional[str]) -> tuple[bool, Any]:
+    if (backend := _fs_backend(profile)) is not None:
+        return False, backend.git_root(path)
+    target = _fs_path(path)
+    try:
+        start = target if stat.S_ISDIR(target.stat().st_mode) else target.parent
+    except OSError:
+        start = target
+    return True, _fs_find_git_root(start)
 
 
 @router.get("/api/fs/git-root")
 async def fs_git_root(path: str, profile: Optional[str] = None):
-    backend = await asyncio.to_thread(_fs_backend, profile)
-    if backend is not None:
-        try:
-            return {"root": await asyncio.to_thread(backend.git_root, path)}
-        except Exception as exc:
-            _raise_fs_backend_error(exc)
-
-    def _run():
-        target = _fs_path(path)
-        try:
-            st = target.stat()
-            start = target if stat.S_ISDIR(st.st_mode) else target.parent
-        except OSError:
-            start = target
-        return {"root": _fs_find_git_root(start)}
-
-    return await asyncio.to_thread(_run)
+    from hermes_cli.config_backend import config_write_generation
+    from hermes_constants import hermes_home_key
+    ttl = _FS_GIT_ROOT_TEST_TTL_S if _FS_GIT_ROOT_TEST_TTL_S is not None else (0.0 if os.environ.get("PYTEST_CURRENT_TEST") is not None else _FS_GIT_ROOT_TTL_S)
+    key = (hermes_home_key(), config_write_generation(), profile or "", os.path.normcase(path))
+    if ttl > 0.0 and (cached := _FS_GIT_ROOT_CACHE.get(key)) is not _FS_GIT_ROOT_CACHE.sentinel:
+        record_route_cache_status("hit")
+        return {"root": cached}
+    try:
+        is_local, root = await _FS_GIT_ROOT_CACHE.run_singleflight(key, lambda: offload_probe(_resolve_fs_git_root_sync, path, profile))
+    except Exception as exc:  # health: allow BLE001 -- _raise_fs_backend_error maps SSH/backend errors to HTTPException or re-raises
+        _raise_fs_backend_error(exc)
+        raise
+    if is_local and ttl > 0.0:
+        _FS_GIT_ROOT_CACHE.put(key, root, ttl_s=ttl)
+    record_route_cache_status("miss")
+    return {"root": root}
 
 
 @router.get("/api/fs/default-cwd")

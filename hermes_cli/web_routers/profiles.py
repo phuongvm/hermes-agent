@@ -422,10 +422,25 @@ def _profiles_failed(errors: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
 
 from weakref import WeakSet as _WeakSet
 from hermes_cli.swr_cache import SingleflightSWRCache
+from tools.sliced_delegation import offload_status_probe, record_route_cache_status, swr_try_get_fresh
 
 _SESSIONS_SWR_CACHES: "_WeakSet[SingleflightSWRCache[Any]]" = _WeakSet()
 _SESSIONS_SWR_FP_DICTS: list[tuple[threading.Lock, dict[Any, Any]]] = []
 _SESSIONS_SWR_CACHES_LOCK = threading.Lock()
+
+
+def _peek_swr_miss_status(cache: SingleflightSWRCache[Any], key: Any, ttl: float) -> str:
+    if ttl <= 0:
+        return "miss"
+    entry = cache._get_entry(key)
+    now = cache._clock()
+    with entry.lock:
+        age = (now - entry.ts) if entry.has_value else float("inf")
+        if entry.state == "FRESH" and entry.has_value and age <= ttl:
+            return "hit"
+        if entry.has_value and age <= _SIDEBAR_MAX_STALE_S:
+            return "stale-revalidating"
+    return "miss"
 
 
 def _register_sessions_swr_cache(cache: SingleflightSWRCache[Any]) -> SingleflightSWRCache[Any]:
@@ -501,6 +516,7 @@ def _sidebar_singleflight_cache(
             _SESSIONS_SWR_FP_DICTS.append((fp_lock, fp_by_key))
 
     def _compute(key, args, kwargs, ttl):
+        record_route_cache_status(_peek_swr_miss_status(swr, key, ttl))
         return swr.get_or_compute(
             key,
             lambda _cancel: func(*args, **kwargs),
@@ -514,6 +530,23 @@ def _sidebar_singleflight_cache(
                 detail=f"{func.__name__} timed out",
             ),
         )
+
+    def _try_get_warm(*args, **kwargs) -> tuple[bool, Any]:
+        ttl = _SIDEBAR_CACHE_TTL_SECONDS
+        if ttl <= 0:
+            return False, None
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        key = _sessions_swr_scope_key(tuple(bound.arguments.items()))
+        hit, val = swr_try_get_fresh(swr, key, ttl_s=ttl)
+        if not hit:
+            return False, None
+        if fingerprint is not None:
+            with fp_lock:
+                stored_fp = fp_by_key.get(key, _missing_fp)
+            if stored_fp is _missing_fp or stored_fp != fingerprint(bound.arguments):
+                return False, None
+        return True, val
 
     @functools.wraps(func)
     def wrapped(*args, **kwargs):
@@ -554,6 +587,7 @@ def _sidebar_singleflight_cache(
                     fp_by_key.pop(key, None)
             return res
 
+    wrapped.try_get_warm = _try_get_warm  # type: ignore[attr-defined]
     return wrapped
 
 
@@ -573,6 +607,79 @@ _PROFILES_SESSIONS_SWR_CACHE = _register_sessions_swr_cache(
         clock=lambda: time.monotonic(),
     )
 )
+_PROFILES_SESSIONS_FP_LOCK = threading.Lock()
+_PROFILES_SESSIONS_FP_BY_KEY: dict[Any, Any] = {}
+_MISSING_SESSIONS_FP = object()
+with _SESSIONS_SWR_CACHES_LOCK:
+    _SESSIONS_SWR_FP_DICTS.append((_PROFILES_SESSIONS_FP_LOCK, _PROFILES_SESSIONS_FP_BY_KEY))
+
+
+def _try_peek_warm_profiles_sessions(key: Any, normalized_profile: str) -> tuple[bool, Any]:
+    ttl = _SIDEBAR_CACHE_TTL_SECONDS
+    if ttl <= 0:
+        return False, None
+    hit, val = swr_try_get_fresh(_PROFILES_SESSIONS_SWR_CACHE, key, ttl_s=ttl)
+    if not hit:
+        return False, None
+    with _PROFILES_SESSIONS_FP_LOCK:
+        stored_fp = _PROFILES_SESSIONS_FP_BY_KEY.get(key, _MISSING_SESSIONS_FP)
+    if stored_fp is _MISSING_SESSIONS_FP:
+        return False, None
+    current_fp = _sidebar_targets_fingerprint(
+        "profiles_sessions_fp", normalized_profile, include_storage_state=True
+    )
+    return (True, val) if stored_fp == current_fp else (False, None)
+
+
+def _age_entry_for_swr_refresh(cache: SingleflightSWRCache[Any], key: Any, ttl: float) -> None:
+    entry = cache._get_entry(key)
+    now = cache._clock()
+    with entry.lock:
+        if entry.has_value and entry.state == "FRESH" and entry.in_flight is None and (now - entry.ts) <= ttl:
+            entry.ts = now - (ttl + 0.001)
+
+
+def _resolve_profiles_sessions_off_loop(
+    key: Any, normalized_profile: str, compute_kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    ttl = _SIDEBAR_CACHE_TTL_SECONDS
+    if ttl > 0:
+        current_fp = _sidebar_targets_fingerprint(
+            "profiles_sessions_fp", normalized_profile, include_storage_state=True
+        )
+        with _PROFILES_SESSIONS_FP_LOCK:
+            stored_fp = _PROFILES_SESSIONS_FP_BY_KEY.get(key, _MISSING_SESSIONS_FP)
+        if stored_fp is not _MISSING_SESSIONS_FP and stored_fp != current_fp:
+            _age_entry_for_swr_refresh(_PROFILES_SESSIONS_SWR_CACHE, key, ttl)
+    record_route_cache_status(_peek_swr_miss_status(_PROFILES_SESSIONS_SWR_CACHE, key, ttl))
+
+    def _run_compute(_cancel: threading.Event) -> dict[str, Any]:
+        snap_fp = (
+            _sidebar_targets_fingerprint(
+                "profiles_sessions_fp", normalized_profile, include_storage_state=True
+            )
+            if _SIDEBAR_CACHE_TTL_SECONDS > 0
+            else None
+        )
+        res = _compute_profiles_sessions(**compute_kwargs)
+        if _should_cache_sessions_payload(res) and snap_fp is not None:
+            with _PROFILES_SESSIONS_FP_LOCK:
+                _PROFILES_SESSIONS_FP_BY_KEY[key] = snap_fp
+        return res
+
+    return _PROFILES_SESSIONS_SWR_CACHE.get_or_compute(
+        key,
+        _run_compute,
+        should_cache=_should_cache_sessions_payload,
+        ttl_s=ttl,
+        swr_soft_deadline_s=_SIDEBAR_SWR_SOFT_DEADLINE_S,
+        cold_timeout_s=_SIDEBAR_COLD_TIMEOUT_S,
+        max_stale_s=_SIDEBAR_MAX_STALE_S,
+        cold_timeout_error=lambda: HTTPException(
+            status_code=504,
+            detail="GET /api/profiles/sessions timed out",
+        ),
+    )
 
 
 def _fold_case(text: str) -> str:
@@ -755,7 +862,7 @@ def _compute_profiles_sessions(
 
 
 @sessions_router.get("/api/profiles/sessions")
-def get_profiles_sessions(
+async def get_profiles_sessions(
     request: Request = None,
     # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
     # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
@@ -808,19 +915,13 @@ def get_profiles_sessions(
         ("active_before", resolved_active_before),
         ("max_messages", resolved_max_messages),
         ("exclude_pinned", bool(exclude_pinned)),
-        (
-            "targets_fp",
-            _sidebar_targets_fingerprint(
-                "profiles_sessions_fp", normalized_profile, include_storage_state=True
-            )
-            if _SIDEBAR_CACHE_TTL_SECONDS > 0
-            else None,
-        ),
     )
     key = _sessions_swr_scope_key(bound_args)
-    body = _PROFILES_SESSIONS_SWR_CACHE.get_or_compute(
-        key,
-        lambda _cancel: _compute_profiles_sessions(
+    hit, body = _try_peek_warm_profiles_sessions(key, normalized_profile)
+    if hit:
+        record_route_cache_status("hit")
+    else:
+        compute_kwargs = dict(
             limit=resolved_limit,
             offset=resolved_offset,
             min_messages=int(min_messages),
@@ -835,17 +936,10 @@ def get_profiles_sessions(
             active_before=resolved_active_before,
             max_messages=resolved_max_messages,
             exclude_pinned=bool(exclude_pinned),
-        ),
-        should_cache=_should_cache_sessions_payload,
-        ttl_s=_SIDEBAR_CACHE_TTL_SECONDS,
-        swr_soft_deadline_s=_SIDEBAR_SWR_SOFT_DEADLINE_S,
-        cold_timeout_s=_SIDEBAR_COLD_TIMEOUT_S,
-        max_stale_s=_SIDEBAR_MAX_STALE_S,
-        cold_timeout_error=lambda: HTTPException(
-            status_code=504,
-            detail="GET /api/profiles/sessions timed out",
-        ),
-    )
+        )
+        body = await offload_status_probe(
+            _resolve_profiles_sessions_off_loop, key, normalized_profile, compute_kwargs
+        )
     if request is None:
         return body
     # Function-level import: the same sibling-router pattern files.py uses for
@@ -998,7 +1092,7 @@ def _sidebar_sessions_payload(
 
 
 @sessions_router.get("/api/profiles/sessions/sidebar")
-def get_profiles_sessions_sidebar(
+async def get_profiles_sessions_sidebar(
     request: Request = None,
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
     cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None):
@@ -1009,10 +1103,19 @@ def get_profiles_sessions_sidebar(
     changed nothing answers 304 off the cached payload: zero bytes, no profile re-scan.
     An in-process call without a request keeps the plain dict contract.
     """
-    body = _sidebar_sessions_payload(
-        recents_profile=recents_profile, recents_limit=recents_limit,
-        recents_exclude=recents_exclude, cron_limit=cron_limit,
-        messaging_limit=messaging_limit, messaging_exclude=messaging_exclude)
+    call_kwargs = dict(
+        recents_profile=recents_profile,
+        recents_limit=recents_limit,
+        recents_exclude=recents_exclude,
+        cron_limit=cron_limit,
+        messaging_limit=messaging_limit,
+        messaging_exclude=messaging_exclude,
+    )
+    hit, body = _sidebar_sessions_payload.try_get_warm(**call_kwargs)  # type: ignore[attr-defined]
+    if hit:
+        record_route_cache_status("hit")
+    else:
+        body = await offload_status_probe(_sidebar_sessions_payload, **call_kwargs)
     if request is None:
         return body
     # Function-level import: the same sibling-router pattern files.py uses for

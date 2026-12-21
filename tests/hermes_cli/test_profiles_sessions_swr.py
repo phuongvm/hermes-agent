@@ -91,9 +91,11 @@ def test_concurrent_profiles_sessions_burst_executes_single_scan_and_returns_def
     assert {row["id"] for row in bodies[0]["sessions"]} == {"default-s1", "worker-s1"}
 
     # Mutate returned dict in-process via direct endpoint call to verify defensive copy isolation
-    direct_1 = profiles_routes.get_profiles_sessions(limit=20, offset=0, profile="all")
+    import asyncio
+
+    direct_1 = asyncio.run(profiles_routes.get_profiles_sessions(limit=20, offset=0, profile="all"))
     direct_1["sessions"][0]["id"] = "mutated-id"
-    direct_2 = profiles_routes.get_profiles_sessions(limit=20, offset=0, profile="all")
+    direct_2 = asyncio.run(profiles_routes.get_profiles_sessions(limit=20, offset=0, profile="all"))
     assert {row["id"] for row in direct_2["sessions"]} == {"default-s1", "worker-s1"}
     assert len(scans) == 1
 

@@ -328,3 +328,72 @@ async def test_board_endpoint_offloads_get_current_board_and_serves_db_sig_etag_
         assert r_after.status_code == 200
         assert r_after.headers.get("etag") != etag1
         assert list_tasks_calls["n"] == 2
+
+
+def test_kanban_board_and_active_workers_stay_x_cache_hit_past_15s_until_db_mutates(
+    kanban_env, monkeypatch
+):
+    """Task 7.1: _BOARD_SNAPSHOT_CACHE and _ACTIVE_WORKERS_CACHE use ttl_s=None (pure _board_db_signature) so idle boards remain X-Cache: hit after 300s while mutations invalidate immediately."""
+    from contextlib import closing
+
+    client, _tmp_path, _home, clock = kanban_env
+    assert kapi._BOARD_SNAPSHOT_CACHE_TTL_S is None
+    assert kapi._ACTIVE_WORKERS_CACHE_TTL_S is None
+
+    create_resp = client.post(
+        "/api/plugins/kanban/tasks",
+        json={"title": "Idle board card", "status": "todo"},
+    )
+    assert create_resp.status_code in (200, 201)
+
+    kapi.reset_kanban_api_caches_for_tests()
+    sql_connects: list[str] = []
+    real_connect = kbc.connect
+
+    def spy_connect(*args, **kwargs):
+        sql_connects.append("connect")
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(kbc, "connect", spy_connect)
+
+    b1 = client.get("/api/plugins/kanban/board")
+    w1 = client.get("/api/plugins/kanban/workers/active")
+    assert b1.status_code == 200 and b1.headers.get("x-cache") == "miss"
+    assert w1.status_code == 200 and w1.headers.get("x-cache") == "miss"
+    b_etag = b1.headers.get("etag")
+    w_etag = w1.headers.get("etag")
+    assert b_etag and w_etag
+    sql_connects.clear()
+
+    # Advance 300.0s (> former 15.0s TTL) with zero DB mutations: must remain X-Cache: hit with 0 SQLite connects!
+    clock.now += 300.0
+    b2 = client.get("/api/plugins/kanban/board")
+    w2 = client.get("/api/plugins/kanban/workers/active")
+    assert b2.status_code == 200 and b2.headers.get("x-cache") == "hit"
+    assert w2.status_code == 200 and w2.headers.get("x-cache") == "hit"
+    b304 = client.get("/api/plugins/kanban/board", headers={"If-None-Match": b_etag})
+    w304 = client.get("/api/plugins/kanban/workers/active", headers={"If-None-Match": w_etag})
+    assert b304.status_code == 304 and b304.headers.get("x-cache") == "hit"
+    assert w304.status_code == 304 and w304.headers.get("x-cache") == "hit"
+    assert sql_connects == []
+
+    # Mutate SQLite DB directly (external commit) -> immediate X-Cache: miss on both endpoints!
+    monkeypatch.setattr(kbc, "connect", real_connect)
+    with closing(real_connect()) as conn:
+        tid = kb.create_task(conn, title="Mutated card", assignee="coder")
+        conn.execute(
+            "UPDATE tasks SET status = 'running', worker_pid = 9999, claim_lock = 'lk9' WHERE id = ?",
+            (tid,),
+        )
+        conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, claim_lock, worker_pid, started_at) "
+            "VALUES (?, 'coder', 'running', 'lk9', 9999, 1700000500)",
+            (tid,),
+        )
+        conn.commit()
+
+    b_after = client.get("/api/plugins/kanban/board")
+    w_after = client.get("/api/plugins/kanban/workers/active")
+    assert b_after.status_code == 200 and b_after.headers.get("x-cache") == "miss"
+    assert w_after.status_code == 200 and w_after.headers.get("x-cache") == "miss"
+    assert w_after.json()["count"] == 1

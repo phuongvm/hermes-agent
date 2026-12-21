@@ -8,11 +8,14 @@ import asyncio
 import concurrent.futures
 import contextvars
 import logging
-from typing import Optional
+import os
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException
 
+from hermes_cli.swr_cache import SingleflightSWRCache
 from hermes_cli.web_deps import LateState, late
+from tools.sliced_delegation import record_route_cache_status, swr_try_get_fresh
 from hermes_cli.web_server_config import (
     InventoryAdapterProtocol, InventoryRequest, SubprocessInventoryError,
     _AUX_TASK_SLOTS, _UNSET, _apply_model_assignment_sync, _dashboard_code_skew_guard,
@@ -36,6 +39,50 @@ save_config = late("save_config", "hermes_cli.config")
 require_readable_config_before_write = late("require_readable_config_before_write", "hermes_cli.config")
 get_inventory_adapter = late("get_inventory_adapter", "hermes_cli.web_server_config")
 _inventory_adapter: Optional[InventoryAdapterProtocol] = None
+
+_MODEL_OPTIONS_TTL_S = 15.0
+_MODEL_OPTIONS_TEST_TTL_S: Optional[float] = None
+_MODEL_OPTIONS_SWR: SingleflightSWRCache[dict[str, Any]] = SingleflightSWRCache(
+    name="model-options",
+    ttl_s=_MODEL_OPTIONS_TTL_S,
+    swr_soft_deadline_s=0.5,
+    max_stale_s=60.0,
+    cold_timeout_s=25.0,
+    max_entries=32,
+    max_workers=2,
+)
+
+
+def invalidate_model_options_cache() -> None:
+    _MODEL_OPTIONS_SWR.invalidate()
+
+
+def _effective_model_options_ttl_s() -> float:
+    if _MODEL_OPTIONS_TEST_TTL_S is not None:
+        return float(_MODEL_OPTIONS_TEST_TTL_S)
+    return 0.0 if os.environ.get("PYTEST_CURRENT_TEST") is not None else _MODEL_OPTIONS_TTL_S
+
+
+def _model_options_cache_key(
+    profile: Optional[str],
+    explicit_only: bool,
+    include_unconfigured: bool,
+    picker_usage: bool,
+) -> tuple[str, str, int, bool, bool, bool]:
+    from hermes_cli.config import get_hermes_home
+    from hermes_cli.config_backend import config_write_generation
+    from hermes_cli.web_server_profiles import _is_current_profile
+    from hermes_constants import hermes_home_key
+
+    norm_profile = "" if _is_current_profile(profile) else (profile or "").strip()
+    return (
+        hermes_home_key(get_hermes_home()),
+        norm_profile,
+        int(config_write_generation()),
+        bool(explicit_only),
+        bool(include_unconfigured),
+        bool(picker_usage is True),
+    )
 
 
 _EMPTY_MODEL_INFO: dict = {
@@ -189,10 +236,10 @@ async def get_model_options(
     /api/model/set writes. ``refresh`` busts the per-provider model-id disk cache
     (picker's explicit "Refresh Models"); normal opens stay on the 1h cache."""
     with http_failure("GET /api/model/options failed", 500, detail="Failed to list model options"):
-        from gateway.code_skew import detect_code_skew
+        from gateway.code_skew import async_code_skew_snapshot
 
-        skew = detect_code_skew()
-        skew_msg = _dashboard_code_skew_guard()
+        _, skew = await async_code_skew_snapshot(include_disk_commit=False)
+        skew_msg = _dashboard_code_skew_guard(skew=skew)
         if skew is not None or skew_msg:
             detail_msg = skew_msg or (
                 f"This process is running code from {skew[0]} but the checkout on disk is now {skew[1]}."
@@ -236,7 +283,26 @@ async def get_model_options(
                     load_picker_context(), explicit_only=bool(explicit_only), picker_usage=picker_usage is True,
                     include_unconfigured=bool(include_unconfigured), refresh=bool(refresh))
 
-        return await run_in_threadpool(_build_payload_scoped)
+        ttl = _effective_model_options_ttl_s()
+        if refresh or ttl <= 0.0:
+            record_route_cache_status("bypass" if refresh else "miss")
+            return await run_in_threadpool(_build_payload_scoped)
+
+        cache_key = _model_options_cache_key(profile, explicit_only, include_unconfigured, picker_usage)
+        hit, warm = swr_try_get_fresh(_MODEL_OPTIONS_SWR, cache_key, ttl_s=ttl)
+        if hit:
+            record_route_cache_status("hit")
+            return warm
+
+        payload = await run_in_threadpool(
+            lambda: _MODEL_OPTIONS_SWR.get_or_compute(
+                cache_key,
+                lambda _cancel: _build_payload_scoped(),
+                ttl_s=ttl,
+            )
+        )
+        record_route_cache_status("miss")
+        return payload
 
 
 def _nous_recommended_default() -> dict:
