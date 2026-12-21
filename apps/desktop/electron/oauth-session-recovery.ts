@@ -54,6 +54,7 @@
 import { readJsonErrorBody, readStatusCode } from './api-transport'
 import { isSessionTokenCookieName } from './connection-config'
 import { retryCookie401WithLogin } from './oauth-rest-request'
+import type { RemoteReauthLatch } from './remote-reauth-latch'
 import { originKeyFor, type RemoteSessionCookieStore } from './remote-session-cookies'
 
 interface JarCookie {
@@ -98,6 +99,8 @@ export interface SessionCookieRecoveryDeps<T> {
   mirror: Pick<RemoteSessionCookieStore, 'clear' | 'forget' | 'recordFromJar'>
   /** The owner this address resolves to right now. */
   owner: () => SessionCookieOwner
+  /** Optional per-(partition, origin) latch engaging after silent re-login fails on a 401. */
+  reauthLatch?: RemoteReauthLatch
 }
 
 /** The session-token cookies in a `Cookie` header Desktop built, name to value. */
@@ -180,7 +183,14 @@ export function requestWithSessionCookieRecovery<T>(
   deps: SessionCookieRecoveryDeps<T>
 ): Promise<T> {
   const origin = originKeyFor(url) ?? url
-  const { mirror } = deps
+  const { mirror, reauthLatch } = deps
+  const { partition: initialPartition } = deps.owner()
+
+  if (reauthLatch?.isLatched(initialPartition, origin)) {
+    return Promise.reject(reauthLatch.getLatchedError(initialPartition, origin)!)
+  }
+
+  let shortCircuitedLatched: Error | null = null
 
   const attempt = async (): Promise<T> => {
     const sent: { header: string; owner?: SessionCookieOwner } = { header: '' }
@@ -229,12 +239,26 @@ export function requestWithSessionCookieRecovery<T>(
         }
       },
       login: async () => {
+        const { partition: loginPartition } = deps.owner()
+
+        if (reauthLatch?.isLatched(loginPartition, origin)) {
+          shortCircuitedLatched = reauthLatch.getLatchedError(loginPartition, origin)
+          throw shortCircuitedLatched
+        }
+
         try {
           await deps.login(origin)
         } catch (reloginError) {
-          deps.log(
-            `Remote session re-login after 401 failed for ${new URL(url).host}: ${(reloginError as Error)?.message || reloginError}`
-          )
+          const { partition: failedPartition } = deps.owner()
+
+          if (reauthLatch?.isLatched(failedPartition, origin)) {
+            shortCircuitedLatched = reauthLatch.getLatchedError(failedPartition, origin)
+          } else {
+            deps.log(
+              `Remote session re-login after 401 failed for ${new URL(url).host}: ${(reloginError as Error)?.message || reloginError}`
+            )
+            reauthLatch?.latch(failedPartition, origin, error, reloginError)
+          }
 
           throw reloginError
         }
@@ -245,12 +269,15 @@ export function requestWithSessionCookieRecovery<T>(
         try {
           const { jar, partition } = deps.owner()
 
+          reauthLatch?.clear(partition, origin)
           mirror.recordFromJar(partition, origin, await jar?.get({ url: origin }))
         } catch (seedError) {
           deps.log(`Remote session cookie mirror capture failed: ${(seedError as Error)?.message || seedError}`)
         }
       },
       retry: attempt
+    }).catch(finalError => {
+      throw shortCircuitedLatched ?? finalError
     })
   )
 }

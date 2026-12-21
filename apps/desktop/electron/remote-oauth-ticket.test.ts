@@ -104,12 +104,20 @@ describe('resolveRemoteOauthTicket', () => {
 
     const ambiguous = await mintThrowing(new Error('socket hang up'))
     const http500 = await mintThrowing(Object.assign(new Error('500: upstream'), { statusCode: 500 }))
+    const http502 = await mintThrowing(Object.assign(new Error('502: Bad Gateway'), { statusCode: 502 }))
+    const http503NotReady = await mintThrowing(
+      Object.assign(new Error('503: {"error":"gateway_not_ready","state":"starting"}'), { statusCode: 503 })
+    )
+    const http530 = await mintThrowing(Object.assign(new Error('530: Argo Tunnel error'), { statusCode: 530 }))
 
     expect(timeout).toBeInstanceOf(Error)
     expect(refused).toBeInstanceOf(Error)
     expect(dns).toBeInstanceOf(Error)
     expect(ambiguous).toBeInstanceOf(Error)
     expect(http500).toBeInstanceOf(Error)
+    expect(http502).toBeInstanceOf(Error)
+    expect(http503NotReady).toBeInstanceOf(Error)
+    expect(http530).toBeInstanceOf(Error)
 
     if (
       !(
@@ -117,7 +125,10 @@ describe('resolveRemoteOauthTicket', () => {
         refused instanceof Error &&
         dns instanceof Error &&
         ambiguous instanceof Error &&
-        http500 instanceof Error
+        http500 instanceof Error &&
+        http502 instanceof Error &&
+        http503NotReady instanceof Error &&
+        http530 instanceof Error
       )
     ) {
       throw new Error('Expected transport rejections')
@@ -129,16 +140,23 @@ describe('resolveRemoteOauthTicket', () => {
     // Refused names the stopped-gateway case.
     expect(refused.message).toContain('connection was refused')
     expect(refused.message).not.toContain('timed out')
-    // Ambiguous / unknown transport keeps the legacy one-liner.
+    // Ambiguous / unknown transport without HTTP status keeps the legacy one-liner.
     expect(ambiguous.message).toBe(
       'Could not reach the remote Hermes gateway while refreshing its WebSocket ticket. Try reconnecting.'
     )
-    expect(http500.message).toBe(
-      'Could not reach the remote Hermes gateway while refreshing its WebSocket ticket. Try reconnecting.'
-    )
+    // HTTP 5xx faults surface exact status and structured cause while preserving statusCode.
+    expect(http500.message).toContain('(HTTP 500)')
+    expect((http500 as Error & { statusCode?: number }).statusCode).toBe(500)
+    expect(http502.message).toContain('(HTTP 502 Bad Gateway)')
+    expect((http502 as Error & { statusCode?: number }).statusCode).toBe(502)
+    expect(http503NotReady.message).toContain('(HTTP 503 gateway_not_ready)')
+    expect(http503NotReady.message.toLowerCase()).toContain('starting')
+    expect((http503NotReady as Error & { statusCode?: number }).statusCode).toBe(503)
+    expect(http530.message).toContain('(HTTP 530 tunnel offline)')
+    expect((http530 as Error & { statusCode?: number }).statusCode).toBe(530)
 
     // None of the transport classes may ever read as an auth failure.
-    for (const err of [timeout, refused, dns, ambiguous, http500]) {
+    for (const err of [timeout, refused, dns, ambiguous, http500, http502, http503NotReady, http530]) {
       expect(isReauthRequiredError(err)).toBe(false)
       expect((err as Error & { needsOauthLogin?: boolean }).needsOauthLogin).toBeUndefined()
     }

@@ -8,6 +8,9 @@ export const REMOTE_LIVENESS_TIMEOUT_MS = 10_000
 // reuse the background liveness budget so a quiet-box cold-start (~6-8s) can
 // finish instead of failing the probe and kicking off a reconnect storm.
 export const POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS = REMOTE_LIVENESS_TIMEOUT_MS
+// Fast-fail initial pooled socket probes so a half-open keep-alive socket
+// dropped silently by Cloudflare/NAT does not burn 10s before freshSocket runs.
+export const POOLED_REMOTE_DISPATCH_FAST_PROBE_TIMEOUT_MS = 3_500
 // Pause before the one confirmation probe a failed dispatch probe gets. Short
 // enough that a genuinely dead descriptor still fails fast; long enough for a
 // stalled pooled socket or a busy backend to stop being the answer.
@@ -142,6 +145,35 @@ export function describeProbeFailure(error: unknown): string {
   }
 
   return [...parts].join('; ')
+}
+
+function classifyStaleKeepaliveReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  const phaseMatch = /\(phase=([a-z_]+)\)/i.exec(message)
+
+  if (phaseMatch) {
+    return `timeout:phase=${phaseMatch[1].toLowerCase()}`
+  }
+
+  if (message.includes('Timed out connecting to Hermes backend') || /timed?\s*out/i.test(message)) {
+    return 'timeout'
+  }
+
+  const { code, statusCode } = (error ?? {}) as { code?: unknown; statusCode?: unknown }
+
+  if (typeof code === 'string' && code) {
+    return `code=${code}`
+  }
+
+  if (message.includes('socket hang up')) {
+    return 'socket_hang_up'
+  }
+
+  if (Number.isInteger(statusCode)) {
+    return `http_${statusCode}`
+  }
+
+  return 'probe_error'
 }
 
 // Nothing listens on the forward's local port any more: the tunnel is gone,
@@ -292,7 +324,7 @@ export async function ensureHealthyPooledRemoteBackendForDispatch<TConnection ex
     }
 
     try {
-      await probeDescriptorHealth(probe, connection, { timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS })
+      await probeDescriptorHealth(probe, connection, { timeoutMs: POOLED_REMOTE_DISPATCH_FAST_PROBE_TIMEOUT_MS })
     } catch (firstError) {
       if (isConnectionRefused(firstError) || currentConnectionPromise() !== connectionPromise) {
         throw firstError
@@ -340,7 +372,7 @@ export async function ensureHealthyPooledRemoteBackendForDispatch<TConnection ex
       }
 
       log?.(
-        `Pooled remote dispatch probe missed (${describeProbeFailure(firstError)}) but a fresh-socket confirmation answered; keeping descriptor.`
+        `[remote-liveness] stale-keepalive-recovered: fresh-socket confirmation answered after pooled probe miss (reason=${classifyStaleKeepaliveReason(firstError)}); keeping descriptor.`
       )
     }
 

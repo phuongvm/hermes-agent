@@ -18,12 +18,13 @@
 
 import assert from 'node:assert/strict'
 
-import { test } from 'vitest'
+import { describe, expect, it, test } from 'vitest'
 
 import { httpStatusError } from './api-transport'
 import { isReauthRequiredError } from './backend-health'
 import { isRetryableRemoteBootFailure, shouldLatchRemoteReauthFailure } from './backend-start-failure'
 import { gatewayTicketFailure, isGatewayAuthRejection, withTransientRetries } from './connection-config'
+import { RemoteReauthLatch } from './remote-reauth-latch'
 
 // --- composition: the real modules, in production order ------------------
 
@@ -68,4 +69,72 @@ test('FIX #95701: a native-bearer 401 is a confirmed, non-retryable reauth rejec
     false,
     'the boot progress must be non-retryable so the renderer never re-drives the boot'
   )
+})
+
+describe('RemoteReauthLatch', () => {
+  const partitionA = 'persist:hermes-remote-oauth-conn-a'
+  const partitionB = 'persist:hermes-remote-oauth-conn-b'
+  const origin1 = 'https://pi183.example.com'
+  const origin2 = 'https://pi120.example.com'
+
+  it('latches per (partition, origin) and tags the latched error for auth classification and log dedup', () => {
+    const latch = new RemoteReauthLatch()
+
+    expect(latch.isLatched(partitionA, origin1)).toBe(false)
+    expect(latch.getLatchedError(partitionA, origin1)).toBeNull()
+
+    const source401 = httpStatusError(401, '{"error":"unauthenticated","reason":"no_cookie"}')
+    const latched = latch.latch(partitionA, origin1, source401)
+
+    expect(latch.isLatched(partitionA, origin1)).toBe(true)
+    expect(latch.getLatchedError(partitionA, origin1)).toBe(latched)
+    expect(latched).toBeInstanceOf(Error)
+    expect(latched).not.toBe(source401)
+    expect((source401 as { reauthLatched?: boolean }).reauthLatched).toBeUndefined()
+    expect(latched.needsOauthLogin).toBe(true)
+    expect(latched.isReauthRequired).toBe(true)
+    expect(latched.reauthLatched).toBe(true)
+    expect(latched.statusCode).toBe(401)
+    expect(isGatewayAuthRejection(latched)).toBe(true)
+    expect(isReauthRequiredError(latched)).toBe(true)
+
+    // Partition and origin isolation
+    expect(latch.isLatched(partitionB, origin1)).toBe(false)
+    expect(latch.isLatched(partitionA, origin2)).toBe(false)
+  })
+
+  it('normalizes trailing slashes, paths, and default ports across latch, isLatched, clear, and clearOrigin', () => {
+    const latch = new RemoteReauthLatch()
+
+    latch.latch(partitionA, 'https://pi183.example.com:443/api/sessions/abc/', new Error('Silent sign-in failed'))
+    latch.latch(partitionB, 'https://pi183.example.com/', new Error('Silent sign-in failed'))
+    latch.latch(partitionA, 'http://10.0.0.7:80/api/status', new Error('Silent sign-in failed'))
+
+    expect(latch.isLatched(partitionA, 'https://pi183.example.com')).toBe(true)
+    expect(latch.isLatched(partitionA, 'https://pi183.example.com:443/')).toBe(true)
+    expect(latch.isLatched(partitionB, 'https://pi183.example.com:443/login')).toBe(true)
+    expect(latch.isLatched(partitionA, 'http://10.0.0.7/')).toBe(true)
+
+    // Stage 1C hardening: clearOrigin normalizes via originKeyFor so trailing slashes/default ports match
+    expect(latch.clearOrigin('https://pi183.example.com:443/')).toBe(2)
+    expect(latch.isLatched(partitionA, 'https://pi183.example.com')).toBe(false)
+    expect(latch.isLatched(partitionB, 'https://pi183.example.com')).toBe(false)
+    expect(latch.isLatched(partitionA, 'http://10.0.0.7')).toBe(true)
+
+    expect(latch.clear(partitionA, 'http://10.0.0.7:80/')).toBe(true)
+    expect(latch.clear(partitionA, 'http://10.0.0.7')).toBe(false)
+    expect(latch.isLatched(partitionA, 'http://10.0.0.7')).toBe(false)
+  })
+
+  it('clears all latched entries on clearAll()', () => {
+    const latch = new RemoteReauthLatch()
+
+    latch.latch(partitionA, origin1, 'Sign in required')
+    latch.latch(partitionB, origin2, 'Sign in required')
+
+    latch.clearAll()
+
+    expect(latch.isLatched(partitionA, origin1)).toBe(false)
+    expect(latch.isLatched(partitionB, origin2)).toBe(false)
+  })
 })

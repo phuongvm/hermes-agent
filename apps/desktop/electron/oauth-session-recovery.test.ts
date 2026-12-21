@@ -5,6 +5,7 @@ import { cookiesHaveSession } from './connection-config'
 import { loginFlightKey, OauthLoginFlights } from './oauth-login-flights'
 import { type OauthLoginWindowLike, startOauthLoginWindow } from './oauth-login-window'
 import { requestWithSessionCookieRecovery, unreadSessionCookieNames } from './oauth-session-recovery'
+import { RemoteReauthLatch } from './remote-reauth-latch'
 import { RemoteSessionCookieStore } from './remote-session-cookies'
 
 const ORIGIN = 'http://10.0.0.7:9119'
@@ -106,7 +107,9 @@ function desktop(opts: {
   origin?: string
   readsCookie: (name: string) => boolean
   reason?: string
+  reauthLatch?: RemoteReauthLatch
   slowJar?: boolean
+  transientError?: Error | null
   whilePending?: (attempt: number) => void
 }) {
   const origin = opts.origin ?? ORIGIN
@@ -116,10 +119,13 @@ function desktop(opts: {
   let current: { jar: FakeJar; partition: string } = { jar, partition: PARTITION }
   const mirror = new RemoteSessionCookieStore()
   const flights = new OauthLoginFlights()
+  const reauthLatch = opts.reauthLatch
+  const logs: string[] = []
   const sentCookieHeaders: (string | null)[] = []
   const windows: ReturnType<typeof fakeWindow>[] = []
   // What Chromium attaches from the jar by itself; the #61457 fault is that it sometimes does not.
   let networkAttachesJar = true
+  let transientFailure: Error | null = opts.transientError ?? null
 
   const gateReads = (names: string[]) => names.some(opts.readsCookie)
   const hasSessionCookie = async () => cookiesHaveSession(await current.jar.get({ url: origin }))
@@ -140,8 +146,13 @@ function desktop(opts: {
           hasSessionCookie,
           isExpectedNavigationAbort: () => false,
           loadOptionsFor: () => undefined,
-          log: () => {},
-          onLanded: () => void session.get({ url: origin }).then(found => mirror.recordFromJar(partition, origin, found))
+          log: msg => logs.push(msg),
+          onLanded: () => {
+            if (!background) {
+              reauthLatch?.clear(partition, origin)
+            }
+            void session.get({ url: origin }).then(found => mirror.recordFromJar(partition, origin, found))
+          }
         }
       )
     })
@@ -169,6 +180,10 @@ function desktop(opts: {
 
           opts.whilePending?.(sentCookieHeaders.length)
 
+          if (transientFailure) {
+            throw transientFailure
+          }
+
           if (!gateReads(received)) {
             throw refusal(opts.reason ?? 'no_cookie', opts.mount)
           }
@@ -177,23 +192,29 @@ function desktop(opts: {
         },
         cookieLoginAllowed: opts.cookieLoginAllowed,
         hostShared: () => opts.hostShared ?? false,
-        log: () => {},
+        log: msg => logs.push(msg),
         login: () => openLoginWindow(true),
         loginRunning: partition => flights.isRunning(loginFlightKey(partition, origin)),
         mirror,
-        owner: () => current
+        owner: () => current,
+        reauthLatch
       }
     )
 
   return {
     hasSessionCookie,
     jar,
+    logs,
     mintTicket,
     mirror,
     openLoginWindow,
+    reauthLatch,
     sentCookieHeaders,
     ticketUrl,
     windows,
+    clearTransientFailure: () => {
+      transientFailure = null
+    },
     dropJarFromNetwork: () => {
       networkAttachesJar = false
     },
@@ -394,4 +415,84 @@ test('a sign-in that landed in another partition is retried with that partition\
   expect(app.sentCookieHeaders).toEqual([null, `${fresh[0]}=new-at; ${fresh[1]}=new-rt`])
   expect(app.mirror.cookieHeaderFor(PARTITION, TICKET_URL)).toBeNull()
   expect(jarNames(app)).toEqual(['hermes_session_at', 'hermes_session_rt'])
+})
+
+test('latches (partition, origin) after silent re-login fails on 401, short-circuiting background bursts until interactive sign-in clears it', async () => {
+  const reauthLatch = new RemoteReauthLatch()
+  const validAtName = `hermes_session_at_${GATEWAY}`
+  const app = desktop({
+    jar: [],
+    readsCookie: name => name === validAtName,
+    reason: 'invalid_or_expired_session',
+    reauthLatch
+  })
+
+  // Request #1 hits 401, runs silent re-login once, fails, logs once, and engages the latch.
+  await expect(app.mintTicket()).rejects.toMatchObject({ statusCode: 401 })
+  expect(reauthLatch.isLatched(PARTITION, ORIGIN)).toBe(true)
+  expect(app.sentCookieHeaders).toHaveLength(1)
+  expect(app.windows).toHaveLength(1)
+  expect(app.logs.filter(line => line.includes('Remote session re-login after 401 failed'))).toHaveLength(1)
+
+  // Requests #2..#10 short-circuit immediately with zero network attempts, zero silent login calls, and zero new logs.
+  const burst = await Promise.all(
+    Array.from({ length: 9 }, () => app.mintTicket().catch((error: unknown) => error))
+  )
+
+  for (const err of burst) {
+    expect(err).toMatchObject({
+      isReauthRequired: true,
+      needsOauthLogin: true,
+      reauthLatched: true,
+      statusCode: 401
+    })
+  }
+  expect(app.sentCookieHeaders).toHaveLength(1)
+  expect(app.windows).toHaveLength(1)
+  expect(app.logs.filter(line => line.includes('Remote session re-login after 401 failed'))).toHaveLength(1)
+
+  // Interactive sign-in sets a fresh access-token cookie and lands, clearing the latch so requests resume.
+  app.jar.cookies.push(cookie(validAtName, 'fresh-at'))
+  await app.openLoginWindow(false)
+  expect(reauthLatch.isLatched(PARTITION, ORIGIN)).toBe(false)
+
+  await expect(app.mintTicket()).resolves.toEqual({ ticket: 't-1' })
+  expect(app.sentCookieHeaders).toHaveLength(2)
+})
+
+test('concurrent in-flight 401 burst logs silent re-login failure once and tags joiners as reauthLatched without never latching on 502', async () => {
+  const reauthLatch = new RemoteReauthLatch()
+  const validName = `hermes_session_rt_${GATEWAY}`
+
+  // Transient 502 never engages the reauth latch.
+  const transientApp = desktop({
+    jar: [cookie(validName, 'live-rt')],
+    readsCookie: name => name === validName,
+    reauthLatch,
+    transientError: httpStatusError(502, 'Bad Gateway')
+  })
+
+  await expect(transientApp.mintTicket()).rejects.toMatchObject({ statusCode: 502 })
+  expect(reauthLatch.isLatched(PARTITION, ORIGIN)).toBe(false)
+  transientApp.clearTransientFailure()
+  await expect(transientApp.mintTicket()).resolves.toEqual({ ticket: 't-1' })
+
+  // Simultaneous 10-request 401 burst before latch engages: one silent login window, one log line, 9 latched joiners.
+  const concurrentLatch = new RemoteReauthLatch()
+  const burstApp = desktop({
+    jar: [],
+    readsCookie: name => name === validName,
+    reason: 'no_cookie',
+    reauthLatch: concurrentLatch
+  })
+
+  const outcomes = await Promise.all(
+    Array.from({ length: 10 }, () => burstApp.mintTicket().catch((error: unknown) => error))
+  )
+
+  expect(concurrentLatch.isLatched(PARTITION, ORIGIN)).toBe(true)
+  expect(burstApp.windows).toHaveLength(1)
+  expect(burstApp.logs.filter(line => line.includes('Remote session re-login after 401 failed'))).toHaveLength(1)
+  const latchedJoiners = outcomes.filter(err => Boolean((err as { reauthLatched?: boolean })?.reauthLatched))
+  expect(latchedJoiners).toHaveLength(9)
 })

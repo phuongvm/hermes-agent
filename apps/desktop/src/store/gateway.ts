@@ -104,11 +104,8 @@ export { useGatewayActivationEpoch } from '@/store/gateway-activation-epoch'
 // handleGatewayEvent, so background sessions keep painting. Single-profile users
 // only ever have the primary, so their path is byte-for-byte unchanged.
 
-// Dial intent callers attach to a user-initiated open. The canonical
-// `hermes gateway ensure` path has no local slot pool, so the hint changes
-// nothing about the dial itself; it survives as the option shape the SDK,
-// Settings scopes and session creation pass so an explicit user gesture stays
-// distinguishable from ambient hydration at the call site.
+// Dial intent callers attach to a user-initiated open so an explicit user
+// gesture stays distinguishable from ambient hydration at the call site.
 export type SpawnPriority = 'foreground' | 'background'
 
 export interface GatewayRequestOptions {
@@ -120,11 +117,20 @@ export interface GatewayRequestOptions {
 // All mutable singletons live in one HMR-stable container (gateway-registry-state.ts).
 const g = gatewayState()
 
-// Dev HMR can hand a newer module an older state-container shape. Keep the
-// generation ledger lazy so an already-open socket still survives the update.
+// Dev HMR can hand a newer module an older state-container shape; keep Sets lazy.
 const openedSecondaryScopes = (): Set<string> => (g.openedSecondaryScopes ??= new Set<string>())
-// Dev-HMR states predate this field, so read it through the same lazy accessor pattern.
 const reactivatingScopes = (): Set<string> => (g.reactivatingScopes ??= new Set<string>())
+const notifiedReauthConnectionIds = (): Set<string> =>
+  ((g as { notifiedReauthConnectionIds?: Set<string> }).notifiedReauthConnectionIds ??= new Set<string>())
+
+function notifySecondaryReauthOnce(entry: Secondary, error: unknown): void {
+  const reauthKey = entry.connectionId || entry.scope
+  const notified = notifiedReauthConnectionIds()
+  if (!notified.has(reauthKey)) {
+    notified.add(reauthKey)
+    notifyError(error, translateNow('boot.errors.gatewaySignInRequired'), { action: RECOVERY_ACTIONS.openGateways() })
+  }
+}
 
 // Re-exported as a stable binding: the atom instance lives in `g`, so every hot
 // reload of this module hands back the SAME atom subscribers are already wired
@@ -630,6 +636,8 @@ async function openSecondary(entry: Secondary, wake = false): Promise<void> {
 
   try {
     await pending
+    g.reauthFailures.delete(entry.scope)
+    notifiedReauthConnectionIds().delete(entry.connectionId || entry.scope)
     noteSecondaryCloudOutcome(entry, null)
   } catch (error) {
     if ((parksUntilSignIn(error) || isGatewayReauthError(error)) && g.secondaries.get(entry.scope) === entry) {
@@ -726,17 +734,11 @@ async function reconnectSecondary(entry: Secondary, wake = false): Promise<void>
     recordDialFailure(entry, error)
 
     if (isGatewayReauthError(error)) {
-      notifyError(error, translateNow('boot.errors.gatewaySignInRequired'), { action: RECOVERY_ACTIONS.openGateways() })
-
+      notifySecondaryReauthOnce(entry, error)
       return
     }
 
-    // The registry no longer knows this connection (removed while we were
-    // backing off), or Electron's deletion guard reports the profile itself
-    // gone/mid-delete. Both are permanent for this scoped socket — retrying
-    // forever can never succeed and hammers the spawn guard every backoff
-    // tick (#88769). Fail-stop: dispose the entry and evict it instead of an
-    // infinite 15s-cap retry loop.
+    // Permanent missing-connection or deleting-profile condition (#88769): fail-stop and evict.
     if ((entry.connectionId && isMissingConnectionError(error)) || isMissingProfileError(error)) {
       entry.reconnecting = false
       disposeSecondary(entry)
@@ -1996,19 +1998,12 @@ function closeSecondariesWhere(shouldClose: (entry: Secondary) => boolean): void
   restoreActiveToPrimaryIfEvicted()
 }
 
-/**
- * Close only profile sockets that follow the legacy v1 connection config.
- *
- * A global mode apply re-homes the primary backend, but registered connection
- * sockets are independent sources in the v2 registry. Closing every secondary
- * here would detach their sessions and arm `ws_orphan_reap` even though those
- * sources remain valid and reusable. Legacy profile sockets still need to be
- * retired because their endpoint is derived from the v1 config being changed.
- */
+/** Close only legacy v1 profile sockets; v2 registry connection sockets stay live across a global mode apply. */
 export function closeLegacySecondaryGateways(): void {
   for (const [scope, failure] of g.reauthFailures) {
     if (failure.connectionId === null) {
       g.reauthFailures.delete(scope)
+      notifiedReauthConnectionIds().delete(scope)
     }
   }
 
@@ -2044,7 +2039,9 @@ export async function redialProfileGateway(profile: string, { shown = false } = 
     const entry = g.secondaries.get(scope)
 
     // What failed on the route the profile left says nothing about its new one.
+    const previousReauth = g.reauthFailures.get(scope)
     g.reauthFailures.delete(scope)
+    notifiedReauthConnectionIds().delete(previousReauth?.connectionId || entry?.connectionId || scope)
     g.dialFailures.delete(scope)
 
     if (!entry || (scope === key && !isLegacySecondary(entry))) {
@@ -2098,6 +2095,7 @@ export function closeSecondaryGateways(): void {
   closeSecondariesWhere(() => true)
   openedSecondaryScopes().clear()
   g.reauthFailures.clear()
+  notifiedReauthConnectionIds().clear()
 }
 
 // A local profile can have two renderer-owned sockets: the legacy bare
@@ -2143,12 +2141,7 @@ export function retireLocalProfileGateways(profile: string): void {
   }
 }
 
-// Registry lifecycle: a connection was removed or materially edited. Removal disposes every scoped
-// secondary immediately (a removed remote/cloud source has no local process to die, so otherwise its
-// WebSocket streams ghost events). A material edit redials each profile through the normal open path so
-// fresh sockets target the NEW endpoint, but request/relay leases and mounted foreground runtimes keep
-// their old socket until they drain (a keep pin does not: relayLeased, not pinnedOpen); the active
-// scope re-activates when its replacement is safe to publish.
+// Registry lifecycle: dispose removed connections immediately; redial materially edited ones.
 export function disposeSecondariesForConnection(connectionId: string, opts: { redial?: boolean } = {}): void {
   const id = String(connectionId || '').trim()
   let activeInvalidated = false
@@ -2157,6 +2150,7 @@ export function disposeSecondariesForConnection(connectionId: string, opts: { re
     return
   }
 
+  notifiedReauthConnectionIds().delete(id)
   for (const [scope, failure] of g.reauthFailures) {
     if (failure.connectionId === id) {
       g.reauthFailures.delete(scope)

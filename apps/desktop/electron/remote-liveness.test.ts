@@ -4,6 +4,7 @@ import {
   ensureHealthyPooledRemoteBackendForDispatch,
   POOLED_DISPATCH_CONFIRM_MIN_TIMEOUT_MS,
   POOLED_REMOTE_DISPATCH_BUDGET_MS,
+  POOLED_REMOTE_DISPATCH_FAST_PROBE_TIMEOUT_MS,
   POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
   POWER_RESUME_REVALIDATION_HOLDOFF_MS,
   REMOTE_LIVENESS_FAILURE_LIMIT,
@@ -296,7 +297,9 @@ describe('revalidateRemoteConnection', () => {
 })
 
 describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
-  it('covers quiet-box cold-start and stays below the power-resume holdoff', () => {
+  it('covers quiet-box cold-start on confirmation, fast-fails initial pooled socket, and stays below the power-resume holdoff', () => {
+    expect(POOLED_REMOTE_DISPATCH_FAST_PROBE_TIMEOUT_MS).toBe(3_500)
+    expect(POOLED_REMOTE_DISPATCH_FAST_PROBE_TIMEOUT_MS).toBeLessThanOrEqual(4_000)
     expect(POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS).toBeGreaterThanOrEqual(REMOTE_LIVENESS_TIMEOUT_MS)
     expect(POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS).toBeGreaterThanOrEqual(8_000)
     expect(POWER_RESUME_REVALIDATION_HOLDOFF_MS).toBeGreaterThan(POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS)
@@ -320,7 +323,7 @@ describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
     ).resolves.toBe(healthy)
 
     expect(probe).toHaveBeenCalledWith(healthy, '/api/health', {
-      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS
+      timeoutMs: POOLED_REMOTE_DISPATCH_FAST_PROBE_TIMEOUT_MS
     })
     expect(retire).not.toHaveBeenCalled()
     expect(reconnect).not.toHaveBeenCalled()
@@ -359,7 +362,7 @@ describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
     ).resolves.toBe(replacement)
 
     expect(probe).toHaveBeenCalledWith(stale, '/api/health', {
-      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS
+      timeoutMs: POOLED_REMOTE_DISPATCH_FAST_PROBE_TIMEOUT_MS
     })
     expect(retire).toHaveBeenCalledOnce()
     expect(reconnect).toHaveBeenCalledOnce()
@@ -389,13 +392,13 @@ describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
     ).resolves.toBe(legacy)
 
     expect(probe).toHaveBeenCalledWith(legacy, '/api/status', {
-      timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS
+      timeoutMs: POOLED_REMOTE_DISPATCH_FAST_PROBE_TIMEOUT_MS
     })
     expect(retire).not.toHaveBeenCalled()
     expect(reconnect).not.toHaveBeenCalled()
   })
 
-  it('keeps a descriptor whose missed probe is answered by a fresh-socket confirmation', async () => {
+  it('keeps a descriptor whose missed probe is answered by a fresh-socket confirmation and logs structured recovery without timeout alert substring', async () => {
     const healthy = { baseUrl: 'http://127.0.0.1:49525', mode: 'remote' }
     const connectionPromise = Promise.resolve(healthy)
     const retire = vi.fn()
@@ -424,20 +427,56 @@ describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
       })
     ).resolves.toBe(healthy)
 
+    expect(probe).toHaveBeenNthCalledWith(1, healthy, '/api/health', {
+      timeoutMs: POOLED_REMOTE_DISPATCH_FAST_PROBE_TIMEOUT_MS
+    })
     expect(probe).toHaveBeenLastCalledWith(healthy, '/api/health', {
       timeoutMs: POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS,
       freshSocket: true
     })
     expect(retire).not.toHaveBeenCalled()
     expect(reconnect).not.toHaveBeenCalled()
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('socket hang up; errno ECONNRESET'))
+    expect(log).toHaveBeenCalledWith(
+      '[remote-liveness] stale-keepalive-recovered: fresh-socket confirmation answered after pooled probe miss (reason=code=ECONNRESET); keeping descriptor.'
+    )
+
+    log.mockClear()
+    const timeoutProbe = vi.fn(
+      async (_connection: unknown, _path: string, options: { freshSocket?: boolean; timeoutMs: number }) => {
+        if (!options.freshSocket) {
+          throw new Error(`Timed out connecting to Hermes backend after ${options.timeoutMs}ms (phase=response_wait)`)
+        }
+
+        return { ok: true }
+      }
+    )
+
+    await expect(
+      ensureHealthyPooledRemoteBackendForDispatch({
+        confirmDelay: async () => {},
+        connectionPromise,
+        currentConnectionPromise: () => connectionPromise,
+        log,
+        probe: timeoutProbe,
+        reconnect,
+        retire
+      })
+    ).resolves.toBe(healthy)
+
+    expect(log).toHaveBeenCalledWith(
+      '[remote-liveness] stale-keepalive-recovered: fresh-socket confirmation answered after pooled probe miss (reason=timeout:phase=response_wait); keeping descriptor.'
+    )
+    for (const [entry] of log.mock.calls) {
+      expect(String(entry)).not.toContain('Timed out connecting to Hermes backend after')
+    }
   })
 
   it.each([
     // [pause before the confirmation, confirmation timeout the gate must give]
-    [1_500, POOLED_REMOTE_DISPATCH_BUDGET_MS - 11_500],
+    [1_500, POOLED_REMOTE_DISPATCH_PROBE_TIMEOUT_MS],
+    [8_000, POOLED_REMOTE_DISPATCH_BUDGET_MS - 11_500],
     // A slow pause would leave less than a real liveness window: floor it.
-    [6_000, POOLED_DISPATCH_CONFIRM_MIN_TIMEOUT_MS]
+    [10_000, POOLED_DISPATCH_CONFIRM_MIN_TIMEOUT_MS]
   ])('fits a slow miss + confirmation into the WebSocket-mint budget (pause %ims)', async (pauseMs, expectedMs) => {
     const healthy = { baseUrl: 'http://127.0.0.1:49525', mode: 'remote' }
     let clock = 0
@@ -600,7 +639,7 @@ describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
       await expect(
         ensureHealthyPooledRemoteBackendForDispatch({
           confirmDelay: async () => {
-            clock += 1_500
+            clock += 8_000
           },
           connectionPromise,
           currentConnectionPromise: () => connectionPromise,
@@ -663,7 +702,7 @@ describe('ensureHealthyPooledRemoteBackendForDispatch', () => {
     const dispatch = () =>
       ensureHealthyPooledRemoteBackendForDispatch({
         confirmDelay: async () => {
-          clock += 1_500
+          clock += 8_000
         },
         connectionPromise,
         currentConnectionPromise: () => connectionPromise,

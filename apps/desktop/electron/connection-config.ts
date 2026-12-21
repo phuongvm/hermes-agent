@@ -37,7 +37,7 @@ import { PROFILE_ID_ARG_RE } from '../../shared/src/profile-id'
 //     (POST /api/auth/ws-ticket), so the session is still LIVE even with no
 //     AT cookie. A liveness check that looked only at the AT cookie would
 //     force a needless full re-login every ~15 min — hence cookiesHaveLiveSession.
-import { readStatusCode } from './api-transport'
+import { readJsonErrorBody, readStatusCode } from './api-transport'
 import { cloudSignInIpcSentinelOf } from './cloud-auth-errors'
 import { sharesHostBackend } from './host-backend-singleton'
 import { profileCollectionRoute, profileRouteSuffix } from './profile-routes'
@@ -159,6 +159,42 @@ export function gatewayTicketTransportMessage(error: unknown): string {
       'the connection was refused. The gateway process is likely down or listening on another port. ' +
       'Start the gateway (or fix its URL), then reconnect.'
     )
+  }
+
+  const status = readStatusCode(error)
+
+  if (status === 502) {
+    return (
+      'Could not reach the remote Hermes gateway while refreshing its WebSocket ticket ' +
+      '(HTTP 502 Bad Gateway). The upstream gateway or reverse proxy returned a bad gateway response. Try reconnecting.'
+    )
+  }
+
+  if (status === 503) {
+    const body = readJsonErrorBody(error)
+
+    if (body?.error === 'gateway_not_ready' || body?.state === 'starting') {
+      return (
+        'Could not reach the remote Hermes gateway while refreshing its WebSocket ticket ' +
+        '(HTTP 503 gateway_not_ready): the remote gateway is still starting. Try reconnecting shortly.'
+      )
+    }
+
+    return (
+      'Could not reach the remote Hermes gateway while refreshing its WebSocket ticket ' +
+      '(HTTP 503 Service Unavailable). Try reconnecting.'
+    )
+  }
+
+  if (status === 530) {
+    return (
+      'Could not reach the remote Hermes gateway while refreshing its WebSocket ticket ' +
+      '(HTTP 530 tunnel offline): the Cloudflare or reverse-proxy tunnel is disconnected. Restore the tunnel, then reconnect.'
+    )
+  }
+
+  if (Number.isInteger(status) && status >= 500 && status <= 599) {
+    return `Could not reach the remote Hermes gateway while refreshing its WebSocket ticket (HTTP ${status}). Try reconnecting.`
   }
 
   return 'Could not reach the remote Hermes gateway while refreshing its WebSocket ticket. Try reconnecting.'

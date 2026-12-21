@@ -24,6 +24,7 @@ import {
   isIdempotentMethod,
   isTransientTransportError,
   jsonAgentFor,
+  KEEPALIVE_IDLE_TIMEOUT_MS,
   shouldRetryRequest,
   withRequestDeadline,
   withRetry
@@ -38,6 +39,36 @@ function errWithCode(code: string, message = code): NodeJS.ErrnoException {
 
 afterAll(() => {
   destroyKeepaliveAgents()
+})
+
+describe('shared keep-alive JSON agents', () => {
+  it('configures bounded idle socket eviction (<= 30s) with LIFO scheduling while keeping freshSocket one-shot', () => {
+    expect(KEEPALIVE_IDLE_TIMEOUT_MS).toBe(20_000)
+    expect(KEEPALIVE_IDLE_TIMEOUT_MS).toBeLessThanOrEqual(30_000)
+
+    for (const protocol of ['http:', 'https:'] as const) {
+      const pooled = jsonAgentFor(protocol) as http.Agent & {
+        keepAlive?: boolean
+        keepAliveMsecs?: number
+        options?: http.AgentOptions
+        scheduling?: string
+      }
+
+      expect(jsonAgentFor(protocol)).toBe(pooled)
+      expect(pooled.keepAlive).toBe(true)
+      expect(pooled.keepAliveMsecs).toBe(10_000)
+      expect(pooled.maxSockets).toBe(50)
+      expect(pooled.scheduling).toBe('lifo')
+      expect(pooled.options?.scheduling).toBe('lifo')
+      expect(pooled.options?.timeout).toBe(KEEPALIVE_IDLE_TIMEOUT_MS)
+
+      const fresh = jsonAgentFor(protocol, true) as http.Agent & { keepAlive?: boolean }
+      expect(fresh).not.toBe(pooled)
+      expect(fresh.keepAlive).toBe(false)
+      expect(fresh.maxSockets).toBe(1)
+      fresh.destroy()
+    }
+  })
 })
 
 describe('isTransientTransportError', () => {

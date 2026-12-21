@@ -36,9 +36,21 @@
 import http from 'node:http'
 import https from 'node:https'
 
+// Evict idle keep-alive sockets before Cloudflare/NAT gateways silently drop
+// half-open TCP flows (~30-60s), and prefer the most recently active socket.
+const KEEPALIVE_IDLE_TIMEOUT_MS = 20_000
+
+const JSON_KEEPALIVE_AGENT_OPTIONS: http.AgentOptions = {
+  keepAlive: true,
+  keepAliveMsecs: 10_000,
+  maxSockets: 50,
+  scheduling: 'lifo',
+  timeout: KEEPALIVE_IDLE_TIMEOUT_MS
+}
+
 // JSON pool: many small concurrent calls (session lists, config, prompts).
-const HTTP_JSON_AGENT = new http.Agent({ keepAlive: true, maxSockets: 50 })
-const HTTPS_JSON_AGENT = new https.Agent({ keepAlive: true, maxSockets: 50 })
+const HTTP_JSON_AGENT = new http.Agent(JSON_KEEPALIVE_AGENT_OPTIONS)
+const HTTPS_JSON_AGENT = new https.Agent(JSON_KEEPALIVE_AGENT_OPTIONS)
 
 // Download pool: few long-lived streaming bodies. Isolated from the JSON pool
 // so saturating it with large file downloads can't block interactive calls.
@@ -474,6 +486,7 @@ export {
   isIdempotentMethod,
   isTransientTransportError,
   jsonAgentFor,
+  KEEPALIVE_IDLE_TIMEOUT_MS,
   readJsonErrorBody,
   readStatusCode,
   shouldRetryRequest,

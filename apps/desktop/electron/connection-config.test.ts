@@ -26,6 +26,7 @@ import {
   cookiesHaveSession,
   dispatchApiRequestRoute,
   gatewayTicketFailure,
+  gatewayTicketTransportMessage,
   gatewayWsUrlIpcResult,
   isGatewayAuthRejection,
   localProfileEntry,
@@ -1766,4 +1767,37 @@ test('FIX #95701: transport and server failures at the ticket mint stay retryabl
     assert.equal(wrapped.needsOauthLogin, undefined)
     assert.equal(wrapped.isReauthRequired, undefined)
   }
+})
+
+test('gatewayTicketTransportMessage surfaces exact HTTP 502, 503 gateway_not_ready, 503, 530 tunnel offline, and 5xx diagnostics while preserving socket-code copy', () => {
+  const err502 = httpStatusError(502, '<html>Bad Gateway</html>', 'Bad Gateway')
+  assert.match(gatewayTicketTransportMessage(err502), /\(HTTP 502 Bad Gateway\)/)
+
+  const err503Starting = httpStatusError(503, JSON.stringify({ error: 'gateway_not_ready', state: 'starting' }))
+  const msg503Starting = gatewayTicketTransportMessage(err503Starting)
+  assert.match(msg503Starting, /\(HTTP 503 gateway_not_ready\)/)
+  assert.match(msg503Starting, /starting/i)
+
+  const err503Generic = httpStatusError(503, 'Service Unavailable')
+  assert.match(gatewayTicketTransportMessage(err503Generic), /\(HTTP 503 Service Unavailable\)/)
+
+  const err530 = httpStatusError(530, 'Origin DNS error')
+  assert.match(gatewayTicketTransportMessage(err530), /\(HTTP 530 tunnel offline\)/)
+
+  const err504 = httpStatusError(504, 'Gateway Timeout')
+  assert.match(gatewayTicketTransportMessage(err504), /\(HTTP 504\)/)
+
+  const timeout = Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' })
+  assert.match(gatewayTicketTransportMessage(timeout), /timed out or the host could not be resolved/)
+
+  const dns = Object.assign(new Error('getaddrinfo ENOTFOUND gw.example.com'), { code: 'ENOTFOUND' })
+  assert.match(gatewayTicketTransportMessage(dns), /timed out or the host could not be resolved/)
+
+  const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+  assert.match(gatewayTicketTransportMessage(refused), /connection was refused/)
+
+  assert.equal(
+    gatewayTicketTransportMessage(new Error('socket hang up')),
+    'Could not reach the remote Hermes gateway while refreshing its WebSocket ticket. Try reconnecting.'
+  )
 })

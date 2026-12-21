@@ -19,6 +19,7 @@ import {
   setPrimaryGatewayConnectionId
 } from './gateway'
 import { liveSecondaryConnectionIds } from './gateway-live-secondaries'
+import { $notifications } from './notifications'
 import { requestForSessionProfile } from './session-request-router'
 
 // Real request router, registry and JSON-RPC client; only the browser network
@@ -141,6 +142,7 @@ beforeEach(async () => {
   vi.stubGlobal('WebSocket', NetworkSocket)
   sockets.length = 0
   history.length = 0
+  $notifications.set([])
   vi.clearAllMocks()
   ;(window as unknown as { hermesDesktop: unknown }).hermesDesktop = {
     getConnectionFor: vi.fn(async () => ({
@@ -168,6 +170,7 @@ beforeEach(async () => {
 })
 
 afterEach(() => {
+  $notifications.set([])
   closeSecondaryGateways()
   primary.close()
   setPrimaryGateway(null)
@@ -355,6 +358,79 @@ describe('background remote turn reconnect', () => {
     // One failed reconnect attempt parks the gateway: no backoff ladder, no new sockets.
     expect(getConnectionFor).toHaveBeenCalledTimes(1)
     expect(sockets.filter(socket => socket.url === remoteUrl)).toHaveLength(1)
+  })
+
+  it('deduplicates gatewaySignInRequired notifications per connectionId across repeated failures and re-arms after re-authentication', async () => {
+    const siblingUrl = 'wss://h2-remote.invalid/api/ws?profile=coder'
+    const getConnectionFor = vi.mocked(window.hermesDesktop!.getConnectionFor!)
+    const getGatewayWsUrlFor = vi.mocked(window.hermesDesktop!.getGatewayWsUrlFor!)
+
+    const oauthConn = (profile?: string | null) =>
+      ({
+        connectionId: owner.connectionId,
+        mode: 'remote' as const,
+        profile: profile || 'research',
+        authMode: 'oauth',
+        token: null,
+        wsUrl: profile === 'coder' ? siblingUrl : remoteUrl,
+        baseUrl: 'https://h2-remote.invalid'
+      }) as never
+
+    getConnectionFor.mockImplementation(async payload => oauthConn(payload.profile))
+    getGatewayWsUrlFor.mockImplementation(async payload => (payload.profile === 'coder' ? siblingUrl : remoteUrl))
+
+    const openResearch = openGatewayForAgent(owner.connectionId, 'research')
+    const openCoder = openGatewayForAgent(owner.connectionId, 'coder')
+    await vi.advanceTimersByTimeAsync(10)
+    await Promise.all([openResearch, openCoder])
+
+    const reauthFailure = new Error(
+      `Error invoking remote method 'hermes:connection:for': Error: Remote Hermes gateway uses OAuth, but you are not signed in. Open Settings → Gateway and click "Sign in", or switch back to Local.`
+    )
+    getConnectionFor.mockRejectedValue(reauthFailure)
+
+    // Both sibling sockets on the same connectionId drop and fail reconnect with reauth required.
+    sockets.find(socket => socket.url === remoteUrl)!.networkDrop()
+    sockets.find(socket => socket.url === siblingUrl)!.networkDrop()
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect($notifications.get()).toHaveLength(1)
+
+    // Re-authenticating and reopening the connection clears the dedup flag so a future sign-out notifies again.
+    getConnectionFor.mockImplementation(async payload => oauthConn(payload.profile))
+
+    const reopened = openGatewayForAgent(owner.connectionId, 'research', { spawnPriority: 'foreground' })
+    await vi.advanceTimersByTimeAsync(10)
+    await vi.dynamicImportSettled()
+    await vi.advanceTimersByTimeAsync(10)
+    await reopened
+
+    $notifications.set([])
+    getConnectionFor.mockRejectedValue(reauthFailure)
+
+    const latestResearchSocket = [...sockets].reverse().find(socket => socket.url === remoteUrl)!
+    latestResearchSocket.networkDrop()
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect($notifications.get()).toHaveLength(1)
+
+    // Explicit connection reset/dispose also clears the dedup flag.
+    disposeSecondariesForConnection(owner.connectionId)
+    $notifications.set([])
+
+    getConnectionFor.mockImplementation(async () => oauthConn('research'))
+    const reopenedAfterReset = openGatewayForAgent(owner.connectionId, 'research', { spawnPriority: 'foreground' })
+    await vi.advanceTimersByTimeAsync(10)
+    await vi.dynamicImportSettled()
+    await vi.advanceTimersByTimeAsync(10)
+    await reopenedAfterReset
+
+    getConnectionFor.mockRejectedValue(reauthFailure)
+    const postResetSocket = [...sockets].reverse().find(socket => socket.url === remoteUrl)!
+    postResetSocket.networkDrop()
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect($notifications.get()).toHaveLength(1)
   })
 
   it.each([

@@ -158,6 +158,7 @@ import { applyConnectionChange, cancelSshStateForward, teardownSshState } from '
 import {
   connectionInstallIds,
   evictConnectionCaches,
+  onConnectionEvicted,
   rosterSourceErrors,
   sshInventoryAttemptedAt,
   sshRosterCache
@@ -296,6 +297,7 @@ import {
   stopFind
 } from './find-in-page'
 import { createFirstRunSetupGate, type LocalSetupKind } from './first-run-setup-gate'
+import { FleetRosterBackoff } from './fleet-roster-backoff'
 import { createForkBackendJsonFetcher } from './fork-backend-json-fetch'
 import { registerFsIpc } from './fs-ipc'
 import { directoryExists, fileExists, isGitCheckout } from './fs-probes'
@@ -454,6 +456,7 @@ import { LEGACY_OAUTH_PARTITION, legacyJarHostShared, resolveOauthPartition } fr
 import {
   asUserWake,
   canShowInteractiveOauthLogin,
+  isUserWake,
   mintGatewayWsTicketWithRetries,
   requestWithOauthFallback,
   withoutInteractiveOauthLogin
@@ -497,6 +500,7 @@ import { FirstRunSetupResetError, runPrimaryBackendStartup } from './primary-bac
 import { joinPrimaryBoot, primaryBootRequest, primaryDialClaimKey, primaryProfileRestorable } from './primary-boot-join'
 import { rehomePrimaryConnection } from './primary-connection-rehome'
 import { PrimaryProfilePin, resolveLaunchProfile } from './primary-profile-pin'
+import { isSilentCooldownError, PrimaryRemoteBootBreaker } from './primary-remote-boot-breaker'
 import { connectPrimaryRemote } from './primary-remote-startup'
 import { applyDesktopIdentity, PRODUCT_IDENTITY } from './product-identity'
 import { backupSource, checkTransferBackend, invalidateLocalGatewayRoute, sendProfileApiRequest } from './profile-api-redial'
@@ -588,6 +592,7 @@ import {
   withRosterEnumerationDeadline
 } from './remote-oauth-ticket'
 import { createRemoteOwnerCache } from './remote-owner-cache'
+import { isLatchedReauthError, RemoteReauthLatch } from './remote-reauth-latch'
 import { remoteSessionCookies } from './remote-session-cookies'
 import {
   applyRemoteRequestHeaders,
@@ -5981,6 +5986,7 @@ function sendOpenFolderRequested() {
 // renderer's WebSocket to the local backend; the renderer reconnects on this
 // signal so the chat composer doesn't stay stuck on "Starting Hermes...".
 function sendPowerResume() {
+  primaryRemoteBootBreaker.reset()
   if (!mainWindow || mainWindow.isDestroyed()) {
     return
   }
@@ -6832,15 +6838,9 @@ async function clearOauthSession(baseUrl): Promise<boolean> {
   }
 }
 
-// Open a gateway login window in the OAuth session partition; window mechanics
-// and the silent/background contract live in oauth-login-window.ts. A refused
-// background request is never a user gesture, so `background` (or a
-// withoutInteractiveOauthLogin scope) keeps the window hidden; only a
-// user-driven caller may show one. oauth-login-flights.ts keeps one flow per
-// cookie jar, so a burst of callers shares one window. Hermes Cloud agents
-// never come here: they sign in through the system browser and the portal's
-// token exchange (portal-session.ts, cloud-agent-auth.ts).
+// Single-flight OAuth login flows + confirmed-reauth latch per (partition, origin) cookie jar.
 const oauthLoginFlights = new OauthLoginFlights()
+const remoteReauthLatch = new RemoteReauthLatch()
 
 function openOauthLoginWindow(
   baseUrl,
@@ -6888,8 +6888,12 @@ function openOauthLoginWindow(
           return oauthLoginLoadUrlOptions(loginHeaders)
         },
         log: rememberLog,
-        // #61457: mirror the fresh cookies before the jar can drop them again.
-        onLanded: () => void captureRemoteSessionCookiesIntoMirror(sess, partition, baseUrl),
+        onLanded: () => {
+          if (!unattended) {
+            remoteReauthLatch.clear(partition, baseUrl)
+          }
+          void captureRemoteSessionCookiesIntoMirror(sess, partition, baseUrl)
+        },
         // A crashed sign-in renderer never settles the promise; log it (#81290).
         onWindowCreated: win =>
           installWindowRendererLifecycle(win as BrowserWindow, { kind: 'oauth', callbacks: { log: rememberLog } })
@@ -7037,7 +7041,8 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
       }),
     loginRunning: (jar, origin) => oauthLoginFlights.isRunning(loginFlightKey(jar, origin)),
     mirror: remoteSessionCookies,
-    owner
+    owner,
+    reauthLatch: remoteReauthLatch
   })
 }
 
@@ -8169,23 +8174,20 @@ async function saveRegistryConnection(input: any = {}) {
 
   writeDesktopConnectionsRegistry(upsertConnection(registry, entry))
 
-  // A dial-material edit (endpoint/auth/ssh routing — NOT a label rename)
-  // leaves pooled backends under `conn:<id>::*` and renderer sockets pointing
-  // at the OLD target while the UI shows the new one. Recycle them: stop this
-  // connection's pooled backends/tunnels and tell renderers to dispose+redial
-  // their secondaries for this connection id.
+  // Recycle pooled backends/tunnels and renderer secondaries on dial-material edits; otherwise broadcast 'saved' (#95393).
   if (existing && connectionDialFieldsChanged(existing, entry)) {
-    // The id now names a different machine: its cached roster/identity (and agents' grants) describe the old
-    // one, even if the teardown throws; a cached ssh inventory is never retried (`shouldRetrySshInventory`).
+    if (existing.url) {
+      remoteReauthLatch.clearOrigin(existing.url)
+    }
+    if (entry.url) {
+      remoteReauthLatch.clearOrigin(entry.url)
+    }
+    if (registry.primary === entry.id) {
+      primaryRemoteBootBreaker.reset()
+    }
     await stopRegistryConnectionBackends(entry.id).finally(() => evictConnectionCaches(entry.id))
     broadcastConnectionsChanged({ connectionId: entry.id, reason: 'updated' })
   } else {
-    // Every OTHER successful save (a brand-new connection, a label rename)
-    // must still republish the registry snapshot, or windows that didn't
-    // perform the save — and the switcher menu fed by $connectionsRegistry —
-    // keep painting the stale list until reload (#95393). 'saved' is a pure
-    // registry-refresh signal: no sockets moved, so listeners must not
-    // dispose or redial anything for it.
     broadcastConnectionsChanged({ connectionId: entry.id, reason: 'saved' })
   }
 
@@ -9611,6 +9613,9 @@ function resetBootProgressForReconnect() {
 function resetHermesConnectionState({ soft = false }: { soft?: boolean } = {}): void {
   backendStartFailure = null
   remoteReauthFailure = null
+  primaryRemoteBootBreaker.reset()
+  fleetRosterBackoff.reset()
+  remoteReauthLatch.clearAll()
   globalRemoteSessions.reset()
   remoteLiveness.clear()
   // The next startHermes() re-reads active-profile.json for its launch profile.
@@ -11004,11 +11009,9 @@ function latchedBootFailure(): Error | null {
   return bootstrapFailure ?? backendStartFailure ?? remoteReauthFailure ?? null
 }
 
+const primaryRemoteBootBreaker = new PrimaryRemoteBootBreaker()
+
 async function startHermes(requestedProfile?: string, inheritsPrimary = false, mode?: 'store-rollback') {
-  // Only the single-instance lock holder may reap/spawn/claim the desktop
-  // backend. A lock-losing instance must stay inert even if some path reaches
-  // here (e.g. the deferred-quit window before `ready`): its reapOrphans()
-  // otherwise SIGTERMs the running instance's live backend (#87295).
   if (!isPrimaryInstance) {
     rememberLog('[boot] non-primary instance: skipping backend machinery')
     throw new Error('Hermes Desktop is already running in another window.')
@@ -11017,29 +11020,14 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
   await reapOrphanedBackendsOnce()
   localBackendLifecycle.assertCanStart()
 
-  // Latched-failure short-circuit: once bootstrap has failed in this
-  // process, every subsequent startHermes() call re-throws the same error
-  // without re-running install.ps1. This prevents the renderer's
-  // ensureGatewayOpen retries (and any other getConnection callers) from
-  // restarting a 5-10 minute install loop while the user is still reading
-  // the failure overlay.
-  //
-  // A confirmed remote reauth rejection is likewise terminal until the user
-  // signs in. Short-circuiting here keeps the boot-failure overlay latched and
-  // its "Sign in" button clickable, instead of re-driving boot on every retry.
-  //
-  // Deliberately silent: this runs on every proxied request while a failure is
-  // latched (ensureBackend -> startHermes), so a log line here would flood the
-  // bounded rememberLog ring and evict the lines that explain the original
-  // failure. The supervisor logs the refusal once in runPrimaryRecoverySpawn.
+  // Latched terminal boot failures (bootstrap or confirmed remote reauth) short-circuit silently
+  // so proxied requests do not re-drive install.ps1 or evict root-cause lines from rememberLog.
   const latched = latchedBootFailure()
 
   if (latched) {
     throw latched
   }
 
-  // E2E: simulate a boot failure without breaking the real backend. The boot
-  // progresses a few steps, then fails with the given error message.
   if (BOOT_FAKE_ERROR) {
     await advanceBootProgress('backend.resolve', 'Resolving Hermes backend', 8)
     const error = new Error(BOOT_FAKE_ERROR) as any
@@ -11053,6 +11041,8 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
   if (existingConnectionPromise) {
     return existingConnectionPromise
   }
+
+  primaryRemoteBootBreaker.assertCanBoot({ explicitUserRetry: isUserWake() || mode === 'store-rollback' })
 
   // Seed active-profile.json from legacy signals BEFORE the first
   // profile-dependent read (`primaryBackendIsRemote()` on the next line, then
@@ -11183,11 +11173,9 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
     backendConnectionState.assertCurrentAttempt(connectionAttempt)
 
     if (setup.kind === 'remote') {
-      // Paths from the remote backend belong to a host the Windows desktop
-      // cannot open via wsl.exe — disable WSL path bridging so native dialogs
-      // and file panels don't spawn wsl.exe (or the interactive install prompt
-      // on WSL-less machines) for unresolvable paths. (#66433)
+      // Disable WSL path bridging for remote backend paths (#66433).
       setWslBridgeProfileState(primaryProfile, false)
+      primaryRemoteBootBreaker.recordSuccess()
 
       return setup.connection
     }
@@ -11214,6 +11202,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
 
     primaryProfilePin.pin(primaryProfile, gatewayOwnerProfile(connection.gatewayEndpoint))
     backendStartFailure = null
+    primaryRemoteBootBreaker.recordSuccess()
     getFirstRunSetupGate().markLocalGatewayReady()
     rememberLog('[backend] Hermes gateway is ready')
     updateBootProgress({ phase: 'backend.ready', message: 'Hermes gateway is ready', progress: 94, running: true, error: null })
@@ -11297,6 +11286,15 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
       remoteReauthFailure = error instanceof Error ? error : new Error(message)
     }
 
+    const retryable = isRetryableRemoteBootFailure({
+      attemptedRemote,
+      isReauth: needsNewSignIn(error, isReauthRequiredError),
+      isHostKeyChanged: hostKeyChanged,
+      isSshAuthFailed: sshAuthFailed,
+      isSshClientFailed: sshClientFailed
+    })
+    primaryRemoteBootBreaker.recordBootFailure(retryable, error)
+
     updateBootProgress(
       {
         error: message,
@@ -11304,19 +11302,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
         isCloudBackendDown: isCloudBackendDown || undefined,
         message: `Desktop boot failed: ${message}`,
         phase: 'backend.error',
-        // Renderer contract for the self-heal loop (#82679): a transient
-        // REMOTE failure (dropped SSH/HTTP registered connection, mint
-        // timeout) is retryable — the renderer re-attempts the boot with
-        // bounded backoff. Local failures, confirmed reauth rejections,
-        // host-key changes, and rejected SSH credentials are not: those end in
-        // the recovery overlay / sign-in affordance.
-        retryable: isRetryableRemoteBootFailure({
-          attemptedRemote,
-          isReauth: needsNewSignIn(error, isReauthRequiredError),
-          isHostKeyChanged: hostKeyChanged,
-          isSshAuthFailed: sshAuthFailed,
-          isSshClientFailed: sshClientFailed
-        }),
+        retryable,
         running: false,
         statusCode: Number.isInteger(statusCode) ? statusCode : undefined
       },
@@ -13234,6 +13220,10 @@ function createWindow(bootRenderer?: { index: string; missing: string[] } | null
 ipcMain.handle('hermes:connection', withCloudSignInSentinel(withSshGatewayAttachKind(async (event, profile, opts) => {
   const source = windowConnectionRoutes.get(event.sender.id) ?? null
   const route = resolveDesktopConnectionRequest(profile, source, primaryProfileKey())
+  if (opts?.wake === true) {
+    primaryRemoteBootBreaker.reset()
+    remoteReauthLatch.clearAll()
+  }
 
   // A profile-less request follows the primary even though the route carries its name.
   return asUserWake(opts?.wake === true, () => connectDesktopProfileRoute(route, event.sender, desktopConnectionRequestInheritsPrimary(profile, source)))
@@ -13288,6 +13278,14 @@ ipcMain.handle('hermes:connection:for', withCloudSignInSentinel(withSshGatewayAt
   const { connectionId, profile } = payload && typeof payload === 'object' ? (payload as any) : ({} as any)
   const registry = readDesktopConnectionsRegistry()
   const id = registryDialConnectionId(connectionId, registry.primary)
+  if (payload?.wake === true && id) {
+    if (id === registry.primary) {
+      primaryRemoteBootBreaker.reset()
+    }
+    fleetRosterBackoff.reset(id)
+    const targetUrl = registry.connections.find(c => c.id === id)?.url
+    targetUrl ? remoteReauthLatch.clearOrigin(targetUrl) : remoteReauthLatch.clearAll()
+  }
 
   return asUserWake(payload?.wake === true, () => connectDesktopProfileRoute({ connectionId: id, profile: String(profile ?? '').trim() || 'default' }, event.sender))
 })))
@@ -13323,6 +13321,14 @@ ipcMain.on('hermes:connection:active-route', (event, route) => recordWindowConne
 ipcMain.handle('hermes:connection:revalidate', async (_event, opts?: RemoteRevalidateOptions) => {
   const force = opts?.force === true
   const targetId = typeof opts?.connectionId === 'string' && opts.connectionId.trim() ? opts.connectionId.trim() : null
+  if (!targetId || targetId === readDesktopConnectionsRegistry().primary) {
+    primaryRemoteBootBreaker.reset()
+  }
+  targetId ? fleetRosterBackoff.reset(targetId) : fleetRosterBackoff.reset()
+  if (force) {
+    const targetUrl = targetId ? readDesktopConnectionsRegistry().connections.find(c => c.id === targetId)?.url : null
+    targetUrl ? remoteReauthLatch.clearOrigin(targetUrl) : remoteReauthLatch.clearAll()
+  }
   const connectionPromise = !force || opts?.primary !== false ? backendConnectionState.getPromise() : null
   const poolOpts = force
     ? { force: true, matchKey: (k: string) => (targetId ? parseBackendScopeKey(k).connectionId === targetId : !parseBackendScopeKey(k).connectionId) }
@@ -13871,6 +13877,7 @@ ipcMain.handle('hermes:connections:remove', async (_event, id) => {
 })
 ipcMain.handle('hermes:connections:set-primary', async (_event, id) => {
   assertCanMutateManagedPrimaryRouting()
+  primaryRemoteBootBreaker.reset()
   const registry = setPrimaryConnection(readDesktopConnectionsRegistry(), String(id || ''))
   writeDesktopConnectionsRegistry(registry)
 
@@ -13878,6 +13885,7 @@ ipcMain.handle('hermes:connections:set-primary', async (_event, id) => {
 })
 ipcMain.handle('hermes:connections:set-launch-mode', async (_event, mode) => {
   assertCanMutateManagedPrimaryRouting()
+  primaryRemoteBootBreaker.reset()
   const registry = setConnectionLaunchMode(readDesktopConnectionsRegistry(), String(mode || ''))
   writeDesktopConnectionsRegistry(registry)
 
@@ -13896,6 +13904,7 @@ ipcMain.handle('hermes:connections:test', async (_event, id) => {
   if (!entry) {
     throw new Error(`No connection with id "${String(id || '')}".`)
   }
+  fleetRosterBackoff.reset(entry.id)
 
   // The ssh probe path in testDesktopConnectionConfig never consults v1
   // connection state, so mapping the entry onto it is safe.
@@ -14069,20 +14078,40 @@ const localRouteForRoster = () =>
     profileRemoteOverride: Boolean(profileHasRemoteOverride(primaryProfileKey()))
   })
 
+const fleetRosterBackoff = new FleetRosterBackoff()
+onConnectionEvicted(id => fleetRosterBackoff.reset(id))
+
 const rosterSourceDeferred = async connection =>
   ({
     local: () => shouldDeferLocalEnumeration(localRouteForRoster(), backendPool.keys(), connection.id),
     cloud: () => hermesCloud.machines.shouldDeferRoster(connection)
   })[rosterSourceKind(connection)]?.() ?? false
 
-async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRegistry()) {
-  // One dead source must not wedge the whole roster: ensureRegistryBackend on
-  // an unreachable remote can block up to the 45s readiness timeout, and the
-  // Bot Mode poll runs every 5s — each poll queued behind the dead dial, so
-  // the renderer painted stale rows for the entire outage (and the roster IPC
-  // hung >30s in live repro). Bound each source's enumeration; a timeout is
-  // reported like any other unreachable source and retried on the next poll.
+async function skipOrDeferRosterEnumeration(connection) {
+  if (fleetRosterBackoff.shouldSkip(connection.id)) {
+    const skipped = { profiles: null, error: rosterSourceErrors.get(connection.id) || 'backoff' }
+    return { connection, ...rememberSshEnumeration(skipped, sshRosterCache.get(connection.id), rosterSourceKind(connection)) }
+  }
+  if (connection.kind !== 'ssh' && (await rosterSourceDeferred(connection))) {
+    const deferred = { profiles: null, error: 'connect-on-demand' }
+    return { connection, ...rememberSshEnumeration(deferred, sshRosterCache.get(connection.id), rosterSourceKind(connection)) }
+  }
+  return null
+}
 
+function normalizeEnumeratedRosterProfiles(body: any) {
+  const profiles = Array.isArray(body?.profiles)
+    ? body.profiles.map(p => String(p?.name || '').trim()).filter(Boolean)
+    : []
+  const profileMetadata = Array.isArray(body?.profiles) ? profileMetadataFromApiProfiles(body.profiles) : undefined
+  if (!profiles.includes('default')) {
+    profiles.unshift('default')
+  }
+  return { profiles, profileMetadata }
+}
+
+async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRegistry()) {
+  // Bound each source's enumeration so one dead remote cannot wedge the 5s Bot Mode roster poll.
   return withoutInteractiveOauthLogin(() =>
     Promise.all(
       registry.connections.map(async connection => {
@@ -14098,14 +14127,14 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
         }
 
         try {
-          // SSH roster listing must never spawn a dashboard. A stale
-          // sshConnections key used to fall into ensureRegistryBackend and
-          // respawn Spark/Mini every Bot Mode poll (~5s), then the mux died
-          // (ECONNRESET / liveness probe drop).
+          const skippedOrDeferred = await skipOrDeferRosterEnumeration(connection)
+          if (skippedOrDeferred) {
+            return skippedOrDeferred
+          }
+
           if (connection.kind === 'ssh') {
             await probeSshProfileInventory(connection)
-            // The inventory probe learns the backend's install id on its own session; carrying it
-            // here is what lets two ssh addresses for one machine collapse to one row.
+            fleetRosterBackoff.recordSuccess(connection.id)
             raw = {
               connection,
               profiles: null,
@@ -14113,26 +14142,7 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
               installId: connectionInstallIds.get(connection.id)?.id
             }
           } else {
-            // Same connect-on-demand courtesy for the forced-local path: when
-            // the primary route is remote, enumerating "This device" would
-            // SPAWN a local backend this user has never asked for — a phantom
-            // `default` agent that also forces -device handle disambiguation
-            // onto the real one (remote-gateway-only desktops showed their main
-            // agent twice, Aug 17 2026). Enumerate the local source only when
-            // it is the delegate route (local-primary desktops, unchanged
-            // behavior) or a forced-local child is ALREADY pooled (the user
-            // opened one).
-            // A sleeping (or not running) Hermes Cloud machine keeps its last-known agents:
-            // /api/profiles would wake a scale-to-zero machine just to list them.
-            if (await rosterSourceDeferred(connection)) {
-              const deferred = { profiles: null, error: 'connect-on-demand' }
-
-              return { connection, ...rememberSshEnumeration(deferred, sshRosterCache.get(connection.id), rosterSourceKind(connection)) }
-            }
-
-            // Claim-guarded (#90812): this ~5s roster poll can race a renderer's
-            // own reconnect dial for the same connection; coalescing avoids
-            // bootstrapping a second SSH tunnel / remote dashboard.
+            // Claim-guarded (#90812): coalesce with renderer reconnect dials for the same connection.
             const descriptor: any = await withRosterEnumerationDeadline(
               Promise.resolve(
                 backendDialClaims.run(backendScopeKey(connection.id, null), () =>
@@ -14146,24 +14156,9 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
               () => fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: 8_000 }),
               () => probeConnectionInstallId(connection.id, descriptor)
             )
+            const { profiles, profileMetadata } = normalizeEnumeratedRosterProfiles(body)
 
-            // The install-id probe is TTL-cached, so the 5s roster poll usually
-            // pays zero extra requests; on a miss it runs beside /api/profiles.
-
-            const profiles = Array.isArray(body?.profiles)
-              ? body.profiles.map(p => String(p?.name || '').trim()).filter(Boolean)
-              : []
-
-            const profileMetadata = Array.isArray(body?.profiles)
-              ? profileMetadataFromApiProfiles(body.profiles)
-              : undefined
-
-            // The root HERMES_HOME is an agent too; enumerations that omit it
-            // (older backends list only named profiles) still get a default row.
-            if (!profiles.includes('default')) {
-              profiles.unshift('default')
-            }
-
+            fleetRosterBackoff.recordSuccess(connection.id)
             raw = {
               connection,
               profiles,
@@ -14172,12 +14167,14 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
             }
           }
         } catch (error: any) {
+          const needsSignIn = rosterSourceNeedsSignIn(connection, error)
+          fleetRosterBackoff.recordFailure(connection.id, error, { kind: connection.kind, needsSignIn })
           sourceFailureDetail = [error?.statusCode, error?.cause?.message].filter(Boolean).join(' | ')
           raw = {
             connection,
             profiles: null,
             error: redactSecrets(String(error?.message || error)),
-            needsSignIn: rosterSourceNeedsSignIn(connection, error)
+            needsSignIn
           }
         }
 
@@ -14496,9 +14493,9 @@ ipcMain.handle('hermes:connection-config:oauth-login', async (_event, rawUrl, ra
         }
 
         nativeAccessTokenCoordinator.storeTokens(baseUrl, tokens)
-        // Confirmed sign-in — release the reauth latch so the next
-        // startHermes() re-dials instead of replaying the stale rejection.
         remoteReauthFailure = null
+        primaryRemoteBootBreaker.reset()
+        remoteReauthLatch.clearOrigin(baseUrl)
         resetEndpoint401State(baseUrl)
         clearTerminalSignedOut(baseUrl)
 
@@ -14537,9 +14534,10 @@ ipcMain.handle('hermes:connection-config:oauth-login', async (_event, rawUrl, ra
     }
 
     if (connected) {
-      // A confirmed cookie login supersedes any older native identity.
       nativeAccessTokenCoordinator.clearTokens(baseUrl)
       remoteReauthFailure = null
+      primaryRemoteBootBreaker.reset()
+      remoteReauthLatch.clearOrigin(baseUrl)
       resetEndpoint401State(baseUrl)
       clearTerminalSignedOut(baseUrl)
     }
@@ -14572,6 +14570,7 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
   // Clear before awaiting cookie I/O: a pending login/refresh cannot restore
   // logout, and a later login must not be erased when cookie clearing settles.
   nativeAccessTokenCoordinator.clearTokens(baseUrl)
+  remoteReauthLatch.clearOrigin(baseUrl)
   markTerminalSignedOut(baseUrl, 'explicit_logout')
   await clearOauthSession(baseUrl)
 
@@ -14606,7 +14605,7 @@ ipcMain.handle('hermes:connection-config:save', async (_event, payload) => {
     nextRegistry: connectionScopeKey(payload?.profile) ? previousRegistry : registerGlobalRoute(previousRegistry, config),
     writeConfig: writeDesktopConnectionConfig,
     writeRegistry: writeDesktopConnectionsRegistry,
-    apply: async () => undefined
+    apply: async () => primaryRemoteBootBreaker.reset()
   })
 
   return sanitizeDesktopConnectionConfig(config, payload?.profile)
@@ -15268,25 +15267,21 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
   const tornDownProfile = await prepareProfileDeleteRequest(request)
 
   const profile = request?.profile
-  // After tearing down a backend for profile deletion, route to the primary
-  // backend instead of spawning a fresh pool backend.  A freshly spawned
-  // backend calls ensure_hermes_home() which recreates the profile directory,
-  // defeating the deletion and leaving a zombie process.
-  //
-  // Local-profile REST calls stay on the primary dashboard and carry ?profile=
-  // (or name the profile in the path / PATCH body). A request that MUTATES
-  // state the server cannot scope at all retains its pooled backend, whose
-  // HERMES_HOME is then the scope, so a destructive call can never fall
-  // through to the primary home — `resolveProfileBackendRoute` case 6.
-  //
-  // A profile rename tears down the old-name backend the same way; for a
-  // primary rename the lifecycle has already made `default` the temporary
-  // primary until the PATCH settles, so the request routes there.
+  // Route profile deletions/renames to the primary backend instead of spawning a fresh pool backend,
+  // while keeping unscopable mutations on their pooled HERMES_HOME (`resolveProfileBackendRoute` case 6).
   const apiRoute = resolveProfileApiRequest(profile, request.path, profileRouteOptions(profile, request))
 
   const routeProfile = profileRename
     ? profileRename.routeProfile
     : resolveRouteProfile(tornDownProfile, apiRoute.backendProfile)
+
+  primaryRemoteBootBreaker.assertPrimaryApiAllowed({
+    explicitUserRetry: isUserWake(),
+    hasActivePrimaryAttempt: Boolean(backendConnectionState.getPromise()),
+    routesToPrimary:
+      !routeProfile ||
+      resolveProfileBackendRoute(routeProfile, profileRouteOptions(routeProfile, request)).backend === 'primary'
+  })
 
   let response
   let connection
@@ -15390,13 +15385,10 @@ ipcMain.handle('hermes:api', withCloudSignInSentinel(async (_event, request) => 
       throw new ExpectedApiNotFound(String((error as any)?.message ?? error))
     }
 
-    // Persist the failure (full stack) before the rejection crosses to the
-    // renderer, where the invoke wrapper strips it to a one-line message.
-    // Coalesced, not synchronous: this fires once per failed call while the
-    // disk may already be full, and a sync append there would stall every
-    // window's IPC on the single main thread.
-    rememberLog(formatApiRequestFailure(request, error))
-    scheduleDesktopLogFlush()
+    if (!isLatchedReauthError(error) && !isSilentCooldownError(error)) {
+      rememberLog(formatApiRequestFailure(request, error))
+      scheduleDesktopLogFlush()
+    }
 
     throw error
   }
