@@ -52,6 +52,62 @@ def _classify_delivery_outcome(
     return "suppressed"
 
 
+def queue_or_drain_run_delivery(
+    d, fence, deliver_content: str, *, adapters, loop, lost_exc_cls,
+) -> bool:
+    """Admit *deliver_content* to ``cron.delivery_queue``; drain inline for ``no_agent=True``.
+
+    Returns True when handled (nothing to deliver, queued for async gateway drain, or drained
+    inline / re-queued on transient pre-send failure), False when an external worker's own
+    ``_deliver_result`` lane must run ``enqueue_worker_delivery``.
+    """
+    from cron import scheduler
+    from cron.delivery_queue import enqueue, get_status
+
+    job = d.job
+    execution_id = job.get("execution_id")
+    if not execution_id or (
+        adapters is None and os.environ.get("_HERMES_CRON_EXTERNAL_WORKER") == str(execution_id)
+    ):
+        return False
+    if d.unresolved_origin or scheduler._normalize_deliver_value(
+        scheduler._delivery_lane_value(job, for_failure=not d.success)
+    ) == "local":
+        return True
+    queued_job = dict(job)
+    if d.failure_incident_id:
+        queued_job["_failure_incident_id"] = d.failure_incident_id
+    with fence.side_effect_fence() as owns_delivery:
+        if not owns_delivery:
+            raise lost_exc_cls
+        queued = enqueue(execution_id, queued_job, deliver_content, for_failure=not d.success)
+        d.delivery_attempted = True
+        if not job.get("no_agent"):
+            job["last_delivery_queued"] = {
+                "canonical": {"status": queued["status"], "execution_id": execution_id}
+            }
+            return True
+        direct = adapters is None and os.environ.get("_HERMES_CRON_EXTERNAL_WORKER", "") == ""
+        scheduler.drain_delivery_queue(adapters, loop, execution_id=execution_id, direct=direct)
+    settled = get_status(execution_id)
+    status = (settled or queued or {}).get("status")
+    if status in ("pending", "delivering", "queued"):
+        job["last_delivery_queued"] = {
+            "canonical": {"status": status, "execution_id": execution_id}
+        }
+        return True
+    d.delivery_recorded_by_queue = True
+    if status in ("failed", "unknown"):
+        d.delivery_error = (settled or {}).get("error") or f"delivery {status}"
+    elif status == "suppressed":
+        job["_notification_all_targets_suppressed"] = True
+    from cron.jobs import get_job
+    refreshed = get_job(job["id"]) or {}
+    if refreshed.get("last_delivery_queued"):
+        job["last_delivery_queued"] = refreshed["last_delivery_queued"]
+    return True
+
+
 def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, recovered=False,
                          adapters=None, loop=None) -> bool:
     """mark_job_run (owner-fenced) + execution ledger row for a run that reached delivery.
@@ -67,7 +123,7 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     mark_kwargs: dict = {"delivery_error": d.delivery_error}
     from cron.scheduler_authority import journal_path
     journal = journal_path(job['id'], execution_id)
-    if not job.get('no_agent'):
+    if not job.get('no_agent') or job.get('last_delivery_queued'):
         mark_kwargs['execution_id'] = execution_id
     if not d.success and job.pop("_model_unreachable", False):
         # Never-reached-the-model failure: schedule the Cowork-style bounded re-run
@@ -116,7 +172,9 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         success=d.success,
     )
     from cron.delivery_outcome import record_delivery_result, settle_quietly, settled_outcome
-    if d.delivery_error or delivery_outcome == "delivered":
+    if not getattr(d, "delivery_recorded_by_queue", False) and (
+        d.delivery_error or delivery_outcome == "delivered"
+    ):
         # Only the direct send path sets delivery_error here; queued sends report from the drain.
         # A gateway-hosted run (live adapters) or a managed external worker leaves its notice to
         # the gateway drain: only that lane reaches relay-fronted platforms.

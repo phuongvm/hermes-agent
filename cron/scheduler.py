@@ -1348,7 +1348,9 @@ def _reclaim_fds_best_effort() -> None:
         apply_nofile_soft_limit(None)
 
 
-def drain_delivery_queue(adapters, loop) -> int:
+def drain_delivery_queue(
+    adapters, loop, *, execution_id: Optional[str] = None, direct: bool = False,
+) -> int:
     """Send queued worker results through this gateway's live adapters."""
     from cron.delivery_queue import _path, drain
 
@@ -1360,7 +1362,7 @@ def drain_delivery_queue(adapters, loop) -> int:
     def send(queued_job, queued_content, queued_for_failure):
         error = _deliver_result(
             queued_job, queued_content, adapters=adapters, loop=loop,
-            for_failure=queued_for_failure,
+            for_failure=queued_for_failure, allow_inline_retry=False,
         )
         # The ping left the process: book the incident alerted. A notice every target hid
         # (warning notifications suppressed) is a durable disposition, not an alert.
@@ -1369,7 +1371,7 @@ def drain_delivery_queue(adapters, loop) -> int:
             _mark_incident_alerted(queued_job.get("_failure_incident_id"))
         return error
 
-    return drain(send)
+    return drain(send, execution_id=execution_id, direct=direct)
 
 
 _DEFAULT_SCRIPT_TIMEOUT = 3600  # seconds (1 hour)
@@ -2925,6 +2927,7 @@ class _RunDelivery:
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
+    delivery_recorded_by_queue: bool = False
 
 
 def _save_compose_deliver(
@@ -2992,25 +2995,11 @@ def _save_compose_deliver(
     if not d.should_deliver:
         return
     d.unresolved_origin = _origin_unresolved(job, for_failure=not d.success)
-    execution_id = job.get('execution_id')
-    if execution_id and not job.get('no_agent'):
-        from cron.delivery_queue import enqueue
-        # Nothing to send: an origin-less job is ``not_configured``, never a queued "delivery".
-        if d.unresolved_origin or _normalize_deliver_value(
-                _delivery_lane_value(job, for_failure=not d.success)) == "local":
-            return
-        queued_job = dict(job)
-        if d.failure_incident_id:
-            queued_job["_failure_incident_id"] = d.failure_incident_id
-        # The queue row IS the send: publish it under the same fence as a direct send, so a claim
-        # stolen after the lost() sample above cannot leave this stale fire's notice queued.
-        with fence.side_effect_fence() as owns_delivery:
-            if not owns_delivery:
-                raise _FireClaimLostDuringSideEffect
-            queued = enqueue(execution_id, queued_job, deliver_content, for_failure=not d.success)
-            # The queue owns this send even if subsequent bookkeeping fails.
-            d.delivery_attempted = True
-        job['last_delivery_queued'] = {'canonical': {'status': queued['status'], 'execution_id': execution_id}}
+    from cron.scheduler_bookkeeping import queue_or_drain_run_delivery
+    if queue_or_drain_run_delivery(
+        d, fence, deliver_content, adapters=adapters, loop=loop,
+        lost_exc_cls=_FireClaimLostDuringSideEffect,
+    ):
         return
     try:
         with fence.side_effect_fence() as owns_delivery:

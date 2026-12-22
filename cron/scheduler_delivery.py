@@ -1224,8 +1224,10 @@ class _TargetDelivery:
     # Telegram's "Not connected" is retryable while the bot client rebuilds, permanent when the fatal
     # is not — so the queue gate keys on this flag, not on widening a string set.
     live_retryable: Optional[bool] = None
-    standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
-    run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
+    standalone_in_flight: bool = False
+    transient_unsent: bool = False
+    allow_inline_retry: bool = True
+    run_session_id: Optional[str] = None
     shared_routes: bool = False
 
     @property
@@ -1652,6 +1654,45 @@ def _deliver_via_live_adapter(
     return delivered
 
 
+def _deliver_buzz_live_with_retry(
+    t: _TargetDelivery, cleaned_text: str, media_files: list, *, target_errors: list,
+    delivery_errors: list, unverified_targets: list,
+) -> bool:
+    """Run bounded live-adapter Buzz retries (<= 2 retries within <= 15m freshness ceiling)."""
+    delivery_start = _buzz_monotonic()
+    retries = 0
+    while True:
+        t.live_retryable = None
+        t.live_error = None
+        attempt_errors: list = []
+        attempt_delivery_errors: list = []
+        attempt_unverified: list = []
+        delivered = _deliver_via_live_adapter(
+            t, cleaned_text, media_files, target_errors=attempt_errors,
+            delivery_errors=attempt_delivery_errors, unverified_targets=attempt_unverified)
+        if delivered:
+            target_errors.clear()
+            delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
+            unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
+            return True
+        target_errors[:] = attempt_errors
+        if t.live_retryable is not True or retries >= BUZZ_TRANSIENT_MAX_RETRIES:
+            delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
+            unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
+            return False
+        delay = BUZZ_TRANSIENT_BACKOFF_SECONDS[min(retries, len(BUZZ_TRANSIENT_BACKOFF_SECONDS) - 1)]
+        if (_buzz_monotonic() - delivery_start) + delay > BUZZ_FRESHNESS_WINDOW_SECONDS:
+            logger.warning(
+                "Job '%s': stopping Buzz transient retry for %s (exceeds %.0fs freshness window)",
+                t.job["id"], t.where, BUZZ_FRESHNESS_WINDOW_SECONDS,
+            )
+            delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
+            unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
+            return False
+        _buzz_sleep(delay)
+        retries += 1
+
+
 def _deliver_standalone(
     t: _TargetDelivery, content: str, media_files: list, target_errors: list, delivery_errors: list,
 ) -> Optional[bool]:
@@ -1663,7 +1704,11 @@ def _deliver_standalone(
             target_errors.append(f"relay delivery to {t.where} failed")
         delivery_errors.extend(target_errors)
         return
-    use_buzz_retry = t.platform_name == "buzz" and not t.live_adapter_ready
+    use_buzz_retry = (
+        t.platform_name == "buzz"
+        and not t.live_adapter_ready
+        and bool(getattr(t, "allow_inline_retry", True))
+    )
     delivery_start = _buzz_monotonic() if use_buzz_retry else 0.0
     retries = 0
     while True:
@@ -1717,7 +1762,8 @@ def _deliver_standalone(
         else:
             # A satellite profile's worker has no platform token, so standalone cannot stand in
             # for a live adapter that is only waiting to reconnect: keep the payload for that adapter.
-            return _queue_for_live_reconnect(t, content, media_files, delivery_errors)
+            return _note_transient_unsent(
+                t, err, _queue_for_live_reconnect(t, content, media_files, delivery_errors))
         # A partial send's head is on screen at this target, so the run did reach someone; so may
         # a send whose answer was lost (explicit ``uncertain``, or no result at all: timeout, raise).
         return partial or (t.standalone_in_flight and (result is None or result.get("delivery") == "uncertain"))
@@ -1886,14 +1932,16 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
 
 
 def _deliver_result(
-    job: dict, content: str, adapters=None, loop=None, *, for_failure: bool = False
+    job: dict, content: str, adapters=None, loop=None, *,
+    for_failure: bool = False, allow_inline_retry: bool = True,
 ) -> Optional[str]:
     """Deliver job output to the configured target(s). With ``adapters``/``loop`` (gateway
     running) the live adapter is tried first (E2EE rooms can't use the standalone HTTP path), then
     standalone fallback. ``for_failure=True`` routes failure-category notices through the job's
     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
-    job.pop("_bot_chat_delivery_receipts", None)
-    job.pop("_notification_all_targets_suppressed", None)
+    inline_retry = bool(allow_inline_retry) and not bool(job.pop("_queued_delivery", False))
+    for key in ("_bot_chat_delivery_receipts", "_notification_all_targets_suppressed", "_delivery_transient_retryable"):
+        job.pop(key, None)
     skipped: list = []
     targets = _resolve_delivery_targets(job, for_failure=for_failure, skipped=skipped)
     if not targets:
@@ -1902,11 +1950,8 @@ def _deliver_result(
         _record_delivery_verification(job, [])
         return outcome
 
-    # Restart-safe workers have no live gateway adapters: hand the send back through a durable
-    # queue so the current or replacement gateway performs it with relay/E2EE parity. The execution
-    # id is the idempotency key (the queue never retries an uncertain claimed send). Match on THIS
-    # job's own attempt: a worker's script may dispatch another job in-process (`hermes cron run`),
-    # and that nested delivery must not be keyed under the outer execution id.
+    # Restart-safe workers lack live adapters: hand off via deliveries.db (execution_id = idempotency
+    # key; match THIS job's own attempt so a nested `hermes cron run` never keys under outer exec id).
     external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER", "")
     if (external_execution and adapters is None
             and external_execution == str(job.get("execution_id") or "")
@@ -1920,7 +1965,10 @@ def _deliver_result(
             job["_notification_all_targets_suppressed"] = True
         from cron.jobs import get_job
         refreshed = get_job(job["id"]) or {}
-        job["last_delivery_queued"] = refreshed.get("last_delivery_queued")
+        queued = refreshed.get("last_delivery_queued")
+        if not queued and delivery_status and delivery_status["status"] in ("pending", "delivering"):
+            queued = {"canonical": {"status": delivery_status["status"], "execution_id": external_execution}}
+        job["last_delivery_queued"] = queued
         return error
 
     from gateway.config import load_gateway_config
@@ -1937,50 +1985,32 @@ def _deliver_result(
     unverified_targets: list = []
     if wrap_response:
         task_name = job.get("name", job["id"])
-        delivery_content = (
-            f"Cronjob Response: {task_name}\n"
-            f"(job_id: {job.get('id', '')})\n"
-            f"-------------\n\n"
-            f"{content}\n\n"
-            "To stop or manage this job, send me a new message "
-            f"(e.g. \"stop reminder {task_name}\")."
-        )
+        delivery_content = (f"Cronjob Response: {task_name}\n(job_id: {job.get('id', '')})\n-------------\n\n"
+                            f"{content}\n\nTo stop or manage this job, send me a new message "
+                            f"(e.g. \"stop reminder {task_name}\").")
     else:
         delivery_content = content
 
     from gateway.platforms.base import BasePlatformAdapter
-    # Bridge media-policy config into the env vars the path validator reads. The gateway does this
-    # at boot; standalone runs (`hermes cron run`) did not, silently dropping files. Idempotent.
     from gateway.media_policy import apply_media_policy_env
-    apply_media_policy_env(user_cfg)
+    apply_media_policy_env(user_cfg)  # bridge media policy for standalone `hermes cron run`
     media_files, cleaned_delivery_content = BasePlatformAdapter.extract_media(delivery_content)
-    # Redact at this single chokepoint, BEFORE the live-adapter / standalone send lanes below.
-    # Shell-job stdout/stderr is already redacted where it is captured, but an LLM cron job's
-    # response text reaches delivery unscanned — so a job that surfaced a credential (echoed a
-    # failing curl with an API key, summarised a config file) sent it verbatim to the chat.
+    # Redact before live/standalone lanes so LLM responses never leak echoed credentials to chat.
     cleaned_delivery_content = _redact_cron_payload(cleaned_delivery_content, "delivery content")
     requested_media = len(media_files)
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
-    # Policy-dropped attachments will never be sent on ANY lane — record them in run status.
     _policy_dropped = requested_media - len(media_files)
     policy_drop_errors = [
-        f"{_policy_dropped} media attachment(s) dropped by media path "
-        "policy (missing file, denied prefix, or strict-mode miss); "
-        "see gateway.strict / media_delivery_allow_dirs in config.yaml"
+        f"{_policy_dropped} media attachment(s) dropped by media path policy (missing file, denied "
+        "prefix, or strict-mode miss); see gateway.strict / media_delivery_allow_dirs in config.yaml"
     ] if _policy_dropped > 0 else []
 
-    # Resolve the mirror gate ONCE (default off): successful deliveries are appended to the target
-    # chat's session transcript. Mirror the CLEAN, unwrapped output (not the header/footer).
     try:
         mirror_enabled = _cron_mirror_delivery_enabled(job, user_cfg)
     except Exception:
         mirror_enabled = False
-    # Independent of the mirror knob: continuable surfaces (in_channel) must seed even when
-    # attach_to_session=false and cron.mirror_delivery=false, else the seed gets "" and fails.
+    # Derived from raw `content` (continuable in_channel seeds need it even when mirror_enabled=False).
     _, mirror_text = BasePlatformAdapter.extract_media(content)
-    # Derived from the raw `content`, so it does NOT inherit the redaction above. Without this,
-    # enabling the mirror writes an unredacted credential into the session transcript even though
-    # the chat message itself was clean — and a transcript outlives the message.
     mirror_text = _redact_cron_payload((mirror_text or "").strip(), "mirror payload")
 
     try:
@@ -1995,6 +2025,7 @@ def _deliver_result(
     delivery_errors = list(skipped)
     reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
+    transient_unsent_targets = 0
     for target in targets:
         # A failure notice for a platform that hides warning notifications is a suppressed
         # disposition, not a send; requested (non-failure) results are never gated.
@@ -2041,49 +2072,19 @@ def _deliver_result(
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
+        t.allow_inline_retry = inline_retry
         target_errors: list = []
-        if t.platform_name == "buzz" and t.live_adapter_ready:
-            delivery_start = _buzz_monotonic()
-            retries = 0
-            delivered = False
-            while True:
-                t.live_retryable = None
-                t.live_error = None
-                attempt_errors: list = []
-                attempt_delivery_errors: list = []
-                attempt_unverified: list = []
-                delivered = _deliver_via_live_adapter(
-                    t, cleaned_delivery_content, media_files, target_errors=attempt_errors,
-                    delivery_errors=attempt_delivery_errors, unverified_targets=attempt_unverified)
-                if delivered:
-                    target_errors = []
-                    delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
-                    unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
-                    break
-                target_errors = attempt_errors
-                if (
-                    t.live_retryable is not True
-                    or retries >= BUZZ_TRANSIENT_MAX_RETRIES
-                ):
-                    delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
-                    unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
-                    break
-                delay = BUZZ_TRANSIENT_BACKOFF_SECONDS[min(retries, len(BUZZ_TRANSIENT_BACKOFF_SECONDS) - 1)]
-                if (_buzz_monotonic() - delivery_start) + delay > BUZZ_FRESHNESS_WINDOW_SECONDS:
-                    logger.warning(
-                        "Job '%s': stopping Buzz transient retry for %s (exceeds %.0fs freshness window)",
-                        job["id"], t.where, BUZZ_FRESHNESS_WINDOW_SECONDS,
-                    )
-                    delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
-                    unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
-                    break
-                _buzz_sleep(delay)
-                retries += 1
+        if t.platform_name == "buzz" and t.live_adapter_ready and inline_retry:
+            delivered = _deliver_buzz_live_with_retry(
+                t, cleaned_delivery_content, media_files, target_errors=target_errors,
+                delivery_errors=delivery_errors, unverified_targets=unverified_targets)
         else:
             delivered = t.live_adapter_ready and _deliver_via_live_adapter(
                 t, cleaned_delivery_content, media_files, target_errors=target_errors,
                 delivery_errors=delivery_errors, unverified_targets=unverified_targets)
-        reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
+        target_reached = bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
+        reached += target_reached
+        transient_unsent_targets += int(not target_reached and bool(getattr(t, "transient_unsent", False)))
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.
@@ -2091,7 +2092,12 @@ def _deliver_result(
         job["_notification_all_targets_suppressed"] = True
     else:
         delivery_errors.extend(policy_drop_errors)
+    active_targets = len(targets) - suppressed_targets
     job["_delivery_reached_none"] = bool(delivery_errors) and not reached
+    job["_delivery_transient_retryable"] = (
+        bool(delivery_errors) and not reached and not skipped
+        and active_targets > 0 and transient_unsent_targets == active_targets
+    )
     _record_delivery_verification(job, unverified_targets)
     return "; ".join(delivery_errors) if delivery_errors else None
 
@@ -2106,5 +2112,5 @@ from cron.scheduler_delivery_media import _send_media_via_adapter
 from cron import scheduler_preflight as _preflight
 from cron import scheduler_script as _script
 from cron.scheduler_delivery_standalone import (
-    _queue_for_live_reconnect, _standalone_send)
+    _note_transient_unsent, _queue_for_live_reconnect, _standalone_send)
 from cron import scheduler_delivery_unloaded as _unloaded

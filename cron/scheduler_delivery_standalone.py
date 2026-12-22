@@ -13,6 +13,7 @@ import concurrent.futures
 import contextvars
 import functools
 import logging
+import re
 from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.session_context import mask_session_context
@@ -28,6 +29,56 @@ logger = logging.getLogger("cron.scheduler")
 # "can try again" and is also set after a failed POST that may have landed (Teams,
 # Slack), so it never licenses a full replay by itself.
 _PRE_SEND_LIVE_REJECTIONS = frozenset({"Not connected"})
+
+_TRANSIENT_PRE_SEND_ERROR_RE = re.compile(
+    r"(?:\brelay error (?:429|502|503|530)\b|\berror code:\s*(?:429|502|503|530)\b"
+    r"|\bhttp(?: status)?\s*(?:429|502|503|530)\b|\((?:429|502|503|530)\):"
+    r"|\bconnection refused\b|\beconnrefused\b|\ball connection attempts failed\b"
+    r"|\bconnect(?:ion)?\s*timeout(?:error)?\b|\bpool\s*timeout\b|\bconnecterror\b"
+    r"|\bclientconnector(?:dns)?error\b|\bclientproxyconnectionerror\b"
+    r"|\bfailed to lookup address information\b|\bname or service not known\b"
+    r"|\bnodename nor servname provided\b|\btemporary failure in name resolution\b"
+    r"|\bdns (?:error|lookup failed|resolution failed)\b|\bno such host\b|\bgetaddrinfo failed\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_pre_send_error(error_text: Optional[str]) -> bool:
+    """True when *error_text* names a transient edge/transport failure with no post-write timeout."""
+    if not error_text:
+        return False
+    lowered = error_text.lower()
+    if ("timed out" in lowered or "timeout" in lowered) and not any(
+        token in lowered
+        for token in (
+            "connecttimeout", "connect timeout", "connectiontimeout",
+            "connection timeout", "pooltimeout", "pool timeout",
+        )
+    ):
+        return False
+    return bool(_TRANSIENT_PRE_SEND_ERROR_RE.search(error_text))
+
+
+def _live_rejection_proved_unsent(t: _TargetDelivery) -> bool:
+    """True when the live lane did not run or its rejection proves nothing reached/stored remotely."""
+    if not t.live_adapter_ready:
+        return True
+    from gateway.delivery_ledger import is_reconnect_only
+
+    return is_reconnect_only(t.live_error) or (
+        t.live_retryable is True
+        and (t.live_error in _PRE_SEND_LIVE_REJECTIONS or _is_transient_pre_send_error(t.live_error))
+    )
+
+
+def _note_transient_unsent(t: _TargetDelivery, err: Optional[str], queued_for_reconnect: bool) -> bool:
+    """Stamp ``t.transient_unsent`` when standalone proved nothing left on a transient outage."""
+    t.transient_unsent = (
+        not queued_for_reconnect
+        and _live_rejection_proved_unsent(t)
+        and _is_transient_pre_send_error(err)
+    )
+    return queued_for_reconnect
 
 
 @mask_session_context()

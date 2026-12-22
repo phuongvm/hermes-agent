@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -35,6 +36,8 @@ _ACTIVE_DELIVERIES: set[str] = set()
 _TERMINAL = ("delivered", "failed", "unknown", "suppressed")
 MAX_TERMINAL_DELIVERIES = 1000
 DEFAULT_DELIVERY_WAIT_TIMEOUT_SECONDS = 300.0
+TRANSIENT_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (60.0, 300.0, 900.0, 1800.0, 3600.0)
+MAX_TRANSIENT_DELIVERY_RETRIES = 12
 
 
 def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
@@ -120,7 +123,9 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
              owner_started_at INTEGER,
              created_at TEXT NOT NULL,
              finished_at TEXT,
-             error TEXT
+             error TEXT,
+             retry_count INTEGER NOT NULL DEFAULT 0,
+             next_retry_at TEXT
            )"""
     )
     conn.execute(
@@ -134,6 +139,14 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     add_column_if_missing(
         conn, "deliveries", "for_failure",
         "for_failure INTEGER NOT NULL DEFAULT 0",
+    )
+    add_column_if_missing(
+        conn, "deliveries", "retry_count",
+        "retry_count INTEGER NOT NULL DEFAULT 0",
+    )
+    add_column_if_missing(
+        conn, "deliveries", "next_retry_at",
+        "next_retry_at TEXT",
     )
 
 
@@ -230,13 +243,15 @@ def claim_next(*, execution_id: Optional[str] = None) -> Optional[dict]:
     """Atomically claim one pending send before touching the transport."""
     pid = os.getpid()
     started = _process_start_time(pid)
+    now_iso = _hermes_now().isoformat()
     with _transaction() as conn:
         # created_at carries a DST-varying offset: order by instant, not text.
         row = conn.execute(
             "SELECT execution_id FROM deliveries WHERE status='pending' "
             "AND (? IS NULL OR execution_id=?) "
+            "AND (next_retry_at IS NULL OR julianday(next_retry_at) <= julianday(?)) "
             "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1",
-            (execution_id, execution_id),
+            (execution_id, execution_id, now_iso),
         ).fetchone()
         if row is None:
             return None
@@ -280,6 +295,30 @@ def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False
         )
         _prune_terminal_unlocked(conn)
     return cur.rowcount == 1
+
+
+def _requeue_for_retry(execution_id: str, *, error: str, retry_count: int) -> bool:
+    """Return a provably-unsent transient transport failure to ``pending`` with backoff."""
+    safe_error = redact_sensitive_text(str(error), force=True, redact_url_credentials=True)
+    ladder = TRANSIENT_RETRY_BACKOFF_SECONDS or (60.0,)
+    delay = max(0.0, float(ladder[min(max(0, retry_count), len(ladder) - 1)]))
+    next_retry_at = (_hermes_now() + timedelta(seconds=delay)).isoformat()
+    with _transaction() as conn:
+        cur = conn.execute(
+            """UPDATE deliveries
+               SET status='pending', owner_process_id=NULL, owner_pid=NULL, owner_started_at=NULL,
+                   retry_count=?, next_retry_at=?, error=?
+               WHERE execution_id=? AND status='delivering'
+                 AND owner_process_id=? AND owner_pid=?""",
+            (retry_count + 1, next_retry_at, safe_error, execution_id, _PROCESS_ID, os.getpid()),
+        )
+    if cur.rowcount == 1:
+        logger.warning(
+            "Cron delivery %s hit transient pre-send failure (retry %d/%d, next_retry_at=%s): %s",
+            execution_id, retry_count + 1, MAX_TRANSIENT_DELIVERY_RETRIES, next_retry_at, safe_error,
+        )
+        return True
+    return False
 
 
 def recover_abandoned() -> int:
@@ -332,9 +371,9 @@ def recover_abandoned() -> int:
 
 def drain(
     send: Callable[[dict, str, bool], Optional[str]], *, limit: int = 20,
-    execution_id: Optional[str] = None
+    execution_id: Optional[str] = None, direct: bool = False,
 ) -> int:
-    """Deliver pending rows through *send*, terminalizing every claimed row."""
+    """Deliver pending rows through *send*, re-queuing provably-unsent transient errors."""
     recover_abandoned()
     processed = 0
     for _ in range(max(0, limit)):
@@ -345,18 +384,28 @@ def drain(
             _ACTIVE_DELIVERIES.add(row["execution_id"])
         try:
             try:
+                row["job"]["_queued_delivery"] = True
                 error = send(
                     row["job"], row["content"], bool(row["for_failure"])
                 )
             except BaseException as exc:
                 error = f"{type(exc).__name__}: {exc}"
+            retry_count = int(row.get("retry_count") or 0)
+            if (
+                error
+                and bool(row["job"].get("_delivery_transient_retryable"))
+                and retry_count < max(0, int(MAX_TRANSIENT_DELIVERY_RETRIES))
+                and _requeue_for_retry(row["execution_id"], error=error, retry_count=retry_count)
+            ):
+                processed += 1
+                continue
             if _finish(row["execution_id"], error=error,
                        suppressed=bool(row["job"].get("_notification_all_targets_suppressed"))):
                 from cron.delivery_outcome import record_delivery_result, settle_quietly
 
                 if error or not row["job"].get("_notification_all_targets_suppressed"):
                     record_delivery_result(row["job"], row["execution_id"], error,
-                                           for_failure=bool(row["for_failure"]))
+                                           for_failure=bool(row["for_failure"]), direct=direct)
                 settle_quietly(row["job"].get("id"), row["execution_id"])
         finally:
             with _lock:

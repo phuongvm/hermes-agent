@@ -86,6 +86,10 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     from cron.scheduler_authority import reconcile_pending
     if headless:
         reconcile_pending(allow_connect=False)
+        try:
+            _sched.drain_delivery_queue(None, None, direct=True)
+        except Exception as _drain_exc:
+            _sched.logger.warning("Headless delivery queue retry drain failed: %s", _drain_exc, exc_info=True)
     else:
         reconcile_pending()
     # Upgrade drain for the retired CLI lane's records: never let it stop due jobs below.
