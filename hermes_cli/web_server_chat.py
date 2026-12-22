@@ -20,7 +20,6 @@ from typing import Optional
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from pathlib import Path
 from starlette.concurrency import run_in_threadpool
-from typing import Optional
 from hermes_cli.profile_env import is_process_home
 from hermes_cli.pty_session import PtySessionRegistry
 from hermes_constants import apply_subprocess_home_env
@@ -338,6 +337,7 @@ def _ws_auth_reason(ws: WebSocket, *, allow_internal: bool = False,
     from hermes_cli.dashboard_auth.base import ProviderError
     from hermes_cli.dashboard_auth.middleware import verify_bearer
     from hermes_cli.web_server import app
+    from hermes_cli.web_session_sockets import track
 
     view = _ws_request_view(ws, app)
     try:
@@ -368,6 +368,7 @@ async def _ws_auth_reason_async(
     from hermes_cli.dashboard_auth.base import ProviderError
     from hermes_cli.dashboard_auth.middleware import verify_bearer_async
     from hermes_cli.web_server import app
+    from hermes_cli.web_session_sockets import track
 
     view = _ws_request_view(ws, app)
     try:

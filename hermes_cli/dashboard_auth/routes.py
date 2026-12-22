@@ -28,7 +28,7 @@ from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit, urlunpar
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from hermes_cli import webapp_sign_in
@@ -799,30 +799,35 @@ async def auth_native_token(request: Request, body: _NativeTokenBody):
 
 class _NativeLogoutBody(BaseModel):
     login_id: str = ""
-    token: str
+    token: Optional[str] = None
     access_token: str = ""
+    refresh_token: Optional[str] = None
+    provider: str = ""
+
+    @model_validator(mode="after")
+    def _require_token_or_refresh_token(self) -> "_NativeLogoutBody":
+        if self.token is None and self.refresh_token is None:
+            raise ValueError("token or refresh_token required")
+        return self
 
 
 @router.post("/auth/native/logout", name="auth_native_logout")
 async def auth_native_logout(request: Request, body: _NativeLogoutBody):
     from hermes_cli import web_session_sockets as sockets
 
-    # A running pre-update listener cannot account for its open native sockets.
-    if not webapp_sign_in.applies(request) or not hasattr(sockets, "_admission_current"):
-        return {"revoked": False}
-    login, saved = webapp_sign_in.revoke_native(request, body.login_id, body.token, body.access_token)
-    if login:
-        sockets.close_all(login)
-    return {"revoked": saved}
+    revoked = False
+    if body.token is not None:
+        # A running pre-update listener cannot account for its open native sockets.
+        if webapp_sign_in.applies(request) and hasattr(sockets, "_admission_current"):
+            login, saved = webapp_sign_in.revoke_native(
+                request, body.login_id, body.token, body.access_token
+            )
+            if login:
+                sockets.close_all(login)
+            revoked = saved
+        if body.refresh_token is None:
+            return {"revoked": revoked}
 
-
-class _NativeRefreshBody(BaseModel):
-    refresh_token: str
-    provider: str = ""
-
-
-@router.post("/auth/native/logout", name="auth_native_logout")
-async def auth_native_logout(request: Request, body: _NativeRefreshBody):
     if not body.refresh_token:
         raise _http(400, "refresh_token required")
     provider = get_provider(body.provider)
@@ -832,8 +837,24 @@ async def auth_native_logout(request: Request, body: _NativeRefreshBody):
         provider.revoke_session(refresh_token=body.refresh_token)
     except ProviderError as exc:
         raise _http(503, "Auth session revocation unavailable") from exc
+    forget_refresh(body.refresh_token)
+    if body.token is None and body.login_id and webapp_sign_in.applies(request) and hasattr(sockets, "_admission_current"):
+        login, saved = webapp_sign_in.revoke_native(
+            request, body.login_id, body.refresh_token, body.access_token
+        )
+        if login:
+            sockets.close_all(login)
+        revoked = saved
     _audit(request, AuditEvent.LOGOUT, provider=body.provider)
-    return JSONResponse({"ok": True}, headers=_NO_STORE)
+    payload: dict[str, Any] = {"ok": True}
+    if body.token is not None:
+        payload["revoked"] = revoked
+    return JSONResponse(payload, headers=_NO_STORE)
+
+
+class _NativeRefreshBody(BaseModel):
+    refresh_token: str
+    provider: str = ""
 
 
 @router.post("/auth/native/refresh", name="auth_native_refresh")
