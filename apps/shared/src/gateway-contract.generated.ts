@@ -5179,6 +5179,8 @@ export interface PromptReceiptResult {
   outcome: string | null
   authority_epoch: number
   execution_generation: number | null
+  cancelled_input_ids?: string[] | null
+  terminal_input_ids?: string[] | null
   result?: unknown | null
   usage?: Record<string, unknown> | null
 }
@@ -5188,7 +5190,10 @@ export interface CanonicalSessionRef {
 }
 export interface PromptCancelParams {
   session_id: string
-  admission_id: string
+  admission_id?: string | null
+  input_id?: string | null
+  admission_ids?: string[] | null
+  input_ids?: string[] | null
 }
 /** ``gateway/session_contract.py::AdmissionReceipt`` as ``dataclasses.asdict`` sends it. */
 export interface AdmissionStatus {
@@ -5199,6 +5204,8 @@ export interface AdmissionStatus {
   outcome: string | null
   authority_epoch: number
   execution_generation: number | null
+  cancelled_input_ids?: string[] | null
+  terminal_input_ids?: string[] | null
 }
 export interface PromptResolveUnknownParams {
   session_id: string
@@ -5258,28 +5265,6 @@ export interface GroupsDiscardResult {
   discarded?: boolean
   task: RoomTaskReceipt
 }
-export interface CanonicalSteerQueuedParams {
-  profile?: string | null
-  session_id: string
-  admission_id: string
-}
-/** The edited prompt: admitted as a NEW admission (``submission_id``) at the FIFO tail. */
-export interface CanonicalReplaceQueuedParams {
-  profile?: string | null
-  session_id: string
-  admission_id: string
-  submission_id: string
-  text: string
-  surface?: 'desktop' | 'tui' | 'cli' | null
-  attachments?: CanonicalAttachment[] | null
-  display_kind?: 'hidden' | null
-  title_preview?: string | null
-  reply_to?: Record<string, unknown> | null
-}
-export interface CanonicalAttachment {
-  path: string
-  mime: string
-}
 export interface GroupsListAllResult {
   rooms: ListedProfileRoom[]
   next_offset: number | null
@@ -5303,57 +5288,32 @@ export interface ListedProfileRoom {
   event?: RoomEvent | null
   profile: string
 }
+export interface CanonicalSteerQueuedParams {
+  profile?: string | null
+  session_id: string
+  admission_id: string
+}
+/** The edited prompt: admitted as a NEW admission (``submission_id``) at the FIFO tail. */
+export interface CanonicalReplaceQueuedParams {
+  profile?: string | null
+  session_id: string
+  admission_id: string
+  submission_id: string
+  text: string
+  surface?: 'desktop' | 'tui' | 'cli' | null
+  attachments?: CanonicalAttachment[] | null
+  display_kind?: 'hidden' | null
+  title_preview?: string | null
+  reply_to?: Record<string, unknown> | null
+}
+export interface CanonicalAttachment {
+  path: string
+  mime: string
+}
 export interface CanonicalShellExecParams {
   session_id: string
   command: string
   profile?: string | null
-}
-export interface PromptReceiptParams {
-  session_id: string
-  admission_id: string
-  include_result?: boolean | null
-}
-/** ``result`` / ``usage``: the structured turn result committed at settlement, only with ``include_result`` on a terminal admission that saved one. */
-export interface PromptReceiptResult {
-  admission_id: string
-  ref: CanonicalSessionRef
-  sequence: number
-  status: 'queued' | 'started' | 'unknown' | 'terminal'
-  outcome: string | null
-  authority_epoch: number
-  execution_generation: number | null
-  cancelled_input_ids?: string[] | null
-  terminal_input_ids?: string[] | null
-  result?: unknown | null
-  usage?: Record<string, unknown> | null
-}
-export interface CanonicalSessionRef {
-  profile_id: string
-  session_id: string
-}
-export interface PromptCancelParams {
-  session_id: string
-  admission_id?: string | null
-  input_id?: string | null
-  admission_ids?: string[] | null
-  input_ids?: string[] | null
-}
-/** ``gateway/session_contract.py::AdmissionReceipt`` as ``dataclasses.asdict`` sends it. */
-export interface AdmissionStatus {
-  admission_id: string
-  ref: CanonicalSessionRef
-  sequence: number
-  status: 'queued' | 'started' | 'unknown' | 'terminal'
-  outcome: string | null
-  authority_epoch: number
-  execution_generation: number | null
-  cancelled_input_ids?: string[] | null
-  terminal_input_ids?: string[] | null
-}
-export interface PromptResolveUnknownParams {
-  session_id: string
-  admission_id: string
-  execution_generation: number
 }
 export interface PromptRecheckDetachedHoldResult {
   status: 'alive' | 'dead' | 'unverified'
@@ -5992,10 +5952,6 @@ export interface CanonicalCorrectionParams {
   text: string
   voice_aside?: VoiceAside | null
   attachments?: CanonicalAttachment[] | null
-}
-export interface CanonicalAttachment {
-  path: string
-  mime: string
 }
 /** ``session.steer`` / ``session.redirect``: the correction verdict, or ``{voice_stopped: true}`` when the busy-time text was a bare stop phrase that ended the LOCAL voice chat. */
 export type CanonicalCorrectionResult = CanonicalCorrectionAck | CanonicalVoiceStopped
