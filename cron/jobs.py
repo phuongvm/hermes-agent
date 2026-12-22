@@ -2426,9 +2426,18 @@ def _record_run_outcome(
     job["last_status"] = status or (
         "error" if not success else ("delivery_failed" if delivery_failed else "ok"))
     cancelled = status == "cancelled"  # an operator stop is not a failure
-    shutdown_interrupted = (
-        not success and status in (None, "error", "interrupted")
-        and "interrupted by gateway shutdown" in str(error or "").lower()
+    err_lower = str(error or "").strip().lower()
+    shutdown_interrupted = not success and (
+        status == "interrupted"
+        or (
+            status in (None, "error")
+            and (
+                err_lower == "interrupted"
+                or "interrupted by gateway shutdown" in err_lower
+                or "gateway shutdown (" in err_lower
+                or "killed the job's tool subprocess" in err_lower
+            )
+        )
     )
     job["last_error"] = None if success or cancelled else jobs_error_text.sanitize_persisted_error(error)
     if success:

@@ -89,24 +89,35 @@ def test_clean_completed_delivered_or_suppressed_run_resolves_delivery_and_run_i
 
 
 def test_shutdown_interrupted_does_not_inflate_failure_streak_or_write_zero_byte_output(tmp_path):
-    """RCA-2: shutdown-interrupted run leaves failure_streak untouched and skips 0-byte .md files."""
+    """RCA-2: real gateway shutdown interruption leaves failure_streak untouched and skips 0-byte .md files."""
     from cron import jobs as cron_jobs
+    import cron.scheduler as sched
 
     with cron_jobs.use_cron_store(tmp_path):
         job = cron_jobs.create_job(prompt="p", schedule="every 5m", name="rca2-job")
         claimed = cron_jobs.claim_job_for_fire(job["id"], force=True, return_job=True)
         owner = claimed["fire_claim"]["by"]
-        cron_jobs.mark_job_run(
-            job["id"],
-            False,
-            "Interrupted by gateway shutdown",
-            status="interrupted",
-            expected_fire_owner=owner,
-        )
+        key = sched._inflight_key(job["id"])
+        token = object()
+        sched._running_job_ids.add(key)
+        sched._running_fire_owners[key] = {token: (owner, tmp_path.resolve())}
+        try:
+            marked = sched.mark_running_jobs_interrupted(
+                "Gateway shutdown (final-cleanup) killed the job's tool subprocess before the run finished."
+            )
+        finally:
+            sched._running_job_ids.discard(key)
+            sched._running_fire_owners.pop(key, None)
+            sched._interrupted_job_ids.discard(token)
+        assert marked == [job["id"]]
         after = cron_jobs.get_job(job["id"])
-        assert after["last_status"] == "interrupted"
         assert after["failure_streak"] == 0
         assert after.get("last_failure") is None
+
+        # Exact bare "interrupted" & explicit status="interrupted" also leave failure_streak untouched
+        claimed2 = cron_jobs.claim_job_for_fire(job["id"], force=True, return_job=True)
+        cron_jobs.mark_job_run(job["id"], False, "interrupted", expected_fire_owner=claimed2["fire_claim"]["by"])
+        assert cron_jobs.get_job(job["id"])["failure_streak"] == 0
 
         # Empty output must not create a 0-byte .md stub file
         assert cron_jobs.save_job_output(job["id"], "") is None
