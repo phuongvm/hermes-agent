@@ -943,7 +943,8 @@ export interface PreviewTargetOptions extends DesktopFsSessionScope {
 export async function normalizeOrLocalPreviewTarget(
   rawTarget: string,
   cwd?: string | null,
-  options: PreviewTargetOptions = {}
+  options: PreviewTargetOptions = {},
+  localOptions?: { includeLocalDirectory?: boolean }
 ): Promise<PreviewTarget | null> {
   const gatewayOwned = options.authority === 'gateway' && isDesktopFsRemoteMode()
   const scope: DesktopFsSessionScope | undefined =
@@ -960,6 +961,9 @@ export async function normalizeOrLocalPreviewTarget(
         // that cannot be previewed. A remote backend's paths are not on this
         // machine, so remote mode keeps the fabricated fallback the gateway
         // read resolves later.
+        if (localOptions?.includeLocalDirectory && normalized.previewKind === 'directory' && !isDesktopFsRemoteMode()) {
+          return normalized
+        }
         if (normalized.previewKind === 'directory' || normalized.previewKind === 'missing') {
           return isDesktopFsRemoteMode() ? enrichPreviewTarget(localPreviewTarget(rawTarget, cwd), scope) : null
         }

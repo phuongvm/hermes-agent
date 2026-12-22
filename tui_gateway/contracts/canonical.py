@@ -41,6 +41,8 @@ class AdmissionStatus(Result):
     outcome: str | None
     authority_epoch: int
     execution_generation: int | None
+    cancelled_input_ids: list[str] | None = None
+    terminal_input_ids: list[str] | None = None
 
 
 class PromptReceiptParams(Params):
@@ -65,7 +67,10 @@ method("prompt.receipt", params=PromptReceiptParams, result=PromptReceiptResult,
 
 class PromptCancelParams(Params):
     session_id: str
-    admission_id: str
+    admission_id: str | None = None
+    input_id: str | None = None
+    admission_ids: list[str] | None = None
+    input_ids: list[str] | None = None
 
 
 _CANCEL_DOC = "Retire a queued admission; a started one is interrupted in the same call."

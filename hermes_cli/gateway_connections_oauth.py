@@ -147,6 +147,7 @@ def parse_token_response(body: Any) -> dict:
     except (TypeError, ValueError):
         expires_at = 0
     return {"accessToken": access, "refreshToken": str(body.get("refresh_token") or ""),
+            **({"loginId": body["login_id"]} if body.get("login_id") else {}),
             "expiresAt": int(expires_at), "provider": str(body.get("provider") or ""),
             "userId": str(body.get("user_id") or "")}
 
@@ -443,6 +444,8 @@ def _refresh(connection_id: str, headers: dict, tokens: dict) -> Grant:
     if response.status_code != 200:
         raise OAuthSignInError(f"{base_url} could not renew the sign-in ({response.status_code}).")
     rotated = parse_token_response(response.json())
+    if not tokens.get("loginId") and not rotated.get("loginId"):
+        rotated["legacyKey"] = tokens.get("legacyKey") or hashlib.sha256(tokens["accessToken"].encode()).hexdigest()
     current = _snapshot(connection_id)
     if not current["tokens"]:
         # Signed out, or re-pointed at another gateway meanwhile: this rotation belongs to neither.

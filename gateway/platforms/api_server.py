@@ -114,7 +114,8 @@ from gateway.display_config import resolve_display_setting
 from gateway.platforms import (
     api_server_drain as _api_drain, api_server_late_routes as _api_late_routes,
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants,
-    api_server_runs as _api_runs, api_server_session_handoff as _session_handoff)
+    api_server_runs as _api_runs, api_server_session_handoff as _session_handoff,
+    docker_media_paths as _docker_media)
 from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
 from gateway.platforms.api_server_memory_sessions import ApiServerMemorySessions
 from gateway.platforms.api_server_bot_chat import reset_local_title_owner
@@ -681,12 +682,12 @@ def _resolve_media_to_data_urls(text: str) -> str:
         if suffix not in _MEDIA_IMG_EXT:
             return None
         try:
-            if p.stat().st_size > _MEDIA_DATA_URL_MAX_BYTES:
-                return None
-            b64 = base64.b64encode(p.read_bytes()).decode()
+            data = _docker_media.read_pinned_media(str(p), _MEDIA_DATA_URL_MAX_BYTES)
         except OSError:
             return None
-        return f"![image](data:{_MEDIA_MIME[suffix]};base64,{b64})"
+        if data is None:
+            return None
+        return f"![image](data:{_MEDIA_MIME[suffix]};base64,{base64.b64encode(data).decode()})"
 
     def _repl(m: re.Match[str]) -> str:
         return _to_data_url(m.group("path")) or m.group(0)
@@ -731,9 +732,7 @@ _api_agent_request_reservation: ContextVar[Optional[dict[str, bool]]] = ContextV
 
 
 def _admit_api_agent_request(handler):
-    """Reserve an authenticated API turn before its handler first awaits: drain check +
-    reservation in one non-awaiting block so a request admitted just before shutdown can't go
-    invisible while parsing its body. The mutable reservation releases the slot exactly once."""
+    """Reserve before the first await so shutdown sees requests still parsing their body."""
     @wraps(handler)
     async def _wrapped(self, request, *args, **kwargs):
         auth_err = (
@@ -745,6 +744,8 @@ def _admit_api_agent_request(handler):
         draining = self._draining_response()
         if draining is not None:
             return draining
+        from gateway.session_runtime_workers import cancel_turn_warmup
+        cancel_turn_warmup(getattr(self, "gateway_runner", None))
         reservation = {"active": True}
         token = _api_agent_request_reservation.set(reservation)
         self._pending_agent_requests += 1

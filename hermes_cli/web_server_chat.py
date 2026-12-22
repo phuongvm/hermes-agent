@@ -345,6 +345,8 @@ def _ws_auth_reason(ws: WebSocket, *, allow_internal: bool = False,
     except ProviderError as exc:
         _audit_ws_rejection(ws, f"session token verify unavailable: {exc}")
         return "token_unavailable", "token"
+    if session is not None and (login := getattr(view.state, "webapp_sign_in", None)):
+        track(ws, login)
     return _ws_finish_gated_token_auth(ws, session)
 
 
@@ -373,6 +375,8 @@ async def _ws_auth_reason_async(
     except ProviderError as exc:
         _audit_ws_rejection(ws, f"session token verify unavailable: {exc}")
         return "token_unavailable", "token"
+    if session is not None and (login := getattr(view.state, "webapp_sign_in", None)):
+        track(ws, login)
     return _ws_finish_gated_token_auth(ws, session)
 
 
