@@ -18,7 +18,11 @@ import { atom } from 'nanostores'
 
 import type { HermesApiRequest, HermesConnection } from '@/global'
 import { desktopClientIdentity, desktopClientIdentitySync } from '@/lib/client-identity'
-import { isTerminalSignedOut } from '@/store/auth-terminal-state'
+import {
+  createTerminalSignedOutError,
+  isConnectionTerminalSignedOut,
+  isTerminalSignedOut
+} from '@/store/auth-terminal-state'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { deviceDeclaration, registerDeviceDeclarer } from '@/store/user-device'
 
@@ -32,7 +36,6 @@ import {
   splitRewindSubmit
 } from './canonical-protocol'
 import { DialReadiness, GATEWAY_NOT_CONNECTED_MESSAGE, remainingRequestBudget } from './dial-readiness'
-import { $apiRequestScope, type ApiRequestScope } from './request-scope'
 import {
   type AttachSnapshotFence,
   type BoundPendingStop,
@@ -41,6 +44,7 @@ import {
   stopPin,
   USER_STOP
 } from './pending-stops'
+import { $apiRequestScope, type ApiRequestScope } from './request-scope'
 
 // Desktop startup fires a burst of read-only data calls (config, profiles,
 // model info/options, cron) the moment the backend passes readiness. On a
@@ -1417,11 +1421,17 @@ function callApiCoalesced<T>(request: HermesApiRequest, { fresh = false }: { fre
 }
 
 export function hermesApiAs<T>(owner: ResolvedOwner, request: HermesApiRequest): Promise<T> {
-  return callApiCoalesced<T>({
+  const effective: HermesApiRequest = {
     ...(owner.connectionId ? { connectionId: owner.connectionId } : {}),
     ...(owner.profile ? { priority: 'foreground' as const, profile: owner.profile } : {}),
     ...request
-  })
+  }
+
+  if (isConnectionTerminalSignedOut(effective.connectionId, { authHost: (effective as { authHost?: boolean }).authHost })) {
+    return Promise.reject(createTerminalSignedOutError())
+  }
+
+  return callApiCoalesced<T>(effective)
 }
 
 /** Profile that profile-scoped REST/WS calls should target (null → primary).
@@ -1488,20 +1498,25 @@ export function ambientOwnerConnectionId(): string | undefined {
  *  underneath it. (It used to omit the key for 'local', which made the pin
  *  unable to beat the ambient tag; helpers then had to bypass this wrapper.) */
 export function hermesApi<T>(request: HermesApiRequest): Promise<T> {
-  if (isTerminalSignedOut()) {
-    const err = new Error('Authentication required (signed-out)')
-    Object.assign(err, { statusCode: 401, code: 'ERR_SIGNED_OUT' })
+  const effective = { ...connectionScoped(), ...request }
 
-    return Promise.reject(err)
+  if (isConnectionTerminalSignedOut(effective.connectionId, { authHost: (effective as { authHost?: boolean }).authHost })) {
+    return Promise.reject(createTerminalSignedOutError())
   }
 
-  return callApiCoalesced<T>({ ...connectionScoped(), ...request })
+  return callApiCoalesced<T>(effective)
 }
 
 /** `hermesApi` for a read that must reflect a mutation just made: never joins a GET already in
  *  flight (it may predate the write), while later identical GETs join this one. */
 export function hermesApiFresh<T>(request: HermesApiRequest): Promise<T> {
-  return callApiCoalesced<T>({ ...connectionScoped(), ...request }, { fresh: true })
+  const effective = { ...connectionScoped(), ...request }
+
+  if (isConnectionTerminalSignedOut(effective.connectionId, { authHost: (effective as { authHost?: boolean }).authHost })) {
+    return Promise.reject(createTerminalSignedOutError())
+  }
+
+  return callApiCoalesced<T>(effective, { fresh: true })
 }
 
 // ── Capability scope: (connection, profile) routing for the Capabilities

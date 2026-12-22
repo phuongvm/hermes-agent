@@ -18,10 +18,10 @@ export interface ForkBackendJsonTransportDeps extends Omit<BackendJsonTransportD
   ensureNativeAccessToken: ForkNativeAccessTokenProvider
 }
 
-function createSignedOutError(): Error & { code: string; statusCode: number } {
+function createSignedOutError(): Error & { code: string; reauthLatched: true; statusCode: number } {
   const err = new Error('Authentication required (signed-out)')
 
-  return Object.assign(err, { statusCode: 401, code: 'ERR_SIGNED_OUT' })
+  return Object.assign(err, { statusCode: 401, code: 'ERR_SIGNED_OUT', reauthLatched: true as const })
 }
 
 /**

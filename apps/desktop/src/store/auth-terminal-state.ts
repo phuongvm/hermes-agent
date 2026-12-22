@@ -1,6 +1,23 @@
 import { atom } from 'nanostores'
 
+import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $connection } from '@/store/session'
+
+export function createTerminalSignedOutError(): Error & { code: 'ERR_SIGNED_OUT'; statusCode: 401 } {
+  const err = new Error('Authentication required (signed-out)')
+
+  return Object.assign(err, { statusCode: 401 as const, code: 'ERR_SIGNED_OUT' as const })
+}
+
+export function isSignedOutAuthError(error: unknown): boolean {
+  if (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'ERR_SIGNED_OUT') {
+    return true
+  }
+
+  const message = error instanceof Error ? error.message : String(error ?? '')
+
+  return /Authentication required \(signed-out\)/i.test(message)
+}
 
 export function normalizeBaseUrl(url: string): string {
   const trimmed = String(url || '').trim()
@@ -28,6 +45,46 @@ export function isTerminalSignedOut(url?: string | null): boolean {
 
   const normalized = normalizeBaseUrl(target)
   return $terminalSignedOutUrls.get().includes(normalized)
+}
+
+export function isConnectionTerminalSignedOut(
+  connectionId?: null | string,
+  options?: { authHost?: boolean }
+): boolean {
+  if (options?.authHost) {
+    return false
+  }
+
+  const id = String(connectionId ?? '').trim()
+  if (id === 'local') {
+    return false
+  }
+
+  if (id) {
+    const registry = $connectionsRegistry.get()
+    const row = registry?.connections.find(entry => entry.id === id)
+    if (row) {
+      if (row.kind === 'local' || row.kind === 'ssh' || row.authMode === 'token') {
+        return false
+      }
+
+      return Boolean(row.url) && isTerminalSignedOut(row.url)
+    }
+
+    const active = $connection.get()
+    if (active?.connectionId?.trim() === id) {
+      return active.mode === 'remote' && Boolean(active.baseUrl) && isTerminalSignedOut(active.baseUrl)
+    }
+
+    return false
+  }
+
+  const active = $connection.get()
+  if (active?.mode === 'local' || active?.connectionId?.trim() === 'local') {
+    return false
+  }
+
+  return isTerminalSignedOut()
 }
 
 export function setTerminalSignedOut(url: string, signedOut: boolean, reason?: string): void {

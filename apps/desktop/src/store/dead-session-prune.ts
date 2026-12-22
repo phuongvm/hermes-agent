@@ -20,8 +20,14 @@
  * the id is deferred to a later pass instead of being dropped.
  */
 
+import { sessionReadOwnerPin } from '@/api/client'
 import { getSession } from '@/hermes'
 import { mapPool } from '@/lib/pool'
+import {
+  isConnectionTerminalSignedOut,
+  isSignedOutAuthError,
+  registerResumeSyncHandler
+} from '@/store/auth-terminal-state'
 import { clearSessionDraft, isFreshDraftScope, stashedDraftScopes } from '@/store/composer'
 import { dropInterruptedSends, interruptedSendScopes } from '@/store/composer-outbox'
 import { $queuedPromptsBySession, clearQueuedPrompts } from '@/store/composer-queue'
@@ -48,6 +54,9 @@ const ALIVE_TTL_MS = 10 * 60_000
 const alive = new Map<string, number>()
 // Ids currently mid-probe, so overlapping sweeps don't double-probe.
 const inFlight = new Set<string>()
+// Ids parked after a signed-out refusal until re-authentication clears terminal auth state.
+const signedOutDeferred = new Set<string>()
+let unregSignedOutResume: (() => void) | null = null
 
 let listLoaded = false
 // Bumped by resetDeadSessionPrune: in-flight probes from a pre-reset sweep
@@ -58,7 +67,55 @@ let epoch = 0
 let sweepDueAt = 0
 let sweepTimer: ReturnType<typeof setTimeout> | undefined
 
-type Verdict = 'alive' | 'dead' | 'unknown'
+type Verdict = 'alive' | 'dead' | 'signed_out' | 'unknown'
+
+function scheduleDebouncedSweep(delay: number): void {
+  // Clamp to the EARLIEST change since the last pass: constant list churn
+  // must delay the sweep, not starve it.
+  const dueAt = Date.now() + delay
+  const nextDueAt = sweepTimer ? Math.min(sweepDueAt, dueAt) : dueAt
+
+  if (sweepTimer && nextDueAt !== sweepDueAt) {
+    clearTimeout(sweepTimer)
+    sweepTimer = undefined
+  }
+
+  sweepDueAt = nextDueAt
+
+  // Exactly one timer at a time: a churn that doesn't move the deadline
+  // keeps the existing timer instead of stacking a second one.
+  if (!sweepTimer) {
+    sweepTimer = setTimeout(
+      () => {
+        sweepDueAt = 0
+        sweepTimer = undefined
+        void sweepOnce()
+      },
+      Math.max(0, nextDueAt - Date.now())
+    )
+  }
+}
+
+function armSignedOutResume(): void {
+  if (unregSignedOutResume) {
+    return
+  }
+
+  unregSignedOutResume = registerResumeSyncHandler(() => {
+    unregSignedOutResume?.()
+    unregSignedOutResume = null
+
+    if (signedOutDeferred.size === 0) {
+      return
+    }
+
+    signedOutDeferred.clear()
+
+    if (listLoaded) {
+      scheduleDebouncedSweep(FIRST_PASS_DELAY_MS)
+    }
+  })
+}
 
 /**
  * A stored id is dead only if a by-id lookup 404s on the active profile AND on
@@ -86,6 +143,10 @@ async function sessionVerdict(id: string): Promise<Verdict> {
 
     return 'alive'
   } catch (error) {
+    if (isSignedOutAuthError(error)) {
+      return 'signed_out'
+    }
+
     if (!isSessionNotFoundError(error)) {
       return 'unknown'
     }
@@ -107,6 +168,10 @@ async function sessionVerdict(id: string): Promise<Verdict> {
 
       return 'alive'
     } catch (error) {
+      if (isSignedOutAuthError(error)) {
+        return 'signed_out'
+      }
+
       if (!isSessionNotFoundError(error)) {
         return 'unknown'
       }
@@ -161,9 +226,25 @@ function collectCandidates(): string[] {
   }
 
   return [...candidates].filter(id => {
+    if (signedOutDeferred.has(id)) {
+      return false
+    }
+
     const expiresAt = alive.get(id)
 
-    return !(expiresAt !== undefined && Date.now() < expiresAt) && !inFlight.has(id)
+    if ((expiresAt !== undefined && Date.now() < expiresAt) || inFlight.has(id)) {
+      return false
+    }
+
+    const pinnedConnectionId = sessionReadOwnerPin(id).connectionId
+    if (pinnedConnectionId && isConnectionTerminalSignedOut(pinnedConnectionId)) {
+      signedOutDeferred.add(id)
+      armSignedOutResume()
+
+      return false
+    }
+
+    return true
   })
 }
 
@@ -236,6 +317,9 @@ async function sweepOnce(requireLoaded = true): Promise<void> {
         alive.set(id, Date.now() + ALIVE_TTL_MS)
       } else if (verdict === 'dead') {
         dropDeadId(id)
+      } else if (verdict === 'signed_out') {
+        signedOutDeferred.add(id)
+        armSignedOutResume()
       }
       // 'unknown' — neither cached nor dropped; a later sweep retries it.
     })
@@ -264,32 +348,7 @@ export function watchDeadSessionPrune(): () => void {
     const firstPayload = !listLoaded
     listLoaded = true
 
-    const delay = firstPayload ? FIRST_PASS_DELAY_MS : RERUN_DELAY_MS
-
-    // Clamp to the EARLIEST change since the last pass: constant list churn
-    // must delay the sweep, not starve it.
-    const dueAt = Date.now() + delay
-    const nextDueAt = sweepTimer ? Math.min(sweepDueAt, dueAt) : dueAt
-
-    if (sweepTimer && nextDueAt !== sweepDueAt) {
-      clearTimeout(sweepTimer)
-      sweepTimer = undefined
-    }
-
-    sweepDueAt = nextDueAt
-
-    // Exactly one timer at a time: a churn that doesn't move the deadline
-    // keeps the existing timer instead of stacking a second one.
-    if (!sweepTimer) {
-      sweepTimer = setTimeout(
-        () => {
-          sweepDueAt = 0
-          sweepTimer = undefined
-          void sweepOnce()
-        },
-        Math.max(0, nextDueAt - Date.now())
-      )
-    }
+    scheduleDebouncedSweep(firstPayload ? FIRST_PASS_DELAY_MS : RERUN_DELAY_MS)
   })
 }
 
@@ -302,6 +361,9 @@ export function resetDeadSessionPrune(): void {
   epoch += 1
   alive.clear()
   inFlight.clear()
+  signedOutDeferred.clear()
+  unregSignedOutResume?.()
+  unregSignedOutResume = null
   listLoaded = false
 
   if (sweepTimer) {

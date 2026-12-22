@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest'
 
 import { createForkBackendJsonFetcher, type ForkNativeAccessTokenProvider } from './fork-backend-json-fetch'
+import { isLatchedReauthError } from './remote-reauth-latch'
 
 function createEnsureTokenMock(
   impl: (
@@ -33,13 +34,18 @@ describe('createForkBackendJsonFetcher', () => {
       fetchJsonViaOauthSession
     })
 
-    await expect(
-      fetchForBackend({ authMode: 'oauth', baseUrl: 'https://signed-out.example.test' }, '/api/status')
-    ).rejects.toMatchObject({
+    const caught = await fetchForBackend(
+      { authMode: 'oauth', baseUrl: 'https://signed-out.example.test' },
+      '/api/status'
+    ).catch(err => err)
+
+    expect(caught).toMatchObject({
       code: 'ERR_SIGNED_OUT',
       message: 'Authentication required (signed-out)',
+      reauthLatched: true,
       statusCode: 401
     })
+    expect(isLatchedReauthError(caught)).toBe(true)
 
     expect(ensureNativeAccessToken).not.toHaveBeenCalled()
     expect(fetchJson).not.toHaveBeenCalled()

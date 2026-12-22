@@ -2,6 +2,11 @@ import { getSession } from '@/api/sessions'
 import type { SessionInfo } from '@/hermes'
 import type { AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
 import {
+  isConnectionTerminalSignedOut,
+  isSignedOutAuthError,
+  registerResumeSyncHandler
+} from '@/store/auth-terminal-state'
+import {
   $portalAgentProjects,
   $portalLocalProjectSessions,
   agentPortalProjectsFor,
@@ -37,6 +42,31 @@ const pendingLocalRecheck = new Set<string>()
 /** Failed lookups awaiting their next try, by `failureKeyFor`: how many failed and when the next may run. */
 const transientFailures = new Map<string, { failures: number; retryAt: number }>()
 const retryTimers = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>()
+const signedOutTargets = new Map<string, { owner: AgentSidebarOwner; projectId: string }>()
+let unregSignedOutResume: (() => void) | null = null
+
+function armSignedOutResume(): void {
+  if (unregSignedOutResume) {
+    return
+  }
+
+  unregSignedOutResume = registerResumeSyncHandler(() => {
+    unregSignedOutResume?.()
+    unregSignedOutResume = null
+    const parked = [...signedOutTargets.values()]
+    signedOutTargets.clear()
+
+    for (const target of parked) {
+      if (isConnectionTerminalSignedOut(target.owner.connectionId)) {
+        signedOutTargets.set(portalProjectCacheKey(target.owner, target.projectId), target)
+        armSignedOutResume()
+        continue
+      }
+
+      void fetchLocalPortalProjectSessions(target.owner, target.projectId)
+    }
+  })
+}
 
 /** The fetched rows a project view merges: the backend list for a backend project, the by-id reads
  *  for a local-only one. A read chat no longer filed to the project (detached, moved) is left out:
@@ -176,6 +206,13 @@ export function fetchLocalPortalProjectSessions(owner: AgentSidebarOwner, projec
   }
 
   const key = portalProjectCacheKey(owner, projectId)
+  if (isConnectionTerminalSignedOut(owner.connectionId)) {
+    signedOutTargets.set(key, { owner, projectId })
+    armSignedOutResume()
+
+    return Promise.resolve()
+  }
+
   const existing = inFlight.get(key)
 
   if (existing) {
@@ -237,6 +274,12 @@ export function fetchLocalPortalProjectSessions(owner: AgentSidebarOwner, projec
 
         if (result.status === 'fulfilled' && result.value?.id) {
           rows.set(filedId, { filedId, row: ownerRow(result.value, owner), tombstones })
+        } else if (result.status === 'rejected' && isSignedOutAuthError(result.reason)) {
+          transientFailures.delete(failureKey)
+          signedOutTargets.set(key, { owner, projectId })
+          armSignedOutResume()
+
+          return
         } else if (result.status === 'rejected' && !isGoneLookup(result.reason)) {
           const failures = (transientFailures.get(failureKey)?.failures ?? 0) + 1
 
@@ -298,5 +341,15 @@ export function fetchLocalPortalProjectSessions(owner: AgentSidebarOwner, projec
 
 /** Clear pending local-project recheck state (test helper). */
 export function resetLocalPortalProjectHydration(): void {
+  for (const { timer } of retryTimers.values()) {
+    clearTimeout(timer)
+  }
+
+  retryTimers.clear()
+  transientFailures.clear()
+  inFlight.clear()
   pendingLocalRecheck.clear()
+  signedOutTargets.clear()
+  unregSignedOutResume?.()
+  unregSignedOutResume = null
 }

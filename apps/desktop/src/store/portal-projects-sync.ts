@@ -12,6 +12,11 @@ import type { ProjectMembershipEdit, SessionInfo } from '@/hermes'
 import { isMessagingSource, normalizeSessionSource } from '@/lib/session-source'
 import { agentSidebarKey, type AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
 import {
+  isConnectionTerminalSignedOut,
+  isSignedOutAuthError,
+  registerResumeSyncHandler
+} from '@/store/auth-terminal-state'
+import {
   deltaSessionExclusionKey,
   nextDeltaFenceTick,
   recordDeltaRefreshCommit
@@ -1687,6 +1692,31 @@ const pendingDetachedRecheck = new Set<string>()
 const detachedSettled = new Map<string, { epoch: string; ids: Set<string> }>()
 const detachedTransientFailures = new Map<string, { failures: number; retryAt: number }>()
 const detachedRetryTimers = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>()
+const detachedSignedOutOwners = new Map<string, AgentSidebarOwner>()
+let unregDetachedSignedOutResume: (() => void) | null = null
+
+function armDetachedSignedOutResume(): void {
+  if (unregDetachedSignedOutResume) {
+    return
+  }
+
+  unregDetachedSignedOutResume = registerResumeSyncHandler(() => {
+    unregDetachedSignedOutResume?.()
+    unregDetachedSignedOutResume = null
+    const parked = [...detachedSignedOutOwners.values()]
+    detachedSignedOutOwners.clear()
+
+    for (const parkedOwner of parked) {
+      if (isConnectionTerminalSignedOut(parkedOwner.connectionId)) {
+        detachedSignedOutOwners.set(agentSidebarKey(parkedOwner), parkedOwner)
+        armDetachedSignedOutResume()
+        continue
+      }
+
+      void fetchDetachedPortalSessions(parkedOwner)
+    }
+  })
+}
 
 const detachedFailureKey = (ownerKey: string, sessionId: string) => `${ownerKey}\0${sessionId}`
 
@@ -1801,6 +1831,12 @@ function applyDetachedLookupResult(params: {
     } else {
       forgetIds.push(detachedId)
     }
+  } else if (result.status === 'rejected' && isSignedOutAuthError(result.reason)) {
+    detachedTransientFailures.delete(failureKey)
+    detachedSignedOutOwners.set(ownerKey, owner)
+    armDetachedSignedOutResume()
+
+    return
   } else if (result.status === 'rejected' && !isDetachedGoneLookup(result.reason)) {
     const failures = (detachedTransientFailures.get(failureKey)?.failures ?? 0) + 1
 
@@ -1829,6 +1865,13 @@ export function fetchDetachedPortalSessions(owner: AgentSidebarOwner): Promise<v
   }
 
   const ownerKey = agentSidebarKey(owner)
+  if (isConnectionTerminalSignedOut(owner.connectionId)) {
+    detachedSignedOutOwners.set(ownerKey, owner)
+    armDetachedSignedOutResume()
+
+    return Promise.resolve()
+  }
+
   const existing = detachedInFlight.get(ownerKey)
 
   if (existing) {
@@ -1921,4 +1964,7 @@ export function resetDetachedPortalSessionHydration(): void {
   detachedSettled.clear()
   detachedInFlight.clear()
   pendingDetachedRecheck.clear()
+  detachedSignedOutOwners.clear()
+  unregDetachedSignedOutResume?.()
+  unregDetachedSignedOutResume = null
 }
