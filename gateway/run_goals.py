@@ -600,17 +600,15 @@ class GatewayGoalsMixin:
 
     @staticmethod
     def _turn_failed() -> bool:
-        """Whether the owner recorded this turn's result as failed or non-handoff incomplete."""
+        """Whether the owner recorded this turn's result as failed, interrupted, or non-handoff incomplete."""
         from agent.turn_failure_copy import is_max_iteration_handoff
         from gateway.session_results import execution_result
         captured = execution_result.get() or {}
         result = captured.get("terminal_result", captured.get("result"))
         if not isinstance(result, dict):
             return False
-        if result.get("failed"):
+        if result.get("failed") or result.get("interrupted"):
             return True
-        if result.get("interrupted"):
-            return False
         return result.get("completed") is False and not is_max_iteration_handoff(result)
 
     @staticmethod

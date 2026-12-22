@@ -1032,10 +1032,13 @@ def _render_judge_feedback_block(judge_feedback: Optional[str]) -> str:
 
 
 def _inject_judge_feedback(prompt: str, goal: str, judge_feedback: Optional[str]) -> str:
-    """Insert bounded judge feedback immediately after ``[Continuing toward your standing goal]\\nGoal: {goal}\\n\\n``."""
+    """Insert bounded judge feedback after the canonical standing-goal header (and steering preamble when present)."""
     block = _render_judge_feedback_block(judge_feedback)
     if not block:
         return prompt
+    header_with_steering = f"{_CONTINUATION_HEADER_PREFIX}Goal: {goal}\n\n{_STEERING_PRIORITY}\n\n"
+    if prompt.startswith(header_with_steering):
+        return header_with_steering + block + prompt[len(header_with_steering):]
     header = f"{_CONTINUATION_HEADER_PREFIX}Goal: {goal}\n\n"
     if prompt.startswith(header):
         return header + block + prompt[len(header):]

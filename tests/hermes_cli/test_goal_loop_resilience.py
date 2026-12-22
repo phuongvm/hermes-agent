@@ -129,8 +129,11 @@ class TestJudgeFeedback:
         assert p_sub is not None
         assert p_sub.startswith("[Continuing toward your standing goal]\nGoal: Ship token refresh flow\n\n")
         assert GatewayRunner._is_goal_continuation_event(p_sub) is True
-        assert f"Judge feedback on your last turn (why the goal is not yet complete):\n{reason}\n\n" in p_sub
-        assert "Additional criteria the user added mid-loop:" in p_sub
+        assert (
+            "Judge feedback on your last turn (why the goal is not yet complete):\n"
+            f"{reason}\n\n"
+            "Goal checklist (✓ previously reported, ○ outstanding; recheck if contradicted):\n"
+        ) in p_sub
 
         # 3. Completion-contract variant (with subgoals folded in)
         mgr_con = GoalManager(session_id="jf-contract")
