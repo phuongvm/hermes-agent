@@ -377,3 +377,129 @@ def test_headless_gatewayless_no_agent_tick_retries_queued_502_on_next_tick(
     assert delivery_queue.get_status(exec_id)["status"] == "delivered"
     assert jobs.get_job(job["id"])["last_status"] == "ok"
     assert executions.get_execution(exec_id)["delivery_outcome"] == "delivered"
+
+
+def test_headless_tick_leaves_pending_agent_deliveries_untouched_while_retrying_no_agent(
+    buzz_cron_home, monkeypatch
+):
+    """A headless crontab tick has no live gateway relay/E2EE adapters: it must retry due
+    ``no_agent=True`` rows without stealing pending ``no_agent=False`` rows queued for the gateway."""
+    _home, buzz_mod = buzz_cron_home
+    from cron import scheduler_authority
+
+    base_now = datetime(2026, 12, 21, 2, 0, 15, tzinfo=timezone.utc)
+    clock = {"now": base_now}
+    monkeypatch.setattr(delivery_queue, "_hermes_now", lambda: clock["now"])
+    monkeypatch.setattr(
+        scheduler_authority, "reconcile_pending", lambda *, allow_connect=True: None
+    )
+
+    sent_channels: list[str] = []
+    outage = {"active": True}
+
+    async def fake_exec(cli_path, args, **_kwargs):
+        channel = args[args.index("--channel") + 1]
+        sent_channels.append(channel)
+        if outage["active"]:
+            return (2, "", _PROD_502_STDERR)
+        return (0, json.dumps({"accepted": True, "event_id": "evt-no-agent-only"}), "")
+
+    monkeypatch.setattr(buzz_mod, "_exec_buzz", fake_exec)
+
+    # Pre-queued agent delivery waiting for the live gateway's adapters.
+    delivery_queue.enqueue(
+        "exec-agent-pending",
+        {"id": "agent-job", "name": "agent-brief", "no_agent": False, "deliver": f"buzz:{_ALERTS_CHANNEL}"},
+        "agent report awaiting live gateway",
+    )
+    # Also test legacy/implicit agent row where no_agent key is omitted.
+    delivery_queue.enqueue(
+        "exec-agent-implicit",
+        {"id": "agent-job-2", "name": "agent-brief-2", "deliver": f"buzz:{_ALERTS_CHANNEL}"},
+        "implicit agent report awaiting live gateway",
+    )
+
+    job = jobs.create_job(
+        prompt=None,
+        schedule="every 1h",
+        name="headless-no-agent-only",
+        script="remind.py",
+        no_agent=True,
+        deliver=f"buzz:{_PRIMARY_CHANNEL}",
+    )
+    stored = jobs.load_jobs()
+    stored[0]["next_run_at"] = (jobs._hermes_now() - timedelta(minutes=1)).replace(microsecond=0).isoformat()
+    jobs.save_jobs(stored)
+
+    assert scheduler.tick(verbose=False, headless=True) == 1
+    exec_id = executions.latest_execution(job["id"])["id"]
+    assert delivery_queue.get_status(exec_id)["status"] == "pending"
+    assert delivery_queue.get_status("exec-agent-pending")["status"] == "pending"
+    assert delivery_queue.get_status("exec-agent-implicit")["status"] == "pending"
+    assert sent_channels == [_PRIMARY_CHANNEL]
+
+    outage["active"] = False
+    clock["now"] = base_now + timedelta(minutes=2)
+    assert scheduler.tick(verbose=False, headless=True) == 0
+
+    assert delivery_queue.get_status(exec_id)["status"] == "delivered"
+    assert jobs.get_job(job["id"])["last_status"] == "ok"
+    assert delivery_queue.get_status("exec-agent-pending")["status"] == "pending"
+    assert delivery_queue.get_status("exec-agent-implicit")["status"] == "pending"
+    assert sent_channels == [_PRIMARY_CHANNEL, _PRIMARY_CHANNEL]
+
+
+def test_delivered_no_agent_run_after_prior_queued_run_clears_stale_last_delivery_queued(
+    buzz_cron_home, monkeypatch
+):
+    """If a prior run left ``last_delivery_queued`` in ``jobs.json`` (or on a fresh dict without it),
+    a subsequent ``no_agent=True`` run that delivers inline must clear it and book ``last_status='ok'``,
+    never mis-book the delivered run as ``delivery_queued``."""
+    _home, buzz_mod = buzz_cron_home
+    base_now = datetime(2026, 12, 21, 2, 0, 15, tzinfo=timezone.utc)
+    clock = {"now": base_now}
+    monkeypatch.setattr(delivery_queue, "_hermes_now", lambda: clock["now"])
+
+    outage = {"active": True}
+
+    async def fake_exec(cli_path, args, **_kwargs):
+        if outage["active"]:
+            return (2, "", _PROD_502_STDERR)
+        return (0, json.dumps({"accepted": True, "event_id": "evt-run2-ok"}), "")
+
+    monkeypatch.setattr(buzz_mod, "_exec_buzz", fake_exec)
+
+    job = jobs.create_job(
+        prompt=None,
+        schedule="every 1d",
+        name="stale-queued-guard",
+        script="remind.py",
+        no_agent=True,
+        deliver=f"buzz:{_PRIMARY_CHANNEL}",
+    )
+
+    # Run 1 hits Buzz 502 and leaves last_delivery_queued in jobs.json.
+    claimed_1 = jobs.claim_job_for_fire(job["id"], return_job=True, force=True)
+    assert scheduler.run_one_job(claimed_1, adapters={}, loop=None) is True
+    exec_1 = executions.latest_execution(job["id"])["id"]
+    jobs.update_job(
+        job["id"],
+        {"last_delivery_queued": {"canonical": {"status": "pending", "execution_id": exec_1}}},
+    )
+    assert jobs.get_job(job["id"])["last_status"] == "delivery_queued"
+
+    # Run 2 fires before Run 1's retry drains (and even if caller snapshot lacked last_delivery_queued)
+    # while Buzz is now healthy (200 OK).
+    outage["active"] = False
+    claimed_2 = jobs.claim_job_for_fire(job["id"], return_job=True, force=True)
+    claimed_2.pop("last_delivery_queued", None)
+    assert scheduler.run_one_job(claimed_2, adapters={}, loop=None) is True
+
+    exec_2_row = executions.latest_execution(job["id"])
+    assert exec_2_row is not None and exec_2_row["id"] != exec_1
+    assert exec_2_row["delivery_outcome"] == "delivered"
+
+    saved_after_run2 = jobs.get_job(job["id"])
+    assert saved_after_run2 is not None
+    assert saved_after_run2["last_status"] == "ok"
+    assert saved_after_run2.get("last_delivery_queued") is None

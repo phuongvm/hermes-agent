@@ -1350,6 +1350,7 @@ def _reclaim_fds_best_effort() -> None:
 
 def drain_delivery_queue(
     adapters, loop, *, execution_id: Optional[str] = None, direct: bool = False,
+    no_agent_only: bool = False,
 ) -> int:
     """Send queued worker results through this gateway's live adapters."""
     from cron.delivery_queue import _path, drain
@@ -1371,7 +1372,7 @@ def drain_delivery_queue(
             _mark_incident_alerted(queued_job.get("_failure_incident_id"))
         return error
 
-    return drain(send, execution_id=execution_id, direct=direct)
+    return drain(send, execution_id=execution_id, direct=direct, no_agent_only=no_agent_only)
 
 
 _DEFAULT_SCRIPT_TIMEOUT = 3600  # seconds (1 hour)

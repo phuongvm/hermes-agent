@@ -54,10 +54,16 @@ def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[
         status = job.get("last_status")
         if status == "delivery_queued":
             status = "delivery_failed" if delivery_error else "ok"
-        if (status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error")):
+        queued = job.get("last_delivery_queued")
+        if isinstance(queued, dict) and (queued.get("canonical") or {}).get("execution_id") == execution_id:
+            queued = {k: v for k, v in queued.items() if k != "canonical"} or None
+        if (status, delivery_error, queued) == (
+            job.get("last_status"), job.get("last_delivery_error"), job.get("last_delivery_queued"),
+        ):
             return True
         job["last_status"] = status
         job["last_delivery_error"] = delivery_error
+        job["last_delivery_queued"] = queued
         save_jobs(jobs)
         return True
 

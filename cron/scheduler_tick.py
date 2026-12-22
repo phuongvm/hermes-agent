@@ -87,7 +87,7 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     if headless:
         reconcile_pending(allow_connect=False)
         try:
-            _sched.drain_delivery_queue(None, None, direct=True)
+            _sched.drain_delivery_queue(None, None, direct=True, no_agent_only=True)
         except Exception as _drain_exc:
             _sched.logger.warning("Headless delivery queue retry drain failed: %s", _drain_exc, exc_info=True)
     else:

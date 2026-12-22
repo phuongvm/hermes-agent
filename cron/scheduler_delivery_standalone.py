@@ -13,6 +13,7 @@ import concurrent.futures
 import contextvars
 import functools
 import logging
+import os
 import re
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -79,6 +80,101 @@ def _note_transient_unsent(t: _TargetDelivery, err: Optional[str], queued_for_re
         and _is_transient_pre_send_error(err)
     )
     return queued_for_reconnect
+
+
+def _sync_worker_queued_receipt(job: dict, external_execution: str, delivery_status: Optional[dict]) -> None:
+    """Refresh ``last_delivery_queued`` after an external worker's queue wait returns."""
+    from cron.jobs import get_job
+
+    queued = (get_job(job["id"]) or {}).get("last_delivery_queued")
+    if not queued and delivery_status and delivery_status["status"] in ("pending", "delivering"):
+        queued = {"canonical": {"status": delivery_status["status"], "execution_id": external_execution}}
+    job["last_delivery_queued"] = queued
+
+
+def _try_enqueue_external_worker_delivery(
+    job: dict, content: str, targets: list, adapters: Any, *, for_failure: bool,
+) -> tuple[bool, Optional[str]]:
+    """Hand an external worker's non-local send back through ``cron.delivery_queue``.
+
+    Restart-safe workers have no live gateway adapters: hand the send back through a durable queue
+    so the current or replacement gateway performs it with relay/E2EE parity. The execution id is
+    the idempotency key (the queue never retries an uncertain claimed send). Match on THIS job's
+    own attempt: a worker's script may dispatch another job in-process (``hermes cron run``), and
+    that nested delivery must not be keyed under the outer execution id.
+    """
+    external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER", "")
+    local_platforms = (_delivery.BOT_CHAT_PLATFORM, _delivery.ROOM_PLATFORM, _delivery._inbox.INBOX_PLATFORM)
+    if not (
+        external_execution
+        and adapters is None
+        and external_execution == str(job.get("execution_id") or "")
+        and any(target["platform"] not in local_platforms for target in targets)
+    ):
+        return False, None
+    from cron.delivery_queue import enqueue_worker_delivery, get_status
+
+    _delivery._record_delivery_verification(job, [])
+    error = enqueue_worker_delivery(
+        external_execution, job, content, for_failure=for_failure, target_count=len(targets))
+    delivery_status = get_status(external_execution)
+    if delivery_status and delivery_status["status"] == "suppressed":
+        job["_notification_all_targets_suppressed"] = True
+    _sync_worker_queued_receipt(job, external_execution, delivery_status)
+    return True, error
+
+
+def _stamp_transient_retryable(
+    job: dict, *, delivery_errors: list, reached: int, skipped: list,
+    total_targets: int, suppressed_targets: int, transient_unsent_targets: int,
+) -> None:
+    """Mark *job* retryable in ``deliveries.db`` iff zero targets received anything and all failed pre-send."""
+    active_targets = total_targets - suppressed_targets
+    job["_delivery_reached_none"] = bool(delivery_errors) and not reached
+    job["_delivery_transient_retryable"] = (
+        bool(delivery_errors) and not reached and not skipped
+        and active_targets > 0 and transient_unsent_targets == active_targets
+    )
+
+
+def _deliver_buzz_live_with_retry(
+    t: _TargetDelivery, cleaned_text: str, media_files: list, *, target_errors: list,
+    delivery_errors: list, unverified_targets: list,
+) -> bool:
+    """Run bounded live-adapter Buzz retries (<= 2 retries within <= 15m freshness ceiling)."""
+    delivery_start = _delivery._buzz_monotonic()
+    retries = 0
+    while True:
+        t.live_retryable = None
+        t.live_error = None
+        attempt_errors: list = []
+        attempt_delivery_errors: list = []
+        attempt_unverified: list = []
+        delivered = _delivery._deliver_via_live_adapter(
+            t, cleaned_text, media_files, target_errors=attempt_errors,
+            delivery_errors=attempt_delivery_errors, unverified_targets=attempt_unverified)
+        if delivered:
+            target_errors.clear()
+            delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
+            unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
+            return True
+        target_errors[:] = attempt_errors
+        if t.live_retryable is not True or retries >= _delivery.BUZZ_TRANSIENT_MAX_RETRIES:
+            delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
+            unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
+            return False
+        backoff = _delivery.BUZZ_TRANSIENT_BACKOFF_SECONDS
+        delay = backoff[min(retries, len(backoff) - 1)]
+        if (_delivery._buzz_monotonic() - delivery_start) + delay > _delivery.BUZZ_FRESHNESS_WINDOW_SECONDS:
+            logger.warning(
+                "Job '%s': stopping Buzz transient retry for %s (exceeds %.0fs freshness window)",
+                t.job["id"], t.where, _delivery.BUZZ_FRESHNESS_WINDOW_SECONDS,
+            )
+            delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
+            unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
+            return False
+        _delivery._buzz_sleep(delay)
+        retries += 1
 
 
 @mask_session_context()

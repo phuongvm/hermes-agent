@@ -75,6 +75,8 @@ def queue_or_drain_run_delivery(
     ) == "local":
         return True
     queued_job = dict(job)
+    if job.get("no_agent"):
+        queued_job.pop("last_delivery_queued", None)
     if d.failure_incident_id:
         queued_job["_failure_incident_id"] = d.failure_incident_id
     with fence.side_effect_fence() as owns_delivery:
@@ -101,10 +103,20 @@ def queue_or_drain_run_delivery(
         d.delivery_error = (settled or {}).get("error") or f"delivery {status}"
     elif status == "suppressed":
         job["_notification_all_targets_suppressed"] = True
-    from cron.jobs import get_job
-    refreshed = get_job(job["id"]) or {}
-    if refreshed.get("last_delivery_queued"):
-        job["last_delivery_queued"] = refreshed["last_delivery_queued"]
+    from cron.jobs import get_job, update_job
+    refreshed_queued = (get_job(job["id"]) or {}).get("last_delivery_queued")
+    lane_value = str(scheduler._delivery_lane_value(job, for_failure=not d.success) or "").lower()
+    active_queued = (
+        {
+            k: v for k, v in refreshed_queued.items()
+            if k != "canonical" and isinstance(v, dict) and v.get("status") in ("queued", "claimed")
+        }
+        if "bot-chat" in lane_value and isinstance(refreshed_queued, dict)
+        else None
+    ) or None
+    job["last_delivery_queued"] = active_queued
+    if refreshed_queued != active_queued:
+        update_job(job["id"], {"last_delivery_queued": active_queued})
     return True
 
 

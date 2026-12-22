@@ -239,7 +239,7 @@ def get_status(execution_id: str) -> Optional[dict]:
     }
 
 
-def claim_next(*, execution_id: Optional[str] = None) -> Optional[dict]:
+def claim_next(*, execution_id: Optional[str] = None, no_agent_only: bool = False) -> Optional[dict]:
     """Atomically claim one pending send before touching the transport."""
     pid = os.getpid()
     started = _process_start_time(pid)
@@ -250,8 +250,9 @@ def claim_next(*, execution_id: Optional[str] = None) -> Optional[dict]:
             "SELECT execution_id FROM deliveries WHERE status='pending' "
             "AND (? IS NULL OR execution_id=?) "
             "AND (next_retry_at IS NULL OR julianday(next_retry_at) <= julianday(?)) "
+            "AND (? = 0 OR json_extract(job_json, '$.no_agent') = 1) "
             "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1",
-            (execution_id, execution_id, now_iso),
+            (execution_id, execution_id, now_iso, int(bool(no_agent_only))),
         ).fetchone()
         if row is None:
             return None
@@ -371,13 +372,14 @@ def recover_abandoned() -> int:
 
 def drain(
     send: Callable[[dict, str, bool], Optional[str]], *, limit: int = 20,
-    execution_id: Optional[str] = None, direct: bool = False,
+    execution_id: Optional[str] = None, direct: bool = False, no_agent_only: bool = False,
 ) -> int:
     """Deliver pending rows through *send*, re-queuing provably-unsent transient errors."""
-    recover_abandoned()
+    if not no_agent_only:
+        recover_abandoned()
     processed = 0
     for _ in range(max(0, limit)):
-        row = claim_next(execution_id=execution_id)
+        row = claim_next(execution_id=execution_id, no_agent_only=no_agent_only)
         if row is None:
             break
         with _lock:
