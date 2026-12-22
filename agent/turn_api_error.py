@@ -127,8 +127,9 @@ def handle_api_error(
             "failure_reason": "interpreter_shutdown", "failure_retryable": False,
         })
 
+    from agent.turn_usage import _compressor_getattr
     _compressor = getattr(agent, "context_compressor", None)
-    _ctx_len = getattr(_compressor, "context_length", 200000) if _compressor else 200000
+    _ctx_len = _compressor_getattr(_compressor, "context_length", 200000) if _compressor else 200000
     classified = classify_api_error(
         api_error, provider=getattr(agent, "provider", "") or "",
         model=getattr(agent, "model", "") or "", approx_tokens=approx_tokens,

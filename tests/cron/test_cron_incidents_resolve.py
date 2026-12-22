@@ -49,3 +49,66 @@ def test_operator_ack_survives_a_successful_run(monkeypatch, tmp_path):
     assert inc.get_incident(inc_id)["state"] == "closed"
     _, reopened = inc.upsert_incident("job-1", "known flaky")
     assert reopened is False and inc.get_incident(inc_id)["state"] == "closed"
+
+
+def test_clean_completed_delivered_or_suppressed_run_resolves_delivery_and_run_incidents(monkeypatch, tmp_path):
+    """RCA-5: clean completed + delivered/suppressed run auto-resolves both run and delivery cron_incidents."""
+    from types import SimpleNamespace
+    from cron import jobs as cron_jobs
+    from cron.scheduler_bookkeeping import finish_completed_run
+
+    inc = _point_db(monkeypatch, tmp_path)
+    with cron_jobs.use_cron_store(tmp_path):
+        job = cron_jobs.create_job(prompt="p", schedule="every 5m", name="rca5-job")
+        jid = job["id"]
+        run_inc_id, _ = inc.upsert_incident(jid, "provider 503")
+        dlv_inc_id, _ = inc.upsert_incident(
+            jid, "delivery failed: buzz 502", failure_type=inc.DELIVERY_FAILURE_TYPE
+        )
+        sched._mark_incident_alerted(run_inc_id)
+        sched._mark_incident_alerted(dlv_inc_id)
+
+        # Suppressed clean run (e.g. [SILENT] / no delivery error) resolves both open incidents
+        d_suppressed = SimpleNamespace(
+            job=dict(job),
+            success=True,
+            error=None,
+            delivery_error=None,
+            should_deliver=False,
+            unresolved_origin=False,
+            blocked_config=False,
+            incident_acked=False,
+            failure_incident_id=None,
+            delivery_recorded_by_queue=False,
+        )
+        monkeypatch.setattr(sched, "finish_execution", lambda *a, **kw: None)
+        finish_completed_run(d_suppressed, None, "exec-suppressed")
+
+        assert inc.get_incident(run_inc_id)["state"] == "resolved"
+        assert inc.get_incident(dlv_inc_id)["state"] == "resolved"
+
+
+def test_shutdown_interrupted_does_not_inflate_failure_streak_or_write_zero_byte_output(tmp_path):
+    """RCA-2: shutdown-interrupted run leaves failure_streak untouched and skips 0-byte .md files."""
+    from cron import jobs as cron_jobs
+
+    with cron_jobs.use_cron_store(tmp_path):
+        job = cron_jobs.create_job(prompt="p", schedule="every 5m", name="rca2-job")
+        claimed = cron_jobs.claim_job_for_fire(job["id"], force=True, return_job=True)
+        owner = claimed["fire_claim"]["by"]
+        cron_jobs.mark_job_run(
+            job["id"],
+            False,
+            "Interrupted by gateway shutdown",
+            status="interrupted",
+            expected_fire_owner=owner,
+        )
+        after = cron_jobs.get_job(job["id"])
+        assert after["last_status"] == "interrupted"
+        assert after["failure_streak"] == 0
+        assert after.get("last_failure") is None
+
+        # Empty output must not create a 0-byte .md stub file
+        assert cron_jobs.save_job_output(job["id"], "") is None
+        out_dir = tmp_path / "cron" / "output" / job["id"]
+        assert not out_dir.exists() or list(out_dir.glob("*.md")) == []

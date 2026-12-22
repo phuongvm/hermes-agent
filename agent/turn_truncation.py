@@ -153,7 +153,8 @@ def _prompt_filled_window(agent: Any, response: Any) -> Optional[tuple[int, int]
     """``(prompt_tokens, context_length)`` when this response's usage shows the prompt left
     less than ``_MIN_CONTINUATION_HEADROOM`` in the window compression resolves for the
     model; ``None`` (keep continuing) when either number is unknown."""
-    ctx = int(getattr(getattr(agent, "context_compressor", None), "context_length", 0) or 0)
+    from agent.turn_usage import _compressor_getattr
+    ctx = int(_compressor_getattr(getattr(agent, "context_compressor", None), "context_length", 0) or 0)
     usage = getattr(response, "usage", None)
     if not (ctx and usage):
         return None

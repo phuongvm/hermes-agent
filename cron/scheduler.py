@@ -2956,18 +2956,30 @@ def _save_compose_deliver(
 
     # A shutdown-killed tool subprocess can leave a plausible final_response from truncated
     # output; force the honest "interrupted" failure path. Peek-only (consumed later).
+    shutdown_interrupted = False
     if d.success and _is_interrupted(job["id"], execution_token):
         d.success = False
+        shutdown_interrupted = True
         d.error = (
             "Interrupted by gateway shutdown before the run finished "
             "(tool subprocess was killed mid-flight)."
         )
 
-    (
-        deliver_content, d.blocked_config, _silent_alert, d.incident_acked, d.failure_incident_id,
-    ) = _compose_run_delivery(
-        job, success=d.success, error=d.error, final_response=final_response,
-        output_file=output_file, agent_declared=d.agent_declared)
+    if not d.success and shutdown_interrupted:
+        # RCA-2: gateway shutdown interruption is not a permanent defect incident.
+        deliver_content = (
+            _summarize_cron_failure_for_delivery(job, d.error) + _failure_streak_nudge(job)
+        )
+        d.blocked_config = False
+        _silent_alert = False
+        d.incident_acked = False
+        d.failure_incident_id = None
+    else:
+        (
+            deliver_content, d.blocked_config, _silent_alert, d.incident_acked, d.failure_incident_id,
+        ) = _compose_run_delivery(
+            job, success=d.success, error=d.error, final_response=final_response,
+            output_file=output_file, agent_declared=d.agent_declared)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
     if d.should_deliver and not d.success and (job.get("_model_unreachable") or job.get("_session_storage_busy")):

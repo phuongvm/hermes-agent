@@ -1,6 +1,7 @@
 """Terminal bookkeeping phases shared by scheduler execution paths."""
 
 import os
+import sqlite3
 import threading
 from typing import Optional
 
@@ -197,6 +198,14 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     if delivery_outcome == "queued":
         # A drain that already finished this send (cron/delivery_outcome.py) is the real outcome.
         delivery_outcome = settled_outcome(execution_id) or "queued"
+    if d.success and not d.delivery_error and delivery_outcome in ("delivered", "suppressed"):
+        # RCA-5: clean completed + delivered/suppressed run clears stuck open run/delivery incidents.
+        scheduler._resolve_incidents_for_recovered_job(job)
+        from cron.incidents import resolve_delivery_incidents
+        try:
+            resolve_delivery_incidents(job["id"])
+        except (OSError, sqlite3.Error) as exc:
+            scheduler.logger.debug("Failed resolving delivery incidents for %s: %s", job["id"], exc)
     if delivery_outcome in ("delivered", "not_configured") and not d.success:
         # Failure ping left the process (or had a configured target): mark the incident alerted.
         scheduler._mark_incident_alerted(d.failure_incident_id)

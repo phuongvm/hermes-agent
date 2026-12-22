@@ -349,7 +349,7 @@ def flush_pending_moa_usage(
 def _compressor_getattr(compressor: Any, attr: str, default: Any = None) -> Any:
     try:
         return getattr(compressor, attr, default)
-    except (LookupError, PluginHostUnavailable) as exc:
+    except (AttributeError, LookupError, PluginHostUnavailable) as exc:
         logger.warning("Context engine %s read skipped after plugin reload/unavailable: %s", attr, exc)
         return default
 
