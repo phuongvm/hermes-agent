@@ -110,10 +110,11 @@ def _build_routes(plugin: dict, enabled_set: set, disabled_set: set) -> Optional
 _HOSTED_LOAD_TIMEOUT_SECS = 30.0
 
 
-def _hosted_update_loads(plugin: dict) -> bool:
+def _hosted_update_loads(plugin: dict, *, promote: bool = False) -> bool:
     """``plugins.isolation: host``: whether the launch profile's plugin host imported the plugin's
     updated dashboard API (it then serves it; a failure leaves it on the version it had). True without
-    asking when the plugin runs in this process. Call after the trust gates passed: it runs the code."""
+    asking when the plugin runs in this process. Call after the trust gates passed: it runs the code.
+    ``promote``: the new routes are live, so the version it had is over."""
     from hermes_cli import plugin_isolation
     if plugin.get("source") in ("bundled", "project"):
         return True
@@ -128,7 +129,7 @@ def _hosted_update_loads(plugin: dict) -> bool:
     try:
         plugin_isolation.requested_plugin_host().asgi_load(
             name, dashboard_dir, str(plugin["_api_file"]), source_digest(dashboard_dir),
-            timeout=_HOSTED_LOAD_TIMEOUT_SECS)
+            timeout=_HOSTED_LOAD_TIMEOUT_SECS, **({"promote": True} if promote else {}))
     except Exception:  # health: allow BLE001 -- the host runs third-party code; any failure keeps the old version
         _log.warning("Plugin %s: its plugin host could not load the updated API", name, exc_info=True)
         return False
@@ -151,6 +152,7 @@ def _remount_one(app: Any, plugin: dict, enabled_set: set, disabled_set: set) ->
     # the new one, never a table with neither generation of this plugin's routes.
     routes[:] = kept[:at] + fresh + kept[at:]
     app.openapi_schema = None
+    _hosted_update_loads(plugin, promote=True)  # when it fails, the next request replaces the old version
     _log.info("Remounted updated plugin API routes: /api/plugins/%s/", name)
     return True
 

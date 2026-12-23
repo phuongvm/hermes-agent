@@ -33,7 +33,7 @@ from hermes_cli.swr_cache import SingleflightSWRCache
 from hermes_cli.web_deps import late
 from hermes_cli.web_routers._session_list_cache import _sidebar_state_db_fingerprint
 from hermes_cli.web_server_gateway import _strip_session_list_rows
-from hermes_cli.web_server_sessions import _session_count, _session_latest_descendant, _session_rows
+from hermes_cli.web_server_sessions import _listing_filters, _session_count, _session_latest_descendant, _session_rows
 from hermes_cli.web_models import (
     BulkDeleteSessions, SessionImport, SessionOwnerBackfill, SessionPrune, SessionRename)
 from hermes_cli.web_routers._common import (
@@ -183,11 +183,13 @@ def _conditional_list_response(request: Optional[Request], payload: dict) -> Res
     """
     body = json.dumps(jsonable_encoder(payload), ensure_ascii=False, allow_nan=False,
                       indent=None, separators=(",", ":")).encode("utf-8")
-    etag = f'"{hashlib.sha256(body).hexdigest()}"'
+    minimum = request.scope.get("hermes.gzip_minimum") if request is not None else None
+    variant = "-gzip" if minimum is not None and len(body) >= minimum else ""
+    etag = f'"{hashlib.sha256(body).hexdigest()}{variant}"'
     headers = {"ETag": etag, "Cache-Control": "no-cache"}
 
     if _if_none_match_hits(request, etag):
-        return Response(status_code=304, headers=headers)
+        return Response(status_code=304, headers={**headers, "Vary": "Accept-Encoding"})
 
     return Response(content=body, media_type="application/json", headers=headers)
 
@@ -877,7 +879,7 @@ async def get_session_stats(profile: Optional[str] = None):
 
 
 @manage_router.get("/api/sessions/{session_id}")
-async def get_session_detail(session_id: str, profile: Optional[str] = None):
+async def get_session_detail(session_id: str, profile: Optional[str] = None, request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
     def _detail(store):
         sid = _resolve_session_id(store, session_id)
         entry = store.sessions.summary(sid) if sid and hasattr(store.sessions, "summary") else None
@@ -907,6 +909,10 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
 
     def _detail_with_repo_root():
         session = _with_db(profile, _detail, read_only=True)
+        if str(session.get("source") or "").strip().lower() == "subagent":
+            from hermes_cli.session_listing import show_subagent_sessions
+
+            session["show_subagents"] = bool(show_subagent_sessions(_history_profile_home(profile)))
         cwd = (session.get("cwd") or "").strip()
         if cwd and "\x00" not in cwd and os.path.isabs(cwd):
             # Mirror `tui_gateway/project_tree.py:_session_repo_root` outside the
@@ -917,7 +923,8 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
                 session["git_repo_root"] = info["repo_root"]
         return session
 
-    return await asyncio.to_thread(_detail_with_repo_root)
+    detail = await asyncio.to_thread(_detail_with_repo_root)
+    return detail if request is None else _conditional_list_response(request, detail)
 
 
 @manage_router.get("/api/sessions/{session_id}/mutation-snapshot")
@@ -1209,7 +1216,7 @@ async def get_session_messages(
     if latest_page:
         pagination["has_more"] = has_more
         pagination["next_cursor"] = next_cursor.encode() if next_cursor is not None else None
-    return {
+    payload = {
         "session_id": sid,
         # The same stamp list rows carry, so the Desktop keys a page under the
         # owner it already routes the session by.
@@ -1217,6 +1224,7 @@ async def get_session_messages(
         "messages": projected_messages,
         "pagination": pagination,
     }
+    return payload if request is None else _conditional_list_response(request, payload)
 
 
 def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:

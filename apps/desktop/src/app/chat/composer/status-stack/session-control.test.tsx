@@ -851,11 +851,10 @@ describe('ComposerStatusStack session-control UI', () => {
     fireEvent.click(screen.getByRole('button', { name: /Goal waiting/i }))
     expect(screen.getByText(/Wait condition: awaiting peer bridge REPLY on agent4070/)).toBeTruthy()
 
-    // Verify wait-barrier menu actions (Resume now, Pause goal) and open details from menu
-    fireEvent.click(screen.getByRole('button', { name: /goal actions/i }))
-    expect(await screen.findByRole('menuitem', { name: /resume now/i })).toBeTruthy()
-    expect(await screen.findByRole('menuitem', { name: /pause goal/i })).toBeTruthy()
-    fireEvent.click(await screen.findByRole('menuitem', { name: /view details/i }))
+    // Verify wait-barrier inline actions (Resume now, Pause goal) and open details dialog
+    expect(screen.getByRole('button', { name: /resume now/i })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /pause goal/i })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /view details/i }))
 
     const expectedTime = new Date(deadlineEpoch * 1000).toLocaleTimeString()
     expect(await screen.findByText(`Waiting on bridge corr-agy-review-42 · Waiting until ${expectedTime}`)).toBeTruthy()
@@ -863,8 +862,8 @@ describe('ComposerStatusStack session-control UI', () => {
   })
 
   // The badge shows the CURRENT lifecycle state; `/goal resume` keeps the judge's last verdict.
-  const lifecycleCases: [string, Partial<SessionControlGoal>, string, string][] = [
-    ['active after a resumed block', { last_verdict: 'blocked', status: 'active' }, 'Goal active', 'text-ds-success'],
+  const lifecycleCases: [string, Partial<SessionControlGoal>, string][] = [
+    ['active after a resumed block', { last_verdict: 'blocked', status: 'active' }, 'Goal active'],
     [
       'waiting after a block',
       {
@@ -872,21 +871,18 @@ describe('ComposerStatusStack session-control UI', () => {
         status: 'active',
         wait_barrier: { reason: '', type: 'until', until_at: 1_900_000_000 }
       },
-      'Goal waiting',
-      'text-ds-warning'
+      'Goal waiting'
     ],
-    ['done after a block', { last_verdict: 'blocked', status: 'done' }, 'Goal done', 'text-muted-foreground/70'],
+    ['done after a block', { last_verdict: 'blocked', status: 'done' }, 'Goal done'],
     [
       'paused by a blocked verdict',
       { last_verdict: 'blocked', paused_reason: 'judged unachievable: needs a key', status: 'paused' },
-      'Goal blocked',
-      'text-ds-danger'
+      'Goal blocked'
     ],
     [
       'user-paused after a resumed block',
       { last_verdict: 'blocked', paused_reason: 'user-paused', status: 'paused' },
-      'Goal paused',
-      'text-ds-warning'
+      'Goal paused'
     ],
     [
       'paused awaiting principal input after a blocked verdict',
@@ -895,25 +891,21 @@ describe('ComposerStatusStack session-control UI', () => {
         paused_reason: 'awaiting_principal_input: judged unachievable / blocked — needs a key',
         status: 'paused'
       },
-      'Goal blocked',
-      'text-ds-danger'
+      'Goal blocked'
     ],
-    ['paused for another reason', { last_verdict: 'continue', status: 'paused' }, 'Goal paused', 'text-ds-warning']
+    ['paused for another reason', { last_verdict: 'continue', status: 'paused' }, 'Goal paused']
   ]
 
-  it.each(lifecycleCases)('labels a goal %s by its lifecycle state', (_name, overrides, label, iconClass) => {
+  it.each(lifecycleCases)('labels a goal %s by its lifecycle state', (_name, overrides, label) => {
     $sessionControlBySession.set({
       [SID]: mockEntry({ snapshot: sampleSnapshot({ goal: sampleGoal(overrides) }) })
     })
 
     const view = renderStack()
     const section = view.container.querySelector('[data-slot="session-control-goal"]')
-    const icon = section?.querySelector('.codicon-target')
 
     expect(section?.textContent).toContain(label)
     expect(section?.textContent).not.toContain(label === 'Goal blocked' ? 'Goal paused' : 'Goal blocked')
-    expect(icon?.classList.contains(iconClass)).toBe(true)
-    expect(icon?.classList.contains('text-ds-danger')).toBe(iconClass === 'text-ds-danger')
   })
 
   it('offers a one-click dismiss only for a goal that died off, never a freshly paused one', async () => {

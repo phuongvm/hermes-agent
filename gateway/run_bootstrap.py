@@ -354,6 +354,7 @@ async def _start_gateway_start_control_socket(runner):
         )
         from gateway.run_plugin_rewire import reload_plugins_verb
         from gateway.run_platform_reconcile import reconcile_platforms_verb
+        from gateway.run_plugin_platforms import reconcile_plugin_platforms_verb
         from gateway.run_active_work_verb import active_work_verb
         from gateway.listener.control import listener_identity, replace_listener_verb
         from gateway.relay.link import relay_link_verb
@@ -499,6 +500,7 @@ async def _start_gateway_start_control_socket(runner):
                            # A platform saved by another process (dashboard, Desktop, `config set`)
                            # starts/restarts/stops now; the answer is each platform's live state.
                            "reconcile-platforms": reconcile_platforms_verb(runner, _main_loop),
+                           "reconcile-plugin-platforms": reconcile_plugin_platforms_verb(runner, _main_loop),
                            # The per-gateway relay secret exists only in this process: the dashboard
                            # mints Team Gateway link codes through it.
                            "relay-link": relay_link_verb,
@@ -995,6 +997,8 @@ def _start_gateway_own_process_env() -> None:
     ``HERMES_SERVE_HEADLESS`` prevents ``mount_spa()`` from installing the headless 404 catch-all
     on the Webapp listener and stops the gateway's children from carrying the flag on (#158262).
     """
+    from gateway.systemd_scope import drop_inherited_oom_preference
+    drop_inherited_oom_preference()
     os.environ["HERMES_EXEC_ASK"] = "1"
     for key in [k for k in os.environ if k.upper() == "HERMES_SERVE_HEADLESS"]:
         os.environ.pop(key, None)
