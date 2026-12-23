@@ -25,7 +25,7 @@ import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone, UTC
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional
 

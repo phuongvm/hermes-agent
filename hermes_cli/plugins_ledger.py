@@ -79,6 +79,7 @@ class PluginLedgerMixin:
     _persistent_carryover: list[PluginRegistration]
     _hooks: dict[str, list[Callable]]
     _hook_owners: dict[tuple[str, int], str]
+    _unload_generation: int
 
     def _track_registration(
         self, manifest: PluginManifest, kind: str, key: str, release: Callable[[], None], *,
@@ -293,6 +294,7 @@ class PluginLedgerMixin:
         identity-conditional inverses. Returns ``True`` when anything was found."""
         unload_all = plugin is None
         if unload_all:
+            self._unload_generation += 1
             target_keys = set(self._ownership_ledger) | set(self._plugins)
             registrations = list(self._registration_order)
         else:

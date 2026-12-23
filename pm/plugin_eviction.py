@@ -22,6 +22,7 @@ sits out until its config is fixed.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import subprocess
 import sys
