@@ -540,7 +540,12 @@ from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_resul
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
                                clear_cancel, finish_lost_execution,
                                run_job_unless_cancelled as _run_job_unless_cancelled)
-from cron.scheduler_turn_verdict import CRON_FAILURE_MARKER, _cron_failure_marker_error, refused_turn_error
+from cron.scheduler_turn_verdict import (
+    CRON_FAILURE_MARKER,
+    _cron_failure_marker_error,
+    refused_turn_error,
+    same_tool_failure_halt_error,
+)
 
 # Response marker that suppresses delivery (output is still saved locally for audit).
 SILENT_MARKER = "[SILENT]"
@@ -1986,6 +1991,8 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
         raise RuntimeError(result.get("error") or final_response_text or "agent reported failure")
     if (err := refused_turn_error(result, result.get("final_response") or "")):
         raise RuntimeError(err)
+    if (err := same_tool_failure_halt_error(result, final_response_text)):
+        raise RuntimeError(err)
     if max_iteration_summary:
         logger.warning(
             "Job '%s' reached the iteration limit but produced a final fallback response; "
@@ -2365,6 +2372,20 @@ class _FireAudit:
             "error": error})
 
 
+def _merge_retry_token_usage(first_result: Any, second_result: Any) -> dict:
+    """Preserve and sum token usage across a halted attempt-1 turn and its clean retry."""
+    out = dict(second_result) if isinstance(second_result, dict) else {}
+    first = first_result if isinstance(first_result, dict) else {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        v1 = first.get(key)
+        v2 = out.get(key)
+        n1 = int(v1) if isinstance(v1, (int, float)) and not isinstance(v1, bool) else None
+        n2 = int(v2) if isinstance(v2, (int, float)) and not isinstance(v2, bool) else None
+        if n1 is not None or n2 is not None:
+            out[key] = (n1 or 0) + (n2 or 0)
+    return out
+
+
 
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
@@ -2437,6 +2458,35 @@ def run_job(
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
+        halt_err = same_tool_failure_halt_error(result, (result.get("final_response") or "").strip())
+        if halt_err and not (cancel_event is not None and cancel_event.is_set()):
+            logger.warning(
+                "Job '%s' hit same_tool_failure_halt — performing 1 clean retry before failing",
+                job_name,
+            )
+            first_attempt_result = dict(result) if isinstance(result, dict) else {}
+            base_cron_session_id = _cron_session_id
+            if _session_db is not None and getattr(_session_db, "sessions", None) is not None:
+                with contextlib.suppress(Exception, KeyboardInterrupt):
+                    _BoundedCronSessionDB(_session_db.sessions, job_id).end(
+                        base_cron_session_id, "same_tool_failure_halt_retried"
+                    )
+                with contextlib.suppress(Exception):
+                    if agent is not None:
+                        agent._end_session_on_close = False
+            _teardown_cron_agent(agent, job_id)
+            agent = None
+            retry_session_id = f"{base_cron_session_id}__retry1"
+            _cron_session_id = retry_session_id
+            agent = _construct_cron_agent(
+                AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=retry_session_id,
+                session_db=_session_db, persistence=_session_db,
+            )
+            retry_result = _run_agent_with_watchdog(
+                agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+                worker_state=_worker_state,
+            )
+            result = _merge_retry_token_usage(first_attempt_result, retry_result)
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):

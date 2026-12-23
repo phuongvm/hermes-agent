@@ -24,3 +24,27 @@ def refused_turn_error(result: dict, final_response: str) -> Optional[str]:
     logging.getLogger(__name__).info("Cron turn refused tools: %s", result.get("tool_calls_refused_names") or [])
     return ("Every tool call in this run was refused before it ran "
             "(by a plugin, guardrail, scope, terminal guard or approval policy); no work was done.")
+
+
+def same_tool_failure_halt_error(result: dict, final_response: str = "") -> Optional[str]:
+    """Return a [CRON_FAILURE]-prefixed error when a headless cron turn hits same_tool_failure_halt.
+
+    Blocks raw interactive retry prompts ('I stopped retrying because I kept running ...') from
+    being delivered to external targets as a completed cron response.
+    """
+    guardrail = result.get("guardrail") if isinstance(result.get("guardrail"), dict) else {}
+    code = str(guardrail.get("code") or "").strip()
+    exit_reason = str(result.get("turn_exit_reason") or "").strip()
+    if code != "same_tool_failure_halt" and not (
+        exit_reason == "guardrail_halt"
+        and "I stopped retrying because I kept running " in (final_response or "")
+    ):
+        return None
+    tool_name = str(guardrail.get("tool_name") or "unknown tool")
+    count = guardrail.get("count")
+    count_txt = f" ({count} failures)" if count else ""
+    return (
+        f"{CRON_FAILURE_MARKER}\n"
+        f"Headless cron aborted on tool-loop halt (same_tool_failure_halt) for '{tool_name}'{count_txt}; "
+        "interactive retry prompt suppressed from delivery."
+    )

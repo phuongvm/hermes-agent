@@ -12,7 +12,9 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional
@@ -25,6 +27,50 @@ from cron import inbox as _inbox
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("cron.scheduler")
+
+
+# Bounded transient Buzz delivery retry (keeps retries strictly within a 15m freshness ceiling).
+BUZZ_TRANSIENT_MAX_RETRIES = 2
+BUZZ_TRANSIENT_BACKOFF_SECONDS: tuple[float, ...] = (15.0, 45.0)
+BUZZ_FRESHNESS_WINDOW_SECONDS = 900.0
+
+
+def _buzz_monotonic() -> float:
+    return time.monotonic()
+
+
+def _buzz_sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+_BUZZ_STANDALONE_TRANSIENT_RE = re.compile(
+    r"(?:\(exit\s+2\)|\bexit(?:\s+code)?\s*[:=]?\s*(?:2|124)\b|\bcode\s*[:=]\s*2\b"
+    r"|\btimed?\s*out\b|\btimeout\b"
+    r"|\b(?:http(?: status)?|relay error|error code:?|status)\s*(?:429|500|502|503|504|520|521|522|523|524|530)\b"
+    r"|\b(?:429|502|503|504|530)\b"
+    r"|\btemporarily unavailable\b|\btemporary failure\b|\btry again\b|\brate limit\b"
+    r"|\bconnection (?:refused|reset|aborted)\b|\beconn(?:refused|reset)\b"
+    r"|\bnetwork (?:is )?unreachable\b|\bdns (?:error|lookup failed|resolution failed)\b"
+    r"|\bfailed to lookup address information\b|\bname or service not known\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_buzz_standalone_retryable(result: Any, err: Optional[str], *, partial: bool) -> bool:
+    """True when a standalone Buzz CLI send failure is transient and safe to retry."""
+    if partial:
+        return False
+    if isinstance(result, Mapping):
+        if result.get("delivered_message_ids"):
+            return False
+        if result.get("retryable") is True:
+            return True
+        if result.get("retryable") is False:
+            return False
+    haystack = f"{err or ''} {(result.get('error') if isinstance(result, Mapping) else '') or ''}".strip()
+    if not haystack:
+        return False
+    return bool(_BUZZ_STANDALONE_TRANSIENT_RE.search(haystack))
 
 
 # Validates user-supplied delivery platform names, preventing env-var enumeration via crafted names.
@@ -1617,18 +1663,44 @@ def _deliver_standalone(
             target_errors.append(f"relay delivery to {t.where} failed")
         delivery_errors.extend(target_errors)
         return
-    result, err = _standalone_send(t, content, media_files)
-    partial = False
-    if err is None and result and result.get("error"):
-        # Not inside an except block — the error comes from the result dict, no traceback.
-        err = f"delivery error: {result['error']} (target {t.where})"
-        logger.error("Job '%s': %s", job["id"], err)
-        # A sender's failure dict may follow a delivered (or partly delivered) payload: only the
-        # contract's NONE (``gateway.platforms._shared.delivery_state``) makes a replay safe.
-        from gateway.platforms._shared import NONE, PARTIAL, delivery_state
-        state = delivery_state(result)
-        t.standalone_in_flight = t.standalone_in_flight or state != NONE
-        partial = state == PARTIAL
+    use_buzz_retry = t.platform_name == "buzz" and not t.live_adapter_ready
+    delivery_start = _buzz_monotonic() if use_buzz_retry else 0.0
+    retries = 0
+    while True:
+        result, err = _standalone_send(t, content, media_files)
+        partial = False
+        if err is None and result and result.get("error"):
+            # Not inside an except block — the error comes from the result dict, no traceback.
+            err = f"delivery error: {result['error']} (target {t.where})"
+            logger.error("Job '%s': %s", job["id"], err)
+            # A sender's failure dict may follow a delivered (or partly delivered) payload: only the
+            # contract's NONE (``gateway.platforms._shared.delivery_state``) makes a replay safe.
+            from gateway.platforms._shared import NONE, PARTIAL, delivery_state
+            state = delivery_state(result)
+            t.standalone_in_flight = t.standalone_in_flight or state != NONE
+            partial = state == PARTIAL
+        if err is None:
+            if retries > 0:
+                target_errors.clear()
+                delivery_errors[:] = [e for e in delivery_errors if t.where not in str(e)]
+                t.standalone_in_flight = False
+            break
+        if (
+            use_buzz_retry
+            and retries < BUZZ_TRANSIENT_MAX_RETRIES
+            and _is_buzz_standalone_retryable(result, err, partial=partial)
+        ):
+            delay = BUZZ_TRANSIENT_BACKOFF_SECONDS[min(retries, len(BUZZ_TRANSIENT_BACKOFF_SECONDS) - 1)]
+            if (_buzz_monotonic() - delivery_start) + delay <= BUZZ_FRESHNESS_WINDOW_SECONDS:
+                t.standalone_in_flight = False
+                _buzz_sleep(delay)
+                retries += 1
+                continue
+            logger.warning(
+                "Job '%s': stopping Buzz standalone transient retry for %s (exceeds %.0fs freshness window)",
+                job["id"], t.where, BUZZ_FRESHNESS_WINDOW_SECONDS,
+            )
+        break
     if err is not None:
         target_errors.append(err)
         delivery_errors.extend(target_errors)
@@ -1970,9 +2042,47 @@ def _deliver_result(
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
         target_errors: list = []
-        delivered = t.live_adapter_ready and _deliver_via_live_adapter(
-            t, cleaned_delivery_content, media_files, target_errors=target_errors,
-            delivery_errors=delivery_errors, unverified_targets=unverified_targets)
+        if t.platform_name == "buzz" and t.live_adapter_ready:
+            delivery_start = _buzz_monotonic()
+            retries = 0
+            delivered = False
+            while True:
+                t.live_retryable = None
+                t.live_error = None
+                attempt_errors: list = []
+                attempt_delivery_errors: list = []
+                attempt_unverified: list = []
+                delivered = _deliver_via_live_adapter(
+                    t, cleaned_delivery_content, media_files, target_errors=attempt_errors,
+                    delivery_errors=attempt_delivery_errors, unverified_targets=attempt_unverified)
+                if delivered:
+                    target_errors = []
+                    delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
+                    unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
+                    break
+                target_errors = attempt_errors
+                if (
+                    t.live_retryable is not True
+                    or retries >= BUZZ_TRANSIENT_MAX_RETRIES
+                ):
+                    delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
+                    unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
+                    break
+                delay = BUZZ_TRANSIENT_BACKOFF_SECONDS[min(retries, len(BUZZ_TRANSIENT_BACKOFF_SECONDS) - 1)]
+                if (_buzz_monotonic() - delivery_start) + delay > BUZZ_FRESHNESS_WINDOW_SECONDS:
+                    logger.warning(
+                        "Job '%s': stopping Buzz transient retry for %s (exceeds %.0fs freshness window)",
+                        job["id"], t.where, BUZZ_FRESHNESS_WINDOW_SECONDS,
+                    )
+                    delivery_errors.extend(e for e in attempt_delivery_errors if e not in delivery_errors)
+                    unverified_targets.extend(u for u in attempt_unverified if u not in unverified_targets)
+                    break
+                _buzz_sleep(delay)
+                retries += 1
+        else:
+            delivered = t.live_adapter_ready and _deliver_via_live_adapter(
+                t, cleaned_delivery_content, media_files, target_errors=target_errors,
+                delivery_errors=delivery_errors, unverified_targets=unverified_targets)
         reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
 
     # Filter-time drops apply to every target; report them once. A run whose every target was

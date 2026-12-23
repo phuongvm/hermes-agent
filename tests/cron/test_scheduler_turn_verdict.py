@@ -71,3 +71,154 @@ def test_a_refused_run_keeps_its_token_usage_in_the_audit_row(tmp_path, monkeypa
     row = json.loads(s._usage_audit_path().read_text(encoding="utf-8-sig").splitlines()[-1])
     assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (23, 7, 30)
     assert row["error"] == error
+
+
+def test_same_tool_failure_halt_raises_cron_failure_and_blocks_raw_prompt():
+    result = {
+        "final_response": (
+            "I stopped retrying because I kept running skill_view 8 times without making progress. "
+            "Tell me how you'd like to proceed."
+        ),
+        "completed": True,
+        "turn_exit_reason": "guardrail_halt",
+        "guardrail": {"action": "halt", "code": "same_tool_failure_halt", "tool_name": "skill_view", "count": 8},
+    }
+    with pytest.raises(RuntimeError) as exc_info:
+        s._final_response_from_result(result, "d065fb100303", "D-39 hourly", MagicMock())
+    msg = str(exc_info.value)
+    assert msg.startswith("[CRON_FAILURE]")
+    assert "same_tool_failure_halt" in msg
+    assert "skill_view" in msg
+    assert "I stopped retrying" not in msg
+    assert "Tell me how you'd like to proceed" not in msg
+
+
+def test_same_tool_failure_halt_performs_one_clean_retry_then_succeeds(tmp_path, monkeypatch, cron_owner):
+    import run_agent
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    calls = []
+    halted = {
+        "final_response": "I stopped retrying because I kept running skill_view 8 times without making progress.",
+        "completed": True,
+        "turn_exit_reason": "guardrail_halt",
+        "guardrail": {"action": "halt", "code": "same_tool_failure_halt", "tool_name": "skill_view", "count": 8},
+    }
+    recovered = {"final_response": "D-39 report OK", "completed": True}
+
+    class Agent:
+        def __init__(self, *args, **kwargs):
+            self.session_id = kwargs.get("session_id", "s")
+
+        def run_conversation(self, *args, **kwargs):
+            calls.append(self.session_id)
+            return halted if len(calls) == 1 else recovered
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent, "AIAgent", Agent)
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
+                        lambda **kwargs: {"provider": "openai", "api_key": "fixture"})
+    job = {"id": "job-halt-ok", "name": "Halt Retry OK", "prompt": "check d39", "schedule": {"kind": "interval", "minutes": 60}}
+    ok, _output, final, error = s.run_job(job)
+    assert len(calls) == 2
+    assert ok is True
+    assert final == "D-39 report OK"
+    assert error is None
+
+
+def test_same_tool_failure_halt_fails_after_one_retry_without_leaking_prompt(tmp_path, monkeypatch, cron_owner):
+    import run_agent
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    calls = []
+    halted = {
+        "final_response": "I stopped retrying because I kept running skill_view 8 times without making progress.",
+        "completed": True,
+        "turn_exit_reason": "guardrail_halt",
+        "guardrail": {"action": "halt", "code": "same_tool_failure_halt", "tool_name": "skill_view", "count": 8},
+    }
+
+    class Agent:
+        def __init__(self, *args, **kwargs):
+            self.session_id = kwargs.get("session_id", "s")
+
+        def run_conversation(self, *args, **kwargs):
+            calls.append(self.session_id)
+            return halted
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent, "AIAgent", Agent)
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
+                        lambda **kwargs: {"provider": "openai", "api_key": "fixture"})
+    job = {"id": "job-halt-fail", "name": "Halt Retry Fail", "prompt": "check d39", "schedule": {"kind": "interval", "minutes": 60}}
+    ok, _output, final, error = s.run_job(job)
+    assert len(calls) == 2
+    assert ok is False
+    assert final == ""
+    assert error is not None and "[CRON_FAILURE]" in error
+    assert "I stopped retrying" not in error
+
+
+def test_same_tool_failure_halt_isolates_retry_session_id_under_cron_owner_and_aggregates_tokens(
+    tmp_path, monkeypatch, cron_owner
+):
+    import run_agent
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    calls = []
+    halted = {
+        "final_response": "I stopped retrying because I kept running skill_view 8 times without making progress.",
+        "completed": True,
+        "turn_exit_reason": "guardrail_halt",
+        "guardrail": {"action": "halt", "code": "same_tool_failure_halt", "tool_name": "skill_view", "count": 8},
+        "prompt_tokens": 100,
+        "completion_tokens": 25,
+        "total_tokens": 125,
+    }
+    recovered = {
+        "final_response": "D-39 clean retry OK",
+        "completed": True,
+        "prompt_tokens": 60,
+        "completion_tokens": 15,
+        "total_tokens": 75,
+    }
+
+    class Agent:
+        def __init__(self, *args, **kwargs):
+            self.session_id = kwargs.get("session_id", "s")
+
+        def run_conversation(self, *args, **kwargs):
+            calls.append(self.session_id)
+            return halted if len(calls) == 1 else recovered
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent, "AIAgent", Agent)
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
+                        lambda **kwargs: {"provider": "openai", "api_key": "fixture"})
+    job = {
+        "id": "job-halt-iso",
+        "name": "Halt Isolated Retry",
+        "prompt": "check d39",
+        "schedule": {"kind": "interval", "minutes": 60},
+    }
+    ok, _output, final, error = s.run_job(job)
+    assert ok is True
+    assert final == "D-39 clean retry OK"
+    assert error is None
+    assert len(calls) == 2
+    assert calls[0] != calls[1]
+    assert calls[1] == f"{calls[0]}__retry1"
+    row = json.loads(s._usage_audit_path().read_text(encoding="utf-8-sig").splitlines()[-1])
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (160, 40, 200)
