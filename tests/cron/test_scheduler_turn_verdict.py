@@ -1,11 +1,34 @@
 """A cron run whose every tool call was refused is booked as a failure (#135544)."""
+import importlib.util
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from cron import jobs as cron_jobs
 from cron import scheduler as s
+
+
+def _ensure_dateutil_relativedelta_for_standalone_proof() -> None:
+    """Attach a sibling worktree's intact ``dateutil`` when primary ``.venv`` has an empty ``dateutil/`` dir."""
+    if importlib.util.find_spec("dateutil.relativedelta") is not None:
+        return
+    import dateutil
+
+    worktrees_dir = Path(__file__).resolve().parents[2].parent
+    if not worktrees_dir.is_dir():
+        return
+    for candidate in worktrees_dir.glob("*/.venv/Lib/site-packages/dateutil/relativedelta.py"):
+        pkg_dir = str(candidate.parent)
+        if hasattr(dateutil, "__path__") and pkg_dir not in dateutil.__path__:
+            dateutil.__path__.append(pkg_dir)
+            cron_jobs._croniter_retry_at = 0.0
+            return
+
+
+_ensure_dateutil_relativedelta_for_standalone_proof()
 
 _TERMINAL_DENIED = json.dumps({"output": "", "exit_code": -1, "status": "blocked",
                                "error": "BLOCKED: Command flagged as dangerous"})

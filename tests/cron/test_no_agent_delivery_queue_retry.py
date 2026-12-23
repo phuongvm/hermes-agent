@@ -503,3 +503,84 @@ def test_delivered_no_agent_run_after_prior_queued_run_clears_stale_last_deliver
     assert saved_after_run2 is not None
     assert saved_after_run2["last_status"] == "ok"
     assert saved_after_run2.get("last_delivery_queued") is None
+
+
+def test_queued_buzz_delivery_disables_inline_retry_multiplication_while_direct_keeps_inline_retry(
+    buzz_cron_home, monkeypatch
+):
+    """Option A reconciliation: queued delivery_queue drains must execute 1 Buzz attempt per drain
+    pass (0 inline sleeps, preventing 3 inline x 12 queued = 36 retry amplification and keeping
+    504 fail-closed), while direct ``_deliver_result`` callers keep bounded inline Buzz retries."""
+    from cron import scheduler_delivery as sd
+
+    _home, buzz_mod = buzz_cron_home
+    base_now = datetime(2026, 12, 23, 14, 0, 0, tzinfo=timezone.utc)
+    clock = {"now": base_now}
+    monkeypatch.setattr(delivery_queue, "_hermes_now", lambda: clock["now"])
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(sd, "_buzz_monotonic", lambda: 0.0)
+    monkeypatch.setattr(sd, "_buzz_sleep", lambda secs: sleeps.append(secs))
+
+    queued_calls: list[list[str]] = []
+    outage = {"active": True}
+
+    async def fake_queued_exec(cli_path, args, **_kwargs):
+        queued_calls.append(list(args))
+        if outage["active"]:
+            return (2, "", _PROD_502_STDERR)
+        return (0, json.dumps({"accepted": True, "event_id": "evt-opt-a-ok"}), "")
+
+    monkeypatch.setattr(buzz_mod, "_exec_buzz", fake_queued_exec)
+
+    job = jobs.create_job(
+        prompt=None,
+        schedule="every 1h",
+        name="option-a-no-multiply",
+        script="remind.py",
+        no_agent=True,
+        deliver=f"buzz:{_PRIMARY_CHANNEL}",
+    )
+    claimed = jobs.claim_job_for_fire(job["id"], return_job=True, force=True)
+    assert scheduler.run_one_job(claimed, adapters={}, loop=None) is True
+
+    exec_id = executions.latest_execution(job["id"])["id"]
+    assert len(queued_calls) == 1
+    assert sleeps == []
+    row_1 = delivery_queue.get_status(exec_id)
+    assert row_1 is not None and row_1["status"] == "pending" and row_1["retry_count"] == 1
+
+    clock["now"] = base_now + timedelta(minutes=2)
+    assert scheduler.drain_delivery_queue({}, None) == 1
+    assert len(queued_calls) == 2
+    assert sleeps == []
+    row_2 = delivery_queue.get_status(exec_id)
+    assert row_2 is not None and row_2["status"] == "pending" and row_2["retry_count"] == 2
+
+    outage["active"] = False
+    clock["now"] = base_now + timedelta(minutes=10)
+    assert scheduler.drain_delivery_queue({}, None) == 1
+    assert len(queued_calls) == 3
+    assert sleeps == []
+    assert delivery_queue.get_status(exec_id)["status"] == "delivered"
+    assert jobs.get_job(job["id"])["last_status"] == "ok"
+
+    # Direct _deliver_result callers (allow_inline_retry=True default) retain 9e026b37d4d inline retry.
+    direct_calls: list[list[str]] = []
+
+    async def fake_direct_exec(cli_path, args, **_kwargs):
+        direct_calls.append(list(args))
+        if len(direct_calls) == 1:
+            return (2, "", _PROD_502_STDERR)
+        return (0, json.dumps({"accepted": True, "event_id": "evt-direct-ok"}), "")
+
+    monkeypatch.setattr(buzz_mod, "_exec_buzz", fake_direct_exec)
+    direct_job = {
+        "id": "direct-buzz-caller",
+        "name": "Direct Buzz Caller",
+        "deliver": f"buzz:{_PRIMARY_CHANNEL}",
+    }
+    direct_err = sd._deliver_result(direct_job, "direct buzz payload", adapters=None, loop=None)
+    assert direct_err is None
+    assert len(direct_calls) == 2
+    assert sleeps == [sd.BUZZ_TRANSIENT_BACKOFF_SECONDS[0]]
