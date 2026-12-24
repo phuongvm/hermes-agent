@@ -569,7 +569,9 @@ def create_state_meta_value_indexes(cursor: sqlite3.Cursor) -> None:
         cursor.execute(sql)
     # Existing history is indexed on the post-readiness housekeeping tick, never at launch.
     from persistence.sqlite.conversation._store.uid_projection import create_uid_index_if_empty
-    create_uid_index_if_empty(cursor)
+    from persistence.sqlite.conversation._store.rare_rows import create_rare_rows
+    if create_uid_index_if_empty(cursor):
+        create_rare_rows(cursor)
 
 def backfill_messages_timestamp_stat1(cursor: sqlite3.Cursor) -> None:
     """Populate sqlite_stat1 for idx_messages_timestamp when an already-analyzed store adds the index.

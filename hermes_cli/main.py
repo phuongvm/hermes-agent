@@ -2389,7 +2389,10 @@ def cmd_console(args):
     return run_console_repl()
 
 
+# ``_BUILTIN_SUBCOMMANDS``: known WITHOUT plugin discovery (which costs 500ms+ of eager
+# plugin imports), and derived from the entries so it never drifts from ``_build_cli_parser``.
 from hermes_cli.subcommands._registry import (
+    BUILTIN_SUBCOMMANDS as _BUILTIN_SUBCOMMANDS,
     SUBCOMMAND_BY_NAME as _SUBCOMMAND_BY_NAME,
     SUBCOMMAND_ENTRIES as _SUBCOMMAND_ENTRIES,
     CliHandlers as _CliHandlers,
