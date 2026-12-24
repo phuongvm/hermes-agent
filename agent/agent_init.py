@@ -978,11 +978,11 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     except Exception:
         logger.warning("Plugin discovery failed during agent setup", exc_info=True)
 
-    # Capture the registry generation FIRST so a concurrent refresh can detect staleness, and the delegation
-    # backend this delegate_task is built from: the session routes on it (agent/delegation_backends.py).
-    from agent.delegation_backends import saved_backend
+    # Capture the registry generation FIRST so a concurrent refresh can detect staleness, and verify the delegation
+    # backend once delegate_task is built: the session routes on it only when built cleanly (agent/delegation_backends.py).
+    from agent.delegation_backends import built_backend_for_tools
     from tools.registry import registry as _snapshot_registry
-    agent._tool_snapshot_generation, agent._delegation_backend = _snapshot_registry._generation, saved_backend()
+    agent._tool_snapshot_generation = _snapshot_registry._generation
     from tools import schemas as tool_schemas
     from agent.oneshot_footprint import agent_is_oneshot
     from tools.toolsets import agent_tool_surface, session_disabled_toolsets, tool_selection_key
@@ -992,6 +992,7 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     agent._tool_snapshot_selection = tool_selection_key(enabled_toolsets, disabled_toolsets)  # tools[] freeze gate
     agent.tools = agent_tool_surface(agent, tool_schemas.get_tool_definitions(
         enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, quiet_mode=agent.quiet_mode) or [])
+    agent._delegation_backend = built_backend_for_tools(agent.tools)
     agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools} if agent.tools else set()
     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
     # expose kanban_show interactively, and children/cron runs inherit the env var, without

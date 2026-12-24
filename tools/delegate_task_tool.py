@@ -1,7 +1,7 @@
 """The ``delegate_task`` model tool: its schema, the description built for each session, the shaping of a
 model-sent call and the registration. ``agent.subagents.spawn.delegate_task`` does the work."""
 
-from typing import Any
+from typing import Any, Mapping, Optional
 
 from agent.subagents import config as delegate_tool_config
 from agent.subagents.spawn import delegate_task
@@ -85,7 +85,7 @@ _DESCRIPTION_TAIL = (
     "- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml."
 )
 
-def _build_dynamic_schema_overrides() -> dict:
+def _build_dynamic_schema_overrides(*, backend: Optional[str] = None) -> dict:
     """Per-call schema overrides (ToolEntry.dynamic_schema_overrides): every
     get_definitions() pass rewrites the descriptions to the user's actual limits."""
     from agent.subagents.config import _get_independent_completions
@@ -106,7 +106,10 @@ def _build_dynamic_schema_overrides() -> dict:
     # The active delegation provider's per-task parameters and guidance (delegation.backend; none for the
     # built-in default). Built from config with the rest of the definition, never per turn.
     from agent.subagents.routes import schema_extension
-    extra_params, addendum = schema_extension(delegate_tool_config._load_config())
+    cfg = delegate_tool_config._load_config()
+    if isinstance(backend, str) and backend.strip():
+        cfg = {**(cfg if isinstance(cfg, Mapping) else {}), "backend": backend}
+    extra_params, addendum = schema_extension(cfg)
     if extra_params:
         tasks = overrides_params["properties"]["tasks"]
         tasks["items"] = {**tasks["items"], "properties": {**tasks["items"]["properties"], **extra_params}}
@@ -225,6 +228,27 @@ def oneshot_delegate_function(function: dict) -> dict:
         "required": [k for k in items["required"] if k != "group"],
     }}
     return {**function, "description": description, "parameters": {**params, "properties": properties}}
+
+
+def build_delegate_task_definition(
+    *,
+    backend: Optional[str] = None,
+    available: Optional[set[str]] = None,
+    inline: bool = False,
+) -> dict[str, Any]:
+    """Build a standalone ``delegate_task`` tool definition through the exact normal build pipeline."""
+    from tools.schema_sanitizer import sanitize_tool_schemas
+
+    fn = {**DELEGATE_TASK_SCHEMA, **_build_dynamic_schema_overrides(backend=backend)}
+    td: dict[str, Any] = {"type": "function", "function": fn}
+    if available is not None:
+        from tools.schemas import _rewrite_delegate_task
+
+        td = _rewrite_delegate_task(td, available) or td
+    td = sanitize_tool_schemas([td])[0]
+    if inline:
+        td = {**td, "function": oneshot_delegate_function(td["function"])}
+    return td
 
 
 def session_joins_delegation(agent: Any) -> bool:

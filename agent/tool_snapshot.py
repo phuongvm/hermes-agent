@@ -211,6 +211,7 @@ def undo_tool_refresh(agent, undo: dict) -> None:
         if before["memory_names"] is not None:
             agent._memory_provider_tool_names.clear()
             agent._memory_provider_tool_names.update(before["memory_names"])
+        agent._delegation_pin_check_state = None
     if (before.get("tools") is not after.get("tools")
             or before.get("_delegation_backend") != after.get("_delegation_backend")
             or before.get("memory_names") != after.get("memory_names")):
@@ -250,7 +251,6 @@ def refresh_agent_mcp_tools(
     # Generation captured BEFORE the slow get_tool_definitions call (a slower caller holding an
     # OLDER set must not clobber a newer one); definitions computed OUTSIDE the lock.
     snapshot_generation = registry._generation
-    built_backend = delegation_backends.saved_backend()
     new_defs = agent_tool_surface(agent, list(
         get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled, quiet_mode=quiet_mode) or []))
     new_names = {_def_name(t) for t in new_defs}
@@ -269,6 +269,7 @@ def refresh_agent_mcp_tools(
         # Explicit reload and pre-first-turn rebuild. A same-name description
         # change has to publish; between-turns refresh keeps preserve_prefix.
         content_aware = True
+    built_backend = delegation_backends.built_backend_for_tools(new_defs) if prefix_registered is None else ""
     # Read after the build and the membership read: a registration that landed meanwhile counts as one.
     built_generation = registry._generation
     added, repin = _publish_tool_snapshot(
@@ -570,6 +571,8 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     from tools.registry import registry
     fresh_defs = _agent_tool_defs(agent)
     fresh = {_def_name(t): t for t in fresh_defs}
+    fresh_backend = delegation_backends.pinned_backend(agent)
+    fresh_delegate = fresh.get("delegate_task")
     registered_names = {entry.name for entry in registry.get_all_entries()}
     carried = {_def_name(d) for d in pinned_defs if _def_name(d) not in fresh and _def_name(d) in registered_names}
     carried &= _config_permitted_names(agent) if carried else set()
@@ -591,6 +594,15 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
         agent, saved, same_code=same_code, merged=merged, pinned_names=pinned_names,
         fresh=fresh, registered_names=registered_names,
     )
+    merged, restored_backend, delegation_healed = delegation_backends.reconcile_restored_delegation_tool(
+        merged,
+        same_code=same_code,
+        saved_backend_name=saved.get("delegation_backend") if isinstance(saved, dict) else None,
+        fresh_delegate=fresh_delegate,
+        fresh_backend=fresh_backend,
+        pinned_defs=pinned,
+        available=merged_names,
+    )
     changed = merged != fresh_defs
     with _agent_tools_lock:
         if changed:
@@ -603,11 +615,32 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
         if isinstance(_mem, set):
             _mem.clear()
             _mem.update(reconciled_mem)
-    if isinstance(saved, dict) and saved.get("delegation_backend"):
-        delegation_backends.adopt_built_backend(agent, pinned, saved["delegation_backend"])
+        agent._delegation_backend = restored_backend
+        agent._delegation_pin_check_state = None
+        agent._tool_snapshot_owner = object()
     from tools.delegate_task_tool import adopt_session_delegation_mode
     adopt_session_delegation_mode(agent)  # the restored delegate_task decides joined vs background from here on
-    if not same_code or merged != list(pinned) or (saved_mem is not None and saved_mem != reconciled_mem):
+    if delegation_healed:
+        from hermes_cli.observability.shared_metrics_efficiency import record_cache_break
+        logger.info(
+            "Healed poisoned or incomplete delegate_task tool pin for session %s (backend=%s); one-time prompt-cache break.",
+            getattr(agent, "session_id", ""),
+            restored_backend,
+        )
+        record_cache_break(agent, "toolset_change")
+    saved_had_backend = (
+        isinstance(saved, dict)
+        and isinstance(saved.get("delegation_backend"), str)
+        and bool(saved["delegation_backend"].strip())
+    )
+    pin_backend_changed = bool(restored_backend) and not saved_had_backend
+    if (
+        not same_code
+        or merged != list(pinned)
+        or (saved_mem is not None and saved_mem != reconciled_mem)
+        or delegation_healed
+        or pin_backend_changed
+    ):
         persist_agent_tool_names(agent)
     return changed
 

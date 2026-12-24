@@ -502,12 +502,12 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 getattr(agent, "enabled_toolsets", None),
                 mcp_server_names=[s.name for s in mcp_servers],
             )
-            from agent.delegation_backends import saved_backend
-            agent._delegation_backend = saved_backend()  # the session routes on what its delegate_task is built from
+            from agent.delegation_backends import built_backend_for_tools
             agent.tools = get_tool_definitions(
                 enabled_toolsets=agent.enabled_toolsets,
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None), quiet_mode=True,
             )
+            agent._delegation_backend = built_backend_for_tools(agent.tools)  # route on what delegate_task built from
             agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools or []}
             inject_memory_provider_tools(agent)
             if callable(invalidate := getattr(agent, "_invalidate_system_prompt", None)):

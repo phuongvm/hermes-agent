@@ -66,16 +66,18 @@ def _active_provider(config: Mapping[str, Any]) -> DelegationProvider:
     return get_active_provider(config)
 
 
-def _declared_parameters(provider: DelegationProvider, config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """The provider's per-task parameters, minus anything malformed or reserved (warned)."""
+def _declared_parameters_status(
+    provider: DelegationProvider, config: Mapping[str, Any]
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    """The provider's per-task parameters, minus anything malformed or reserved (warned), plus hook health."""
     try:
         raw = provider.task_parameters(config)
     except Exception:  # plugin boundary: a broken provider costs its parameters, never the delegate_task tool
         logger.warning("delegation provider %s.task_parameters() raised; no extra parameters", provider.name,
                        exc_info=True)
-        return {}
+        return {}, False
     if not isinstance(raw, Mapping):
-        return {}
+        return {}, False
     accepted: dict[str, dict[str, Any]] = {}
     for name, schema in raw.items():
         if not isinstance(name, str) or not _PARAM_NAME_RE.match(name) or name in RESERVED_TASK_PARAMETERS:
@@ -83,8 +85,34 @@ def _declared_parameters(provider: DelegationProvider, config: Mapping[str, Any]
                            provider.name, name)
             continue
         if isinstance(schema, Mapping):
-            accepted[name] = json.loads(json.dumps(schema))  # plain, detached copy
-    return accepted
+            try:
+                accepted[name] = json.loads(json.dumps(schema))  # plain, detached copy
+            except Exception:
+                logger.warning("delegation provider %s: task parameter %r schema is not JSON-serializable",
+                               provider.name, name, exc_info=True)
+                return {}, False
+    return accepted, True
+
+
+def _declared_parameters(provider: DelegationProvider, config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The provider's per-task parameters, minus anything malformed or reserved (warned)."""
+    return _declared_parameters_status(provider, config)[0]
+
+
+def _probe_schema_extension(
+    provider: DelegationProvider, config: Mapping[str, Any]
+) -> tuple[dict[str, dict[str, Any]], str, bool]:
+    """Probe ``provider.task_parameters`` and ``provider.description``, surfacing ``ok=False`` on hook errors."""
+    params, params_ok = _declared_parameters_status(provider, config)
+    try:
+        raw_addendum = provider.description(config)
+        desc_ok = True
+        addendum = raw_addendum.strip() if isinstance(raw_addendum, str) else ""
+    except Exception:  # plugin boundary: a broken provider costs its guidance, never the delegate_task tool
+        logger.warning("delegation provider %s.description() raised", provider.name, exc_info=True)
+        desc_ok = False
+        addendum = ""
+    return params, addendum, (params_ok and desc_ok)
 
 
 def schema_extension(config: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], str]:
@@ -94,12 +122,8 @@ def schema_extension(config: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any
         provider = _active_provider(config)
     except DelegationRouteError:
         return {}, ""  # fails closed at spawn time, with the fix; the schema just stays the base one
-    try:
-        addendum = provider.description(config)
-    except Exception:  # plugin boundary: a broken provider costs its guidance, never the delegate_task tool
-        logger.warning("delegation provider %s.description() raised", provider.name, exc_info=True)
-        addendum = ""
-    return _declared_parameters(provider, config), addendum.strip() if isinstance(addendum, str) else ""
+    params, addendum, _ = _probe_schema_extension(provider, config)
+    return params, addendum
 
 
 def _param_error(index: int, name: str, value: Any, schema: Mapping[str, Any]) -> Optional[str]:

@@ -458,3 +458,43 @@ def test_prepared_summary_sidecar_key_is_registered_and_lands(backend, scope_a) 
         SESSION, PREPARED_SUMMARY_MODEL_CONFIG_KEY) == row
     worker.patch_session_sidecars(patch={PREPARED_SUMMARY_MODEL_CONFIG_KEY: None})
     assert worker.store.sessions.get_model_config_value(SESSION, PREPARED_SUMMARY_MODEL_CONFIG_KEY) is None
+
+
+def test_delegation_tool_pin_unbuilt_and_healed_shapes_round_trip_worker_contract(backend, scope_a) -> None:
+    """Both unbuilt pins (omitting ``delegation_backend`` when a configured backend was unavailable) and
+    built/healed pins (setting ``delegation_backend``), with or without ``memory_provider_tool_names``,
+    conform to the existing worker pin whitelist without schema changes."""
+    worker = _Worker(backend, scope_a)
+    base_delegate = {"type": "function", "function": {"name": "delegate_task", "parameters": {"type": "object"}}}
+    healed_delegate = {
+        "type": "function",
+        "function": {
+            "name": "delegate_task",
+            "parameters": {
+                "type": "object",
+                "properties": {"tasks": {"type": "array", "items": {"properties": {"profile": {"type": "string"}}}}},
+            },
+        },
+    }
+    valid_pins = (
+        {"version": "v1.0.8", "tools": [base_delegate]},
+        {"version": "v1.0.8", "tools": [base_delegate], "memory_provider_tool_names": ["mem_recall"]},
+        {"version": "v1.0.8", "tools": [healed_delegate], "delegation_backend": "profile_routes"},
+        {
+            "version": "v1.0.8",
+            "tools": [healed_delegate],
+            "delegation_backend": "model_map",
+            "memory_provider_tool_names": ["mem_recall"],
+        },
+    )
+    for pin in valid_pins:
+        worker.set_session_tool_pin(tool_pin=pin)
+        assert worker.store.sessions.get(SESSION).tool_pin == pin
+
+    seq_before = last_sequence(backend, scope_a, worker.epoch)
+    with refused("invalid_params"):
+        worker.set_session_tool_pin(
+            sequence=seq_before + 1,
+            tool_pin={"version": "v1.0.8", "tools": [healed_delegate], "delegation_schema_hash": "forbidden"},
+        )
+    assert last_sequence(backend, scope_a, worker.epoch) == seq_before
