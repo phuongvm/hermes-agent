@@ -11088,6 +11088,12 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
     // An incomplete environment override cannot self-heal by retrying a dial.
     const incompleteOverride = isLightVariant() && error instanceof IncompleteRemoteOverrideError
 
+    const statusCode = Number(
+      error && typeof error === 'object' && Number.isInteger((error as any).statusCode)
+        ? (error as any).statusCode
+        : NaN
+    )
+
     // Otherwise latch LOCAL boot failures. A remote failure (lapsed session / mint
     // timeout / host briefly unreachable across sleep) is transient and has no
     // child 'exit' handler to clear the cache — latching it would wedge the app
