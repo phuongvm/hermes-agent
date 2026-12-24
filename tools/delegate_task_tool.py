@@ -8,6 +8,7 @@ from agent.subagents.spawn import delegate_task
 from agent.subagents.config import _get_max_concurrent_children, _get_max_spawn_depth, _get_orchestrator_enabled
 from tools.delegate_tool_tasks import _MAX_TASK_IMAGES
 from tools.registry import registry
+from tools.schema_sanitizer import sanitize_tool_schemas
 
 
 def check_delegate_requirements() -> bool:
@@ -237,12 +238,10 @@ def build_delegate_task_definition(
     inline: bool = False,
 ) -> dict[str, Any]:
     """Build a standalone ``delegate_task`` tool definition through the exact normal build pipeline."""
-    from tools.schema_sanitizer import sanitize_tool_schemas
-
     fn = {**DELEGATE_TASK_SCHEMA, **_build_dynamic_schema_overrides(backend=backend)}
     td: dict[str, Any] = {"type": "function", "function": fn}
     if available is not None:
-        from tools.schemas import _rewrite_delegate_task
+        from tools.schemas import _rewrite_delegate_task  # health: allow PLC0415 -- cycle: tools.schemas loads delegate_task_tool
 
         td = _rewrite_delegate_task(td, available) or td
     td = sanitize_tool_schemas([td])[0]

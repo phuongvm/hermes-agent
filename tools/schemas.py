@@ -164,7 +164,9 @@ def _tool_defs_cache_key(
         cfg_fp = config_version(get_config_path())
     except (FileNotFoundError, OSError, ImportError):
         cfg_fp = None
-    from agent.delegation_registry import registry_generation as delegation_registry_generation
+    from agent.delegation_registry import (  # health: allow PLC0415 -- cycle: agent package imports tools.schemas
+        registry_generation as delegation_registry_generation,
+    )
     from terminal_backends.hosted_scope import hosted_scope
     return (
         registry.current_scope_key(), frozenset(enabled_toolsets) if enabled_toolsets is not None else None,

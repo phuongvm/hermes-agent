@@ -16,6 +16,7 @@ from agent.memory_manager_tools import (
     normalize_tool_schema,
     registry_reservation_sets,
 )
+from hermes_cli.observability import shared_metrics_efficiency
 from tools.user_device.schema import apply_device_parameter
 
 logger = logging.getLogger("tools.mcp.client")
@@ -621,13 +622,12 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     from tools.delegate_task_tool import adopt_session_delegation_mode
     adopt_session_delegation_mode(agent)  # the restored delegate_task decides joined vs background from here on
     if delegation_healed:
-        from hermes_cli.observability.shared_metrics_efficiency import record_cache_break
         logger.info(
             "Healed poisoned or incomplete delegate_task tool pin for session %s (backend=%s); one-time prompt-cache break.",
             getattr(agent, "session_id", ""),
             restored_backend,
         )
-        record_cache_break(agent, "toolset_change")
+        shared_metrics_efficiency.record_cache_break(agent, "toolset_change")
     saved_had_backend = (
         isinstance(saved, dict)
         and isinstance(saved.get("delegation_backend"), str)

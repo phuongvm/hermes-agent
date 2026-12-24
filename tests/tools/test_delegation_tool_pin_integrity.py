@@ -651,6 +651,28 @@ def test_restore_heals_unbuilt_session_and_handles_same_code_false_or_still_unav
         assert still_down._delegation_backend == ""
         assert breaks == [] and store.writes == writes_before
 
+        # 1b. Restore while provider is registered & available, but raises in task_parameters():
+        # MUST leave pinned array untouched without cache churn or DB writes.
+        class RaisingProfileRoutes(DelegationProvider):
+            @property
+            def name(self) -> str:
+                return "profile_routes"
+
+            def task_parameters(self, config):
+                raise RuntimeError("transient provider hook failure during restore")
+
+            def route_task(self, task, config):
+                return {}
+
+        with _registered_provider(RaisingProfileRoutes()):
+            tool_schemas._clear_tool_defs_cache()
+            writes_before_raise = store.writes
+            raising_restore = _build_agent(session_id="s-unbuilt", store=store)
+            tool_snapshot.restore_agent_tool_prefix(raising_restore, unbuilt_pin)
+            assert raising_restore.tools == unbuilt_pin["tools"]
+            assert raising_restore._delegation_backend == ""
+            assert breaks == [] and store.writes == writes_before_raise
+
         # 2. Upgrade path (same_code=False) with poisoned pin while plugin is STILL missing:
         # MUST NOT carry stale poisoned saved["delegation_backend"]; adopts fresh_backend ("").
         # (Also documents findings-proposal-v4 N6: same_code=False always adopts fresh_backend.)
@@ -1144,6 +1166,11 @@ def test_description_only_backend_heals_bare_base_and_ignores_prose_tweaks(tmp_p
 def test_defensive_failsafe_on_unexpected_reconcile_or_heal_error(tmp_path, monkeypatch):
     """Per findings-proposal-v4 N4: an unexpected internal raise during heal/reconcile must never
     abort restore_agent_tool_prefix or crash turn start."""
+    breaks: list[str] = []
+    monkeypatch.setattr(
+        "hermes_cli.observability.shared_metrics_efficiency.record_cache_break",
+        lambda ag, cause: breaks.append(cause),
+    )
     delegation_cfg = {
         "backend": "profile_routes",
         "backends": {"profile_routes": {"profiles": PROFILES_CFG}},
@@ -1172,9 +1199,13 @@ def test_defensive_failsafe_on_unexpected_reconcile_or_heal_error(tmp_path, monk
             resumed = _build_agent(session_id="s-failsafe", oneshot=True)
             tool_snapshot.restore_agent_tool_prefix(resumed, poisoned_pin)
             assert resumed.tools[sibling_idx]["function"]["description"] == "PRESERVED_ON_FAILSAFE"
+            assert _delegate_entry(resumed.tools)[1] == _delegate_entry(pinned_tools)[1]
+            assert breaks == []
 
-            # Warm turn heal also fails safe without raising
+            # Warm turn heal also fails safe without raising or breaking cache
             assert delegation_backends.apply_requested_tool_rebuild(base) is False
+            assert _delegate_entry(base.tools)[1] == _delegate_entry(pinned_tools)[1]
+            assert breaks == []
 
 
 # ── 7. Delegation registry generation memo invalidation (Task 2.4) ───────────

@@ -978,8 +978,7 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     except Exception:
         logger.warning("Plugin discovery failed during agent setup", exc_info=True)
 
-    # Capture the registry generation FIRST so a concurrent refresh can detect staleness, and verify the delegation
-    # backend once delegate_task is built: the session routes on it only when built cleanly (agent/delegation_backends.py).
+    # Capture registry generation before build; record delegation backend only once built cleanly.
     from agent.delegation_backends import built_backend_for_tools
     from tools.registry import registry as _snapshot_registry
     agent._tool_snapshot_generation = _snapshot_registry._generation
