@@ -180,6 +180,10 @@ async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDR
         if startup_should_abort(runner):
             runner.session_api = None
             return
+        from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
+        from hermes_cli.web_server_boundary import DashboardAuthRefusal
+        if isinstance(exc, DashboardAuthRefusal) and exc.exit_status == GATEWAY_SERVICE_RESTART_EXIT_CODE:
+            raise
         if webapp is None:
             raise
         # The Webapp's listener could not start (port taken, address unavailable, its browser credential

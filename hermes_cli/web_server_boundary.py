@@ -39,14 +39,18 @@ class DashboardAuthRefusal(SystemExit):
     had not finished.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False):
+    def __init__(self, message: str, *, retryable: bool = False, exit_code: Optional[int] = None):
         super().__init__(message)
         self.retryable = retryable
+        self._exit_code = exit_code
 
     @property
     def exit_status(self) -> int:
-        """1 when a restart may register a provider, else EX_CONFIG, which the generated gateway
-        units and the Docker dashboard slot park on instead of restarting into the same refusal."""
+        """Explicit *exit_code* when provided (75 EX_TEMPFAIL on exhausted transient secret boot
+        races), else 1 when a restart may register a provider, else EX_CONFIG (78), which the
+        generated gateway units and the Docker dashboard slot park on."""
+        if self._exit_code is not None:
+            return int(self._exit_code)
         from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
 
         return 1 if self.retryable else GATEWAY_FATAL_CONFIG_EXIT_CODE

@@ -1495,21 +1495,125 @@ def _no_auth_provider_message(host: str) -> str:
     return msg + fix_hint
 
 
+_UNFINISHED_PLUGIN_LOAD_GAP = "plugin loading has not finished in this process"
+_SECRET_BOOT_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0, 15.0, 30.0, 60.0)
+_SECRET_BOOT_RETRY_STOP_EVENT: Optional[threading.Event] = None
+
+
+def _wait_interruptible(seconds: float, stop_event: Optional[threading.Event] = None) -> bool:
+    """Wait up to *seconds*, returning ``True`` immediately if *stop_event* or ``SIGINT``/``SIGTERM`` fires."""
+    import signal
+
+    ev = stop_event if stop_event is not None else threading.Event()
+    if ev.is_set():
+        return True
+    timeout = max(0.0, float(seconds))
+    saved_handlers: list[tuple[int, Any]] = []
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                prev = signal.getsignal(sig)
+            except (ValueError, OSError):
+                continue
+            if prev == signal.SIG_IGN:
+                continue
+
+            def _make_handler(prior):
+                def _on_signal(signum, frame):
+                    ev.set()
+                    if callable(prior):
+                        prior(signum, frame)
+
+                return _on_signal
+
+            try:
+                signal.signal(sig, _make_handler(prev))
+                saved_handlers.append((sig, prev))
+            except (ValueError, OSError):
+                continue
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            if ev.is_set():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return ev.is_set()
+            if ev.wait(timeout=min(remaining, 0.05)):
+                return True
+    finally:
+        for sig, prev in reversed(saved_handlers):
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+
+
 def _sign_in_plugin_load_gaps() -> list[str]:
     """Why a sign-in provider may be missing for a reason a restart can clear: each failed load of a plugin
     that could register one (any non-bundled plugin; bundled ones only under ``dashboard_auth/``), or
-    plugin loading not finished in this process. Empty when the registry is the configuration's verdict."""
+    plugin loading not finished in this process. Empty when the registry is the configuration's verdict.
+    Transient external secret-source boot races are tracked separately via ``secret_source_health``."""
     from agent.redact import redact_sensitive_text
     from hermes_cli.plugins import failed_plugin_loads_nowait
     from hermes_cli.plugins_manifest import manifest_key
 
     failed = failed_plugin_loads_nowait()
     if failed is None:
-        return ["plugin loading has not finished in this process"]
+        return [_UNFINISHED_PLUGIN_LOAD_GAP]
     return [redact_sensitive_text(f"{p.manifest.name} failed to load: {p.error or '(no error message)'}",
                                   force=True, redact_url_credentials=True)
             for p in failed
             if p.manifest.source != "bundled" or manifest_key(p.manifest).startswith("dashboard_auth/")]
+
+
+def _retry_transient_secret_boot_race(process_home) -> None:
+    """Retry transient external secret-source failures under the shared per-home re-entrancy guard."""
+    from agent.secret_sources.registry import list_plugin_sources
+    from hermes_cli import secret_source_health
+    from hermes_cli.dashboard_auth import list_providers
+    from hermes_cli.env_loader import load_hermes_dotenv, reset_secret_source_cache
+    from hermes_cli.plugins import discover_plugins
+
+    delays = tuple(_SECRET_BOOT_RETRY_DELAYS)
+    if not delays or secret_source_health.is_secret_boot_retry_active(process_home):
+        return
+    stop_ev = _SECRET_BOOT_RETRY_STOP_EVENT
+    with secret_source_health.secret_boot_retry_active(process_home):
+        for attempt, delay in enumerate(delays, start=1):
+            transient = secret_source_health.transient_failed_sources(process_home)
+            if not transient:
+                break
+            _log.warning(
+                "Transient external secret-source failure (%s) left dashboard without auth providers; "
+                "retrying in %.1fs (attempt %d/%d).",
+                ", ".join(f"{src}:{kind}" for src, kind in sorted(transient.items())),
+                float(delay),
+                attempt,
+                len(delays),
+            )
+            if _wait_interruptible(delay, stop_ev):
+                _log.info("Interrupted transient secret-source boot-race retry during backoff sleep.")
+                break
+            plugin_source_names = {getattr(s, "name", "") for s in list_plugin_sources()}
+            if any(src in plugin_source_names for src in transient):
+                # PluginManager._refresh_secret_sources_after_discovery() already resets and re-pulls
+                # enabled plugin secret sources and reconciles dashboard-auth providers in 1 fetch pass.
+                discover_plugins(force=True)
+            else:
+                reset_secret_source_cache(process_home)
+                load_hermes_dotenv(hermes_home=process_home)
+                discover_plugins(force=True)
+            if list_providers():
+                return
+            gaps = _sign_in_plugin_load_gaps()
+            if any(g != _UNFINISHED_PLUGIN_LOAD_GAP for g in gaps):
+                break
+            if not secret_source_health.transient_failed_sources(process_home):
+                break
 
 
 def _configure_auth_gate(
@@ -1562,14 +1666,42 @@ def _configure_auth_gate(
 
     if app.state.auth_required:
         # No escape hatch serves a gated dashboard without a provider.
+        from hermes_cli import secret_source_health
         from hermes_cli.dashboard_auth import list_providers
         from hermes_cli.dashboard_auth.registry import list_provider_entries
+        from hermes_constants import get_hermes_home
+
         if not list_providers():
+            process_home = get_hermes_home()
             gaps = _sign_in_plugin_load_gaps()
-            message = _no_auth_provider_message(host)
-            if gaps:
-                message += "\n\nA restart may register a provider:\n" + "\n".join(f"  • {gap}" for gap in gaps)
-            raise DashboardAuthRefusal(message, retryable=bool(gaps))
+            real_plugin_errors = [g for g in gaps if g != _UNFINISHED_PLUGIN_LOAD_GAP]
+            transient = secret_source_health.transient_failed_sources(process_home)
+            if transient and not real_plugin_errors:
+                _retry_transient_secret_boot_race(process_home)
+            if not list_providers():
+                gaps = _sign_in_plugin_load_gaps()
+                real_plugin_errors = [g for g in gaps if g != _UNFINISHED_PLUGIN_LOAD_GAP]
+                transient = secret_source_health.transient_failed_sources(process_home)
+                message = _no_auth_provider_message(host)
+                if real_plugin_errors:
+                    message += "\n\nA restart may register a provider:\n" + "\n".join(f"  • {gap}" for gap in gaps)
+                    raise DashboardAuthRefusal(message, retryable=True)
+                if transient:
+                    from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
+
+                    transient_desc = ", ".join(f"{src} ({kind})" for src, kind in sorted(transient.items()))
+                    message += (
+                        f"\n\nTransient external secret-source outage ({transient_desc}) prevented auth provider "
+                        f"registration; exiting {GATEWAY_SERVICE_RESTART_EXIT_CODE} (EX_TEMPFAIL) for service retry."
+                    )
+                    raise DashboardAuthRefusal(
+                        message,
+                        retryable=True,
+                        exit_code=GATEWAY_SERVICE_RESTART_EXIT_CODE,
+                    )
+                if gaps:
+                    message += "\n\nA restart may register a provider:\n" + "\n".join(f"  • {gap}" for gap in gaps)
+                raise DashboardAuthRefusal(message, retryable=bool(gaps))
         _log.info(
             "Dashboard binding to %s with auth gate enabled. Providers: %s",
             host,

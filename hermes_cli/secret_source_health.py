@@ -20,7 +20,8 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from hermes_constants import hermes_home_key
@@ -30,6 +31,15 @@ logger = logging.getLogger("hermes_cli.env_loader")
 REPULL_INITIAL_S = 30.0
 REPULL_MAX_S = 300.0
 FAILURE_LOG_WINDOW_S = 300.0
+
+TRANSIENT_ERROR_KINDS: frozenset[str] = frozenset({"network", "timeout", "rate_limited"})
+STATIC_ERROR_KINDS: frozenset[str] = frozenset({
+    "not_configured",
+    "auth_failed",
+    "auth_expired",
+    "ref_invalid",
+    "binary_missing",
+})
 
 # Placeholder values left in .env for names a vault manages (``__VAULTWARDEN_MANAGED__``, ...).
 _MANAGED_PLACEHOLDER = re.compile(r"^__[A-Z0-9_]+__$")
@@ -42,6 +52,8 @@ _HEALTH: dict[str, dict[str, Any]] = {}
 _REPULL: dict[str, tuple[float, float]] = {}
 # home key -> (monotonic time of the last emitted warning, signature it carried, suppressed since)
 _FAILURE_LOG: dict[str, tuple[float, tuple, int]] = {}
+# home key -> nested active boot-race retry depth
+_BOOT_RETRY_ACTIVE: dict[str, int] = {}
 
 
 def is_unresolved(value: str | None) -> bool:
@@ -81,11 +93,13 @@ def record_pass(
     home_key = hermes_home_key(hermes_home)
     missing_names = sorted(set(missing))
     failed_sources = sorted(failed)
+    failed_kinds = {src: str(kind).strip().lower() for src, kind in failed.items() if kind}
     degraded = bool(failed_sources or missing_names)
     now = _clock()
     record: dict[str, Any] = {
         "status": "degraded" if degraded else "ok",
         "failed_sources": failed_sources,
+        "failed_kinds": failed_kinds,  # internal per-source ErrorKind; excluded from public health()
         "preserved_count": int(preserved),
         "missing_count": len(missing_names),
         "missing": missing_names,  # names only; never exposed on the public status payload
@@ -111,7 +125,7 @@ def record_pass(
         )
     elif not degraded and previous is not None and previous.get("status") == "degraded":
         logger.info("secret_source_recovered home=%s", home_key)
-    return dict(record)
+    return {k: v for k, v in record.items() if k != "failed_kinds"}
 
 
 def _should_log_failure(home_key: str, now: float, failed: list[str], missing: list[str]) -> tuple[bool, int]:
@@ -149,12 +163,58 @@ def health(hermes_home, *, include_names: bool = False) -> dict[str, Any] | None
         retry = _REPULL.get(home_key)
     if record is None:
         return None
-    out = {k: (list(v) if isinstance(v, list) else v) for k, v in record.items() if k != "missing"}
+    out = {
+        k: (list(v) if isinstance(v, list) else v)
+        for k, v in record.items()
+        if k not in ("missing", "failed_kinds")
+    }
     if include_names:
         out["missing"] = list(record["missing"])
     if retry is not None:
         out["retry_in_s"] = max(0, int(round(retry[0] - _clock())))
     return out
+
+
+def failed_source_kinds(hermes_home) -> dict[str, str]:
+    """Return a shallow copy of recorded ``{source_name: error_kind}`` for *hermes_home*."""
+    home_key = hermes_home_key(hermes_home)
+    with _LOCK:
+        record = _HEALTH.get(home_key)
+        kinds = record.get("failed_kinds") if isinstance(record, Mapping) else None
+        return dict(kinds) if isinstance(kinds, Mapping) else {}
+
+
+def transient_failed_sources(hermes_home) -> dict[str, str]:
+    """Return ``{source_name: error_kind}`` for *hermes_home* restricted to transient transport failures."""
+    return {
+        src: kind
+        for src, kind in failed_source_kinds(hermes_home).items()
+        if kind in TRANSIENT_ERROR_KINDS
+    }
+
+
+@contextmanager
+def secret_boot_retry_active(hermes_home) -> Iterator[None]:
+    """Shared re-entrancy guard coordinating auth-gate and plugin OIDC boot-race retries per home."""
+    home_key = hermes_home_key(hermes_home)
+    with _LOCK:
+        _BOOT_RETRY_ACTIVE[home_key] = _BOOT_RETRY_ACTIVE.get(home_key, 0) + 1
+    try:
+        yield
+    finally:
+        with _LOCK:
+            remaining = _BOOT_RETRY_ACTIVE.get(home_key, 0) - 1
+            if remaining > 0:
+                _BOOT_RETRY_ACTIVE[home_key] = remaining
+            else:
+                _BOOT_RETRY_ACTIVE.pop(home_key, None)
+
+
+def is_secret_boot_retry_active(hermes_home) -> bool:
+    """True while *hermes_home* is executing an outer secret boot-race retry loop."""
+    home_key = hermes_home_key(hermes_home)
+    with _LOCK:
+        return _BOOT_RETRY_ACTIVE.get(home_key, 0) > 0
 
 
 def forget(hermes_home=None) -> None:
@@ -164,6 +224,7 @@ def forget(hermes_home=None) -> None:
             _HEALTH.clear()
             _REPULL.clear()
             _FAILURE_LOG.clear()
+            _BOOT_RETRY_ACTIVE.clear()
             return
         home_key = hermes_home_key(hermes_home)
         _HEALTH.pop(home_key, None)

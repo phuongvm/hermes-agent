@@ -479,3 +479,307 @@ def test_should_require_dashboard_auth_truth_table(
     else:
         monkeypatch.setenv("HERMES_DASHBOARD_PUBLIC_URL", public_url)
     assert should_require_dashboard_auth(host) is expected
+
+
+# ---------------------------------------------------------------------------
+# ISS-03: Transient secret-source boot-race retry, single-fetch & exit 75 vs 78
+# ---------------------------------------------------------------------------
+
+
+def _write_transient_auth_plugin(home, plugin_name: str = "vw_boot_race_probe") -> None:
+    plugin_dir = home / "plugins" / plugin_name
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "plugin.yaml").write_text(
+        f"name: {plugin_name}\nversion: 0.1.0\n",
+        encoding="utf-8",
+    )
+    (plugin_dir / "__init__.py").write_text(
+        "import os\n"
+        "from agent.secret_sources.base import ErrorKind, FetchResult, SecretSource\n"
+        "from hermes_cli import secret_source_health\n"
+        "from hermes_cli.dashboard_auth import register_provider\n"
+        "from tests.hermes_cli.conftest_dashboard_auth import StubAuthProvider\n"
+        "import builtins\n"
+        "\n"
+        "class _ProbeVaultSource(SecretSource):\n"
+        "    name = 'vaultwarden'\n"
+        "    label = 'Probe Vaultwarden'\n"
+        "    shape = 'mapped'\n"
+        "    override_existing_default = True\n"
+        "\n"
+        "    def fetch(self, cfg, home_path):\n"
+        "        st = builtins._VW_BOOT_PROBE_STATE\n"
+        "        st['fetches'] += 1\n"
+        "        mode = st['modes'][min(st['fetches'] - 1, len(st['modes']) - 1)]\n"
+        "        if mode == 'network':\n"
+        "            return FetchResult().fail('HTTP 530 Cloudflare Error 1033', ErrorKind.NETWORK)\n"
+        "        if mode == 'auth_failed':\n"
+        "            return FetchResult().fail('Vault is locked', ErrorKind.AUTH_FAILED)\n"
+        "        return FetchResult(secrets={'HERMES_DASHBOARD_OIDC_CLIENT_SECRET': 'recovered-secret'})\n"
+        "\n"
+        "def register(ctx):\n"
+        "    from hermes_cli.dashboard_auth import get_provider\n"
+        "    st = builtins._VW_BOOT_PROBE_STATE\n"
+        "    st['guard_states'].append(secret_source_health.is_secret_boot_retry_active(st['home']))\n"
+        "    ctx.register_secret_source(_ProbeVaultSource())\n"
+        "    def _after(_events=None):\n"
+        "        st['reconcile_guard_states'].append(\n"
+        "            secret_source_health.is_secret_boot_retry_active(st['home'])\n"
+        "        )\n"
+        "        if os.environ.get('HERMES_DASHBOARD_OIDC_CLIENT_SECRET') == 'recovered-secret':\n"
+        "            if get_provider('stub') is None:\n"
+        "                register_provider(StubAuthProvider())\n"
+        "    unsub_loaded = ctx._manager.on_plugin_loaded(_after)\n"
+        "    unsub_reloaded = ctx._manager.on_plugins_reloaded(_after)\n"
+        "    ctx.on_unload(lambda: (unsub_loaded(), unsub_reloaded()))\n",
+        encoding="utf-8",
+    )
+
+
+def test_transient_plugin_secret_boot_race_heals_in_process_with_single_fetch_per_attempt(
+    monkeypatch,
+):
+    import builtins
+    from hermes_cli import env_loader, secret_source_health
+    from hermes_cli.dashboard_auth import clear_providers, list_providers
+    from hermes_cli.plugins import discover_plugins
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    _write_transient_auth_plugin(home)
+    (home / "config.yaml").write_text(
+        "secrets:\n"
+        "  vaultwarden:\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      HERMES_DASHBOARD_OIDC_CLIENT_SECRET: vw://notes/OIDC\n"
+        "plugins:\n"
+        "  enabled:\n"
+        "    - vw_boot_race_probe\n",
+        encoding="utf-8",
+    )
+
+    state = {
+        "home": home,
+        "fetches": 0,
+        "modes": ["network", "network", "ok"],
+        "guard_states": [],
+        "reconcile_guard_states": [],
+    }
+    monkeypatch.setattr(builtins, "_VW_BOOT_PROBE_STATE", state, raising=False)
+    monkeypatch.setattr(web_server, "_SECRET_BOOT_RETRY_DELAYS", (0.01, 0.01, 0.01), raising=False)
+    _stub_uvicorn_run(monkeypatch)
+    _restore_app_state_after_test(
+        monkeypatch, "auth_required", "bound_host", "bound_port", "trusted_public_hosts",
+    )
+    clear_providers()
+    env_loader.reset_secret_source_cache()
+    secret_source_health.forget()
+
+    try:
+        # Initial boot discovery fails with transient ErrorKind.NETWORK (fetch #1).
+        discover_plugins(force=True)
+        assert state["fetches"] == 1
+        assert list_providers() == []
+        assert secret_source_health.transient_failed_sources(home) == {"vaultwarden": "network"}
+
+        # start_server retries attempt #1 (fetch #2 -> network) and attempt #2 (fetch #3 -> ok),
+        # healing in-process with strictly 1 fetch per retry attempt and active re-entrancy guard.
+        web_server.start_server(
+            host="0.0.0.0", port=9119, open_browser=False, allow_public=False,
+        )
+        assert state["fetches"] == 3
+        assert len(list_providers()) == 1
+        # Initial load had guard=False; both retry iterations had guard=True!
+        assert state["reconcile_guard_states"] == [False, True, True]
+        assert secret_source_health.is_secret_boot_retry_active(home) is False
+    finally:
+        clear_providers()
+        env_loader.reset_secret_source_cache()
+        secret_source_health.forget()
+
+
+def test_transient_secret_boot_race_flips_to_static_auth_failed_exits_78_immediately(
+    monkeypatch,
+):
+    import builtins
+    import time
+    from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
+    from hermes_cli import env_loader, secret_source_health
+    from hermes_cli.dashboard_auth import clear_providers
+    from hermes_cli.plugins import discover_plugins
+    from hermes_cli.web_server_boundary import DashboardAuthRefusal
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    _write_transient_auth_plugin(home)
+    (home / "config.yaml").write_text(
+        "secrets:\n"
+        "  vaultwarden:\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      HERMES_DASHBOARD_OIDC_CLIENT_SECRET: vw://notes/OIDC\n"
+        "plugins:\n"
+        "  enabled:\n"
+        "    - vw_boot_race_probe\n",
+        encoding="utf-8",
+    )
+
+    state = {
+        "home": home,
+        "fetches": 0,
+        "modes": ["network", "auth_failed"],
+        "guard_states": [],
+        "reconcile_guard_states": [],
+    }
+    monkeypatch.setattr(builtins, "_VW_BOOT_PROBE_STATE", state, raising=False)
+    # Remaining delays are huge (10s) to prove immediate break when error flips to static!
+    monkeypatch.setattr(web_server, "_SECRET_BOOT_RETRY_DELAYS", (0.01, 10.0, 10.0), raising=False)
+    _stub_uvicorn_run(monkeypatch)
+    _restore_app_state_after_test(
+        monkeypatch, "auth_required", "bound_host", "bound_port", "trusted_public_hosts",
+    )
+    clear_providers()
+    env_loader.reset_secret_source_cache()
+    secret_source_health.forget()
+
+    try:
+        discover_plugins(force=True)
+        assert state["fetches"] == 1
+        t0 = time.monotonic()
+        with pytest.raises(DashboardAuthRefusal) as exc_info:
+            web_server.start_server(
+                host="0.0.0.0", port=9119, open_browser=False, allow_public=False,
+            )
+        elapsed = time.monotonic() - t0
+        assert exc_info.value.exit_status == GATEWAY_FATAL_CONFIG_EXIT_CODE
+        assert state["fetches"] == 2
+        assert elapsed < 2.0
+    finally:
+        clear_providers()
+        env_loader.reset_secret_source_cache()
+        secret_source_health.forget()
+
+
+def test_transient_secret_boot_race_stop_event_and_signal_interrupt_immediately(
+    monkeypatch,
+):
+    import signal
+    import threading
+    import time
+    from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
+    from hermes_cli import secret_source_health
+    from hermes_cli.dashboard_auth import clear_providers
+    from hermes_cli.plugins import discover_plugins
+    from hermes_cli.web_server_boundary import DashboardAuthRefusal
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    discover_plugins(force=True)
+    secret_source_health.record_pass(
+        home,
+        failed={"vaultwarden": "timeout"},
+        missing=["HERMES_DASHBOARD_OIDC_CLIENT_SECRET"],
+        preserved=0,
+    )
+    stop_ev = threading.Event()
+    monkeypatch.setattr(web_server, "_SECRET_BOOT_RETRY_DELAYS", (5.0, 5.0), raising=False)
+    monkeypatch.setattr(web_server, "_SECRET_BOOT_RETRY_STOP_EVENT", stop_ev, raising=False)
+    _stub_uvicorn_run(monkeypatch)
+    _restore_app_state_after_test(
+        monkeypatch, "auth_required", "bound_host", "bound_port", "trusted_public_hosts",
+    )
+    clear_providers()
+
+    timer = threading.Timer(0.03, stop_ev.set)
+    timer.start()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(DashboardAuthRefusal) as exc_info:
+            web_server.start_server(
+                host="0.0.0.0", port=9119, open_browser=False, allow_public=False,
+            )
+        elapsed = time.monotonic() - t0
+        assert exc_info.value.exit_status == GATEWAY_SERVICE_RESTART_EXIT_CODE
+        assert elapsed < 1.5
+    finally:
+        timer.cancel()
+        secret_source_health.forget()
+
+    # Also verify _wait_interruptible chains and restores SIGTERM handlers cleanly on main thread.
+    chained = []
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, lambda s, _f: chained.append(s))
+    try:
+        sig_ev = threading.Event()
+        sig_timer = threading.Timer(0.03, lambda: signal.raise_signal(signal.SIGTERM))
+        sig_timer.start()
+        try:
+            t0 = time.monotonic()
+            assert web_server._wait_interruptible(5.0, sig_ev) is True
+            assert (time.monotonic() - t0) < 1.5
+            assert chained == [signal.SIGTERM]
+        finally:
+            sig_timer.cancel()
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+
+
+def test_transient_builtin_secret_boot_race_single_fetch_per_attempt(monkeypatch):
+    from agent.secret_sources import registry as reg_module
+    from agent.secret_sources.base import ErrorKind, FetchResult, SecretSource
+    from hermes_cli import env_loader, secret_source_health
+    from hermes_cli.dashboard_auth import clear_providers
+    from hermes_cli.plugins import discover_plugins
+    from hermes_cli.web_server_boundary import DashboardAuthRefusal
+    from hermes_constants import get_hermes_home
+    from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
+
+    home = get_hermes_home()
+    (home / "config.yaml").write_text(
+        "secrets:\n"
+        "  fakebuiltin:\n"
+        "    enabled: true\n"
+        "    env:\n"
+        "      HERMES_DASHBOARD_OIDC_CLIENT_SECRET: ref-1\n",
+        encoding="utf-8",
+    )
+    state = {"fetches": 0}
+
+    class _FakeBuiltinSource(SecretSource):
+        name = "fakebuiltin"
+        label = "Fake Builtin"
+        shape = "mapped"
+        override_existing_default = True
+
+        def fetch(self, cfg, home_path):
+            state["fetches"] += 1
+            return FetchResult().fail("connect ETIMEDOUT", ErrorKind.TIMEOUT)
+
+    clear_providers()
+    env_loader.reset_secret_source_cache()
+    secret_source_health.forget()
+    reg_module._reset_registry_for_tests()
+    reg_module.register_source(_FakeBuiltinSource(), replace=True)
+    monkeypatch.setattr(web_server, "_SECRET_BOOT_RETRY_DELAYS", (0.01, 0.01), raising=False)
+    _stub_uvicorn_run(monkeypatch)
+    _restore_app_state_after_test(
+        monkeypatch, "auth_required", "bound_host", "bound_port", "trusted_public_hosts",
+    )
+
+    try:
+        discover_plugins(force=True)
+        env_loader.load_hermes_dotenv(hermes_home=home)
+        assert state["fetches"] == 1
+        with pytest.raises(DashboardAuthRefusal) as exc_info:
+            web_server.start_server(
+                host="0.0.0.0", port=9119, open_browser=False, allow_public=False,
+            )
+        assert exc_info.value.exit_status == GATEWAY_SERVICE_RESTART_EXIT_CODE
+        # 1 initial fetch + strictly 1 fetch per retry attempt (2 retries) = 3 total!
+        assert state["fetches"] == 3
+    finally:
+        clear_providers()
+        env_loader.reset_secret_source_cache()
+        secret_source_health.forget()
+        reg_module._reset_registry_for_tests()

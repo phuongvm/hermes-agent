@@ -275,3 +275,75 @@ def test_locked_boot_multiplex_self_heals_via_hydrate_profile_secret_sources(
         assert secret_source_health.health(home)["status"] == "ok"
     finally:
         secret_scope.set_multiplex_active(was_active)
+
+
+def test_transient_vs_non_transient_failure_kinds_and_public_health_shape(tmp_path):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+
+    for kind in ("network", "timeout", "rate_limited"):
+        secret_source_health.record_pass(
+            home,
+            failed={"vaultwarden": kind},
+            missing=["HERMES_DASHBOARD_OIDC_CLIENT_SECRET"],
+            preserved=0,
+        )
+        assert secret_source_health.transient_failed_sources(home) == {"vaultwarden": kind}
+        assert secret_source_health.failed_source_kinds(home) == {"vaultwarden": kind}
+        public_health = secret_source_health.health(home)
+        authed_health = secret_source_health.health(home, include_names=True)
+        assert "failed_kinds" not in public_health
+        assert "missing" not in public_health
+        assert "failed_kinds" not in authed_health
+        assert authed_health["missing"] == ["HERMES_DASHBOARD_OIDC_CLIENT_SECRET"]
+
+    for non_transient in (
+        "not_configured",
+        "auth_failed",
+        "auth_expired",
+        "ref_invalid",
+        "binary_missing",
+        "internal",
+        "empty_value",
+    ):
+        secret_source_health.record_pass(
+            home,
+            failed={"vaultwarden": non_transient},
+            missing=["HERMES_DASHBOARD_OIDC_CLIENT_SECRET"],
+            preserved=0,
+        )
+        assert secret_source_health.transient_failed_sources(home) == {}
+        assert secret_source_health.failed_source_kinds(home) == {"vaultwarden": non_transient}
+
+    # Healthy pass clears recorded failure kinds.
+    secret_source_health.record_pass(home, failed={}, missing=[], preserved=0)
+    assert secret_source_health.transient_failed_sources(home) == {}
+    assert secret_source_health.failed_source_kinds(home) == {}
+
+    # forget(home) and forget() clear recorded failure kinds.
+    secret_source_health.record_pass(home, failed={"vaultwarden": "network"}, missing=[], preserved=0)
+    assert secret_source_health.transient_failed_sources(home) == {"vaultwarden": "network"}
+    secret_source_health.forget(home)
+    assert secret_source_health.transient_failed_sources(home) == {}
+    assert secret_source_health.failed_source_kinds(home) == {}
+
+
+def test_secret_boot_retry_active_reentrancy_and_home_isolation(tmp_path):
+    home_a = tmp_path / "home_a"
+    home_b = tmp_path / "home_b"
+    home_a.mkdir()
+    home_b.mkdir()
+
+    assert secret_source_health.is_secret_boot_retry_active(home_a) is False
+    assert secret_source_health.is_secret_boot_retry_active(home_b) is False
+
+    with secret_source_health.secret_boot_retry_active(home_a):
+        assert secret_source_health.is_secret_boot_retry_active(home_a) is True
+        assert secret_source_health.is_secret_boot_retry_active(home_b) is False
+        with pytest.raises(RuntimeError, match="boom"):
+            with secret_source_health.secret_boot_retry_active(home_a):
+                assert secret_source_health.is_secret_boot_retry_active(home_a) is True
+                raise RuntimeError("boom")
+        assert secret_source_health.is_secret_boot_retry_active(home_a) is True
+
+    assert secret_source_health.is_secret_boot_retry_active(home_a) is False
