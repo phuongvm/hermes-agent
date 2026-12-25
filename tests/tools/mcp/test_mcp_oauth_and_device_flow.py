@@ -431,3 +431,251 @@ def test_oauth_concurrent_401_refresh_storm_and_rejected_refresh(hermes_home) ->
         mcp_srv.faults.resource_metadata_url = oauth_srv.protected_resource_metadata_url
         with pytest.raises(Exception):
             asyncio.run(login_device("no_dev_srv", mcp_srv.url, {}))
+
+
+def _seed_expired_oauth_grant(
+    hermes_home,
+    server_name: str,
+    *,
+    server_url: str = "https://mcp.example/mcp",
+    issuer: str = "https://as.example",
+    access_token: str = "at-expired",
+    refresh_token: str = "rt-dead",
+) -> HermesTokenStorage:
+    from mcp.shared.auth import OAuthMetadata
+
+    storage = HermesTokenStorage(server_name, hermes_home=hermes_home.path, server_url=server_url)
+    storage.bind_issuer(issuer)
+    asyncio.run(
+        storage.set_tokens(
+            OAuthToken(
+                access_token=access_token,
+                token_type="Bearer",
+                expires_in=3600,
+                refresh_token=refresh_token,
+            )
+        )
+    )
+    asyncio.run(
+        storage.set_client_info(
+            OAuthClientInformationFull(
+                client_id="cid-1",
+                redirect_uris=["http://127.0.0.1:8420/callback"],
+                grant_types=["authorization_code", "refresh_token"],
+                response_types=["code"],
+                token_endpoint_auth_method="none",
+            )
+        )
+    )
+    storage.save_oauth_metadata(
+        OAuthMetadata.model_validate(
+            {
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "response_types_supported": ["code"],
+            }
+        ),
+        server=None,
+    )
+    tok_path = storage._tokens_path()
+    payload = json.loads(tok_path.read_text(encoding="utf-8"))
+    payload["expires_at"] = 0
+    payload["expires_in"] = 0
+    tok_path.write_text(json.dumps(payload), encoding="utf-8")
+    return storage
+
+
+def _build_test_oauth_provider(hermes_home, server_name: str, server_url: str = "https://mcp.example/mcp"):
+    from tools.mcp.auth.coordinator import HermesMCPOAuthProvider, build_provider_kwargs, prepare_oauth_config
+
+    cfg, storage = prepare_oauth_config(server_name, server_url, {})
+    kwargs = build_provider_kwargs(cfg, storage, ssh_proxy_hint=False)
+    return HermesMCPOAuthProvider(
+        server_name=server_name,
+        server_url=server_url,
+        hermes_home=str(hermes_home.path),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("status_code", [400, 401])
+def test_refresh_400_401_strips_dead_refresh_token_from_disk_and_stops_retry_loop(
+    hermes_home, status_code: int
+) -> None:
+    from tools.mcp.auth import OAuthNonInteractiveError, suppress_interactive_oauth
+
+    server_name = f"dead_rt_{status_code}"
+    server_url = "https://mcp.example/mcp"
+    _seed_expired_oauth_grant(hermes_home, server_name, server_url=server_url, refresh_token="rt-dead")
+    http = sdk_httpx()
+    assert http is not None
+    refresh_posts: list[str] = []
+
+    def _handle(request):
+        if str(request.url) == "https://as.example/token":
+            body = parse_qs(request.content.decode("utf-8"))
+            if body.get("grant_type") == ["refresh_token"]:
+                refresh_posts.append(body.get("refresh_token", [""])[0])
+                return http.Response(status_code, json={"error": "invalid_grant"})
+        return http.Response(401)
+
+    transport = http.MockTransport(_handle)
+
+    async def _attempt(provider) -> None:
+        async with http.AsyncClient(transport=transport, auth=provider) as client:
+            await client.get(server_url)
+
+    provider1 = _build_test_oauth_provider(hermes_home, server_name, server_url)
+    with suppress_interactive_oauth(), pytest.raises(OAuthNonInteractiveError):
+        asyncio.run(_attempt(provider1))
+
+    assert refresh_posts == ["rt-dead"]
+    assert provider1.context.current_tokens is None
+
+    fresh_storage = HermesTokenStorage(server_name, hermes_home=hermes_home.path, server_url=server_url)
+    disk_raw = json.loads(fresh_storage._tokens_path().read_text(encoding="utf-8"))
+    assert "refresh_token" not in disk_raw
+    assert "hermes_issuer" not in disk_raw
+    disk_tokens = asyncio.run(fresh_storage.get_tokens())
+    assert disk_tokens is not None and disk_tokens.access_token == "at-expired"
+    assert disk_tokens.refresh_token is None
+
+    # A subsequent provider reload/restart must not re-POST the dead refresh_token.
+    provider2 = _build_test_oauth_provider(hermes_home, server_name, server_url)
+    with suppress_interactive_oauth(), pytest.raises(OAuthNonInteractiveError):
+        asyncio.run(_attempt(provider2))
+    assert refresh_posts == ["rt-dead"]
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 503, 429])
+def test_refresh_transient_errors_preserve_disk_refresh_token(hermes_home, status_code: int) -> None:
+    from tools.mcp.auth import OAuthNonInteractiveError, suppress_interactive_oauth
+
+    server_name = f"transient_rt_{status_code}"
+    server_url = "https://mcp.example/mcp"
+    _seed_expired_oauth_grant(hermes_home, server_name, server_url=server_url, refresh_token="rt-keep")
+    http = sdk_httpx()
+    assert http is not None
+    refresh_posts: list[str] = []
+
+    def _handle(request):
+        if str(request.url) == "https://as.example/token":
+            body = parse_qs(request.content.decode("utf-8"))
+            if body.get("grant_type") == ["refresh_token"]:
+                refresh_posts.append(body.get("refresh_token", [""])[0])
+                return http.Response(status_code, json={"error": "temporarily_unavailable"})
+        return http.Response(401)
+
+    provider = _build_test_oauth_provider(hermes_home, server_name, server_url)
+    with suppress_interactive_oauth(), pytest.raises(OAuthNonInteractiveError):
+        async def _attempt() -> None:
+            async with http.AsyncClient(transport=http.MockTransport(_handle), auth=provider) as client:
+                await client.get(server_url)
+
+        asyncio.run(_attempt())
+
+    assert refresh_posts == ["rt-keep"]
+    assert provider.context.current_tokens is None
+
+    fresh_storage = HermesTokenStorage(server_name, hermes_home=hermes_home.path, server_url=server_url)
+    disk_tokens = asyncio.run(fresh_storage.get_tokens())
+    assert disk_tokens is not None and disk_tokens.refresh_token == "rt-keep"
+    assert fresh_storage.loaded_issuer == "https://as.example"
+
+
+@pytest.mark.parametrize("status_code", [400, 401])
+def test_refresh_400_401_preserves_peer_rotated_refresh_token_and_handles_custom_storage(
+    hermes_home, status_code: int
+) -> None:
+    from mcp.shared.auth import OAuthClientMetadata
+    from tools.mcp.auth import suppress_interactive_oauth
+    from tools.mcp.auth.coordinator import HermesMCPOAuthProvider
+
+    server_name = f"peer_rt_{status_code}"
+    server_url = "https://mcp.example/mcp"
+    _seed_expired_oauth_grant(hermes_home, server_name, server_url=server_url, refresh_token="rt-stale")
+    http = sdk_httpx()
+    assert http is not None
+
+    async def _handle(request):
+        if str(request.url) == "https://as.example/token":
+            # Simulate a peer (e.g. interactive `hermes mcp login`) rotating tokens on disk
+            # before our stale refresh POST is rejected with 400/401.
+            peer_storage = HermesTokenStorage(server_name, hermes_home=hermes_home.path, server_url=server_url)
+            peer_storage.bind_issuer("https://as.example")
+            await peer_storage.set_tokens(
+                OAuthToken(
+                    access_token="at-peer-live",
+                    token_type="Bearer",
+                    expires_in=3600,
+                    refresh_token="rt-peer-live",
+                )
+            )
+            return http.Response(status_code, json={"error": "invalid_grant"})
+        if request.headers.get("authorization") == "Bearer at-peer-live":
+            return http.Response(200, json={"ok": True})
+        return http.Response(401)
+
+    provider = _build_test_oauth_provider(hermes_home, server_name, server_url)
+    with suppress_interactive_oauth():
+        async def _run_peer_recovery() -> int:
+            async with http.AsyncClient(transport=http.MockTransport(_handle), auth=provider) as client:
+                resp = await client.get(server_url)
+                return resp.status_code
+
+        assert asyncio.run(_run_peer_recovery()) == 200
+
+    assert provider.context.current_tokens is not None
+    assert provider.context.current_tokens.refresh_token == "rt-peer-live"
+    fresh_storage = HermesTokenStorage(server_name, hermes_home=hermes_home.path, server_url=server_url)
+    disk_tokens = asyncio.run(fresh_storage.get_tokens())
+    assert disk_tokens is not None and disk_tokens.refresh_token == "rt-peer-live"
+
+    # Non-HermesTokenStorage custom storage without strip_refresh_token must not raise AttributeError.
+    class _MinimalStorage:
+        def __init__(self) -> None:
+            self.tokens: OAuthToken | None = OAuthToken(
+                access_token="at-1",
+                token_type="Bearer",
+                expires_in=0,
+                refresh_token="rt-1",
+            )
+
+        async def get_tokens(self) -> OAuthToken | None:
+            return self.tokens
+
+        async def set_tokens(self, tokens: OAuthToken) -> None:
+            self.tokens = tokens
+
+        async def get_client_info(self) -> OAuthClientInformationFull | None:
+            return None
+
+        async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+            return None
+
+    custom_storage = _MinimalStorage()
+    assert not hasattr(custom_storage, "strip_refresh_token")
+    custom_provider = HermesMCPOAuthProvider(
+        server_name="custom_store",
+        server_url=server_url,
+        storage=custom_storage,
+        client_metadata=OAuthClientMetadata(redirect_uris=["http://127.0.0.1:8420/callback"]),
+        redirect_handler=lambda _u: asyncio.sleep(0),
+        callback_handler=lambda: asyncio.sleep(0),
+    )
+    custom_provider.context.current_tokens = OAuthToken(
+        access_token="at-1",
+        token_type="Bearer",
+        expires_in=0,
+        refresh_token="rt-1",
+    )
+    assert (
+        asyncio.run(
+            custom_provider._handle_refresh_response(
+                http.Response(status_code, json={"error": "invalid_grant"})
+            )
+        )
+        is False
+    )
+    assert custom_provider.context.current_tokens is None

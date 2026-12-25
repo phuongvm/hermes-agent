@@ -1072,6 +1072,8 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                     "Recovered a peer-rotated refresh token instead of clearing the session"
                 )
                 return True
+            if response.status_code in (400, 401) and hasattr(self.context.storage, "strip_refresh_token"):
+                self.context.storage.strip_refresh_token()
             self.context.clear_tokens()
             return False
         from httpx import HTTPError
