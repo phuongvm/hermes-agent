@@ -437,3 +437,102 @@ class TestPrincipalAbandonmentAndCompactionMigrate:
             principal_lookup=lambda _s: (_ for _ in ()).throw(RuntimeError("sqlite failure")),
         )
         assert mgr_safe.state is None
+
+    def test_completed_mission_passes_authoritative_mission_ledger_note_to_judge_goal(
+        self,
+        isolated_hermes_home: Path,
+    ) -> None:
+        sid = "local-auto-complete-done"
+        _ensure_session_and_append_user(sid, "Run 2-phase bridge task and report final result")
+        record_open_bridge_correlation(
+            sid,
+            "corr-ac-1",
+            hermes_home=isolated_hermes_home,
+            scope_tier="OPERATIONAL_TASK",
+            mission_phase_index=1,
+            mission_phases_total=2,
+            mission_phase_label="Phase 1 check",
+        )
+        mgr = GoalManager(session_id=sid)
+        assert mgr.state is not None
+        assert getattr(mgr.state, "mission_auto_armed", False) is True
+        assert mgr.auto_armed_mission_on_load is True
+
+        # Complete both phases cleanly
+        resolve_bridge_correlation(sid, "corr-ac-1", hermes_home=isolated_hermes_home)
+        bm.record_reply(
+            sid,
+            "corr-ac-1",
+            idempotency_key="idem-ac-1",
+            body="Task Outcome: COMPLETE\n\nFormal Eligibility / Verdict: APPROVED",
+            hermes_home=isolated_hermes_home,
+        )
+        bm.confirm_reply(sid, "corr-ac-1", idempotency_key="idem-ac-1", hermes_home=isolated_hermes_home)
+        record_open_bridge_correlation(
+            sid,
+            "corr-ac-2",
+            hermes_home=isolated_hermes_home,
+            scope_tier="OPERATIONAL_TASK",
+            mission_phase_index=2,
+            mission_phases_total=2,
+            mission_phase_label="Phase 2 verdict",
+        )
+        resolve_bridge_correlation(sid, "corr-ac-2", hermes_home=isolated_hermes_home)
+        bm.reconcile(sid, principal_lookup=None, hermes_home=isolated_hermes_home)
+        bm.record_reply(
+            sid,
+            "corr-ac-2",
+            idempotency_key="idem-ac-2",
+            body="Task Outcome: COMPLETE\n\nFormal Eligibility / Verdict: APPROVED",
+            hermes_home=isolated_hermes_home,
+        )
+        mv_done = bm.confirm_reply(sid, "corr-ac-2", idempotency_key="idem-ac-2", hermes_home=isolated_hermes_home)
+        assert mv_done is not None and mv_done.is_complete() is True
+
+        captured_notes: list[str | None] = []
+
+        def _fake_judge(*args: Any, **kwargs: Any):
+            captured_notes.append(kwargs.get("mission_status_note"))
+            return ("done", "all phases verified closed", False, None, False)
+
+        mgr2 = GoalManager(session_id=sid)
+        with patch("hermes_cli.goals.manager.judge_goal", side_effect=_fake_judge):
+            decision = mgr2.evaluate_after_turn("Both phases complete.", turn_had_tool_calls=False)
+        assert decision["status"] == "done"
+        assert decision["should_continue"] is False
+        assert mgr2.state is not None and mgr2.state.status == "done"
+        assert len(captured_notes) == 1
+        note = captured_notes[0] or ""
+        assert mv_done.mission_id in note
+        assert "status=complete" in note
+        assert "1:Phase 1 check=CLOSED" in note
+        assert "2:Phase 2 verdict=CLOSED" in note
+
+        # Also verify judge_goal renders the authoritative ledger block into the auxiliary LLM user prompt
+        captured_llm: dict[str, Any] = {}
+
+        class _FakeMsg:
+            content = '{"verdict": "done", "reason": "all phases verified closed"}'
+
+        class _FakeChoice:
+            message = _FakeMsg()
+
+        class _FakeResp:
+            choices = [_FakeChoice()]
+
+        def _fake_call_llm(**kwargs: Any):
+            captured_llm.update(kwargs)
+            return _FakeResp()
+
+        with patch("agent.auxiliary_client.call_llm", side_effect=_fake_call_llm):
+            verdict, _reason, _pf, _wd, _tf = goals_manager.judge_goal(
+                mgr2.state.goal,
+                "Both phases complete.",
+                subgoals=mgr2.state.subgoals or None,
+                progress_state=mgr2.state,
+                mission_status_note=note,
+            )
+        assert verdict == "done"
+        sent_messages = captured_llm.get("messages") or []
+        user_msg = next((m["content"] for m in sent_messages if m["role"] == "user"), "")
+        assert f"Authoritative bridge mission ledger:\n{note}\n\nCurrent time:" in user_msg
