@@ -295,6 +295,58 @@ class TestMissionHandoffRenderingAndReplay:
             close_stores_under(tmp_path)
 
     @pytest.mark.asyncio
+    async def test_multiline_human_principal_phase2_command_omits_conflicting_commander_objective(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        app, _adapter, authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        profile_dir = Path(authority.persistence.scope.profile_dir)
+
+        try:
+            multiline_prompt = "Line 1 of human prompt\nLine 2 with 'quotes' and details"
+            _append_user_message(authority, desktop_sid, multiline_prompt)
+            record_open_bridge_correlation(
+                desktop_sid,
+                "corr-multiline-p1",
+                hermes_home=profile_dir,
+                target_node="agent4070",
+                target_session="af6ff0ac-1d63-460a-b633-228ca68bb5a4",
+                summary="Phase 1",
+                commander_objective="Short summary paraphrase",
+                scope_tier="OPERATIONAL_TASK",
+                mission_phase_index=1,
+                mission_phases_total=2,
+            )
+            p1_reply = _valid_envelope(
+                idempotency_key="idem-multiline-p1",
+                correlation_id="corr-multiline-p1",
+                intent="REPLY",
+                hop_count=2,
+                summary="Phase 1 complete",
+                body="Task Outcome: COMPLETE\n\nVerdict: APPROVED",
+            )
+            async with TestClient(TestServer(app)) as client:
+                r1 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=p1_reply,
+                    headers=_auth_headers(),
+                )
+                assert r1.status == 202
+                rows = list_session_admissions(_db(authority), session_id=desktop_sid, pending_only=False)
+                rendered = rows[0]["payload"]["text"]
+                directive_line = next(
+                    line for line in rendered.splitlines() if line.startswith("Directive:")
+                )
+                assert "--phases-total 2 --phase-index 2" in directive_line
+                assert "--commander-objective" not in directive_line
+                assert f"Original-Commander-Objective: {multiline_prompt}" in rendered
+        finally:
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
     async def test_exhausted_budget_and_unconfirmed_submit_failure_and_store_degradation(
         self,
         tmp_path: Path,
