@@ -15,6 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.context_engine.contract import ContextEngine
 from agent.image_token_cost import calibrate_from_usage
 from agent.moa_accounting import has_moa_accounting, has_token_usage, positive_finite_usd
 from agent.stream_diag import api_timing_field
@@ -355,11 +356,20 @@ def _compressor_getattr(compressor: Any, attr: str, default: Any = None) -> Any:
         return default
 
 
-def _update_compressor_from_response(compressor: Any, usage: dict[str, Any]) -> None:
+def feed_compressor_usage(compressor: Any, usage: dict[str, Any]) -> None:
+    """Clear the host's pending verdict only after the engine accepts the usage."""
     try:
         compressor.update_from_response(usage)
+        compressor.awaiting_real_usage_after_compression = False
     except (LookupError, PluginHostUnavailable) as exc:
         logger.warning("Context engine update_from_response skipped after plugin reload/unavailable: %s", exc)
+
+
+def discard_pending_compaction_verdict(compressor: Any) -> None:
+    """The compacted thread or session was replaced (retired Codex thread, prompt/provider change, session
+    reset): drop the pending compaction verdict with it, on every ``ContextEngine``."""
+    if isinstance(compressor, ContextEngine):
+        compressor.discard_pending_compaction_verdict()
 
 
 def unlatch_compressor_on_usage_less_response(compressor: Any, *, accepted: bool = True) -> None:
@@ -370,8 +380,8 @@ def unlatch_compressor_on_usage_less_response(compressor: Any, *, accepted: bool
     if _compressor_getattr(compressor, "awaiting_real_usage_after_compression", False):
         # No usage -> cannot adjudicate the prior compaction; consume the
         # pending verdict so later readings aren't charged to it and
-        # preflight deferral isn't latched indefinitely.
-        _update_compressor_from_response(compressor, {})
+        # preflight deferral isn't latched indefinitely. The engine expects all three counts.
+        feed_compressor_usage(compressor, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
     _note_usage_less = _compressor_getattr(compressor, "note_usage_less_response", None)
     if callable(_note_usage_less):
         try:
@@ -539,7 +549,7 @@ def record_response_usage(
         _completed_compaction_pending = bool(
             _compressor_getattr(compressor, "_verify_compaction_cleared_threshold", False)
         )
-        _update_compressor_from_response(compressor, usage_dict)
+        feed_compressor_usage(compressor, usage_dict)
         # Usage-anchored accounting: snapshot exact provider usage against the durable
         # transcript (main-loop ONLY; MoA uses pre-fold aggregator usage). The display meter
         # anchors on the turn's FIRST response: later same-turn responses inflate

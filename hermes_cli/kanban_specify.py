@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
-from agent.compression_marker import elide_middle
+from agent.compaction.compression_marker import elide_middle
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.kanban_triage_guard import guard_triage_task_on_active_board

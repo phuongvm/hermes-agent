@@ -235,6 +235,12 @@ def _start(
         children[0][2]._delegate_continue_history = history
         if record is not None and record.get("state") == "resumable":
             children[0][2]._delegate_intent_handoff = spec.get("_intent_handoff")
+        # Only unfinished runs still owe the original output contract.
+        owed = spec if record is None else record
+        if isinstance(owed.get("output_schema"), dict) and not (
+                owed.get("outcome") == "completed" and owed.get("resume_mode") is None):
+            children[0][2]._delegate_output_schema = owed["output_schema"]
+            children[0][2]._delegate_resume["output_schema"] = owed["output_schema"]
         children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
         children[0][2]._delegate_continue_workspace = workspace
         if record is not None:  # a run that fails before it records itself hands the claim back
