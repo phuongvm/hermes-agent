@@ -47,7 +47,7 @@ def _clean_error_text(error: Any, max_chars: int = 200) -> str:
     return line[: max_chars - 3] + "..." if len(line) > max_chars else line
 
 
-TYPED_ROOT_CAUSE_REASONS = frozenset({"tier_floor_violation", "invalid_params"})
+TYPED_ROOT_CAUSE_REASONS = frozenset({"invalid_params"})
 
 
 def _extract_root_cause_text(error: Any, max_chars: int = 200) -> str:
@@ -61,8 +61,8 @@ def _extract_root_cause_text(error: Any, max_chars: int = 200) -> str:
 
 def describe_subagent_failure(failure_reason: Any, error: Any, max_chars: int = 200) -> str:
     """Plain-language reason for a failed child: the classified ``failure_reason`` gloss when there is one,
-    else the child's own error text reduced to one clean line. Typed policy/parameter reasons
-    (``tier_floor_violation``, ``invalid_params``) retain both their typed code and root-cause summary."""
+    else the child's own error text reduced to one clean line. Typed parameter reasons
+    (``invalid_params``) retain both their typed code and root-cause summary."""
     reason_code = str(failure_reason or "").strip()
     if reason_code in TYPED_ROOT_CAUSE_REASONS:
         detail = _extract_root_cause_text(error, max_chars)

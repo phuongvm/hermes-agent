@@ -1897,9 +1897,6 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
     """True when the entry is already unavailable, malformed, locally unusable, or loops the failed backend."""
     if fb_key in unavailable or not fb_provider or not fb_model:
         return True
-    from agent.tier_floor_policy import tier_floor_blocks_fallback
-    if tier_floor_blocks_fallback(agent, fb_provider, fb_model):
-        return True
     from agent.fallback_cooldown import _is_entitlement_rejected
     if _is_entitlement_rejected(agent, fb_provider, fb_model):
         logger.info("Fallback skip: %s/%s was rejected as unentitled for this account", fb_provider, fb_model)
@@ -2907,8 +2904,6 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _chat_stream_created(self, raw_stream: Any) -> None:
         response = self._attempt_stream_response = getattr(raw_stream, "response", None)
-        from agent.tier_floor_policy import Tier1StreamGuard
-        self._tier_stream_guard = Tier1StreamGuard(self.agent, response)
         self.agent._capture_rate_limits(response)
         self.agent._capture_credits(response)
         self.agent._capture_nous_model_switch(response)
@@ -2937,7 +2932,6 @@ class _StreamingCall(StreamingWaitMonitor):
             abort(self._attempt_request_client, reason="cancelled_attempt_late_connect")
 
     def _accept_chat_chunk(self, stream_attempt_id: int, chunk: Any) -> bool:
-        self._tier_stream_guard.accept(chunk)
         with contextlib.suppress(Exception):
             choices = getattr(chunk, "choices", None)
             choice = choices[0] if choices else None

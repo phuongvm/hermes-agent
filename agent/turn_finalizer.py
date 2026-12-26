@@ -56,15 +56,11 @@ def unwrap_error_detail_line(text: str) -> str:
 def classify_typed_root_cause(
     candidate: Any, *, agent: Any = None,
 ) -> Optional[tuple[str, str, bool]]:
-    """Return ``(failure_reason, root_cause_summary, retryable)`` for typed policy/parameter
-    errors (``tier_floor_violation``, ``invalid_params``) that generic retry exhaustion or
-    broad status codes must never collapse into ``server_error`` / "No reply"."""
+    """Return ``(failure_reason, root_cause_summary, retryable)`` for typed parameter
+    errors (``invalid_params``) that generic retry exhaustion or broad status codes must
+    never collapse into ``server_error`` / "No reply"."""
     if candidate is None:
         return None
-    from agent.tier_floor_policy import TierFloorViolationError
-
-    if isinstance(candidate, TierFloorViolationError):
-        return ("tier_floor_violation", str(candidate).strip(), True)
 
     if isinstance(candidate, BaseException):
         code = getattr(candidate, "code", None) or getattr(candidate, "reason", None)
@@ -99,11 +95,6 @@ def classify_typed_root_cause(
         return None
     detail = unwrap_error_detail_line(text)
     lower = detail.lower()
-    if (
-        "tier_1_frontier_reasoning floor violated" in lower
-        or "tier 1 floor wait budget exhausted" in lower
-    ):
-        return ("tier_floor_violation", detail, True)
     if lower == "invalid_params" or lower.startswith("invalid_params:"):
         return ("invalid_params", detail, False)
     return None

@@ -252,8 +252,8 @@ def test_named_provider_pool_preserves_requested_provider(tmp_path, monkeypatch)
     Regression: gateway/session_worker_construct.route_runtime calls _resolve_named_custom_runtime
     directly without resolve_runtime_provider stamping requested_provider. When a custom provider
     entry resolves from auth.json's credential_pool (e.g. custom:ai-router), omitting
-    requested_provider leaves AIAgent.requested_provider == 'custom', breaking _is_router_route()
-    in agent.tier_floor_policy on bare cx/* SSE chunk models like 'gpt-6.2-astra'.
+    requested_provider leaves AIAgent.requested_provider == 'custom' instead of the configured
+    named provider key.
     """
     _write_keyed_provider_home(tmp_path, monkeypatch)
 

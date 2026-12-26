@@ -28,10 +28,12 @@ def test_timeout_line_names_outcome_and_the_timeout_setting_without_duplicating_
     assert "API call" not in line
 
 
-def test_tier_floor_violation_and_invalid_params_preserve_typed_reason_and_exact_summary():
+def test_invalid_params_preserves_typed_reason_and_exact_summary():
     from types import SimpleNamespace
-    from agent.tier_floor_policy import TierFloorViolationError
     from agent.subagents.child_run import _SchemaOutcome, _build_result_entry
+    from agent.subagents.progress import TYPED_ROOT_CAUSE_REASONS
+
+    assert TYPED_ROOT_CAUSE_REASONS == frozenset({"invalid_params"})
 
     child = SimpleNamespace(
         model="cb-agent-reviewer",
@@ -41,10 +43,9 @@ def test_tier_floor_violation_and_invalid_params_preserve_typed_reason_and_exact
         session_cost_status="known",
         _delegate_role="leaf",
     )
-    tier_err = TierFloorViolationError(
-        model_id="gpt-5.6-sol", profile_model="cb-agent-reviewer", reason="body model rejected"
-    )
-    child._last_api_error = tier_err
+    bad_params_err = RuntimeError("invalid_params: unknown field 'foo'")
+    bad_params_err.code = "invalid_params"
+    child._last_api_error = bad_params_err
     masked_result = {
         "final_response": "⚠️ No reply: the model provider didn't answer after all retries.",
         "error": "⚠️ No reply: the model provider didn't answer after all retries.",
@@ -56,8 +57,8 @@ def test_tier_floor_violation_and_invalid_params_preserve_typed_reason_and_exact
     }
     entry = _build_result_entry(child, masked_result, 0, 15.0, _SchemaOutcome(None, None, [], 0))
     assert entry["status"] == "failed"
-    assert entry["failure_reason"] == "tier_floor_violation"
-    assert "gpt-5.6-sol" in entry["error"]
+    assert entry["failure_reason"] == "invalid_params"
+    assert "unknown field 'foo'" in entry["error"]
     assert "didn't answer after all retries" not in entry["error"]
 
     line = format_subagent_failure_line(
@@ -67,8 +68,8 @@ def test_tier_floor_violation_and_invalid_params_preserve_typed_reason_and_exact
         duration_seconds=15,
         failure_reason=entry["failure_reason"],
     )
-    assert "tier_floor_violation" in line
-    assert "gpt-5.6-sol" in line
+    assert "invalid_params" in line
+    assert "unknown field 'foo'" in line
     assert "internal error" not in line
     assert "didn't answer after all retries" not in line
 

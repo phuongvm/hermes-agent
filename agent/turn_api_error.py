@@ -246,56 +246,6 @@ def handle_api_error(
     return _verdict(_ue.action, _ue.result)
 
 
-def tier_floor_wait_override(agent: Any, api_error: Any, *, status_code: Any) -> Optional[int]:
-    """Slice 4 / Module D4: when a tier-pinned profile (``cb-agent-*``) hits a ``TierFloorViolationError`` or a
-    503 or 429 from its combo, the wait follows ``(15, 30, 60, 120)`` then ``WAIT(120s)`` — a deterministic schedule
-    the generic jittered backoff must not shorten, and never a cheap-tier downgrade. ``None`` = not applicable."""
-    from agent.tier_floor_policy import (
-        TierFloorViolationError, is_tier_pinned_model, tier1_backoff_for_attempt,
-    )
-    pinned = getattr(agent, "_tier_pinned_primary", None)
-    if not is_tier_pinned_model(pinned):
-        pinned = getattr(agent, "model", None)
-    if not is_tier_pinned_model(pinned):
-        return None
-    if not (isinstance(api_error, TierFloorViolationError) or status_code in (503, 429)):
-        return None
-    attempt = int(getattr(agent, "_tier1_violation_attempts", 0) or 0)
-    agent._tier1_violation_attempts = attempt + 1
-    retry_after = None
-    response = getattr(api_error, "response", None)
-    headers = getattr(response, "headers", None)
-    if headers is not None:
-        try:
-            retry_after = headers.get("retry-after") or headers.get("Retry-After")
-        except Exception:
-            retry_after = None
-    wait = tier1_backoff_for_attempt(attempt, retry_after_s=retry_after)
-    prior_cumulative = int(getattr(agent, "_tier1_cumulative_wait_s", 0) or 0)
-    cumulative = min(300, prior_cumulative + wait)
-    agent._tier1_cumulative_wait_s = cumulative
-    logger.warning("TIER_1 floor (%s): %s — waiting %ss (attempt %d, cumulative %ds) instead of downgrading", pinned,
-                   type(api_error).__name__, wait, attempt + 1, cumulative)
-
-    if cumulative >= 300 or wait >= 120:
-        gm = getattr(agent, "goal_manager", None)
-        if gm is not None and callable(getattr(gm, "wait_for_seconds", None)):
-            try:
-                gm.wait_for_seconds(120, reason=f"TIER_1 floor exhausted ({type(api_error).__name__} {status_code})")
-            except Exception as exc:
-                logger.debug("GoalManager wait_for_seconds failed: %s", exc)
-        elif getattr(agent, "session_id", None):
-            try:
-                from hermes_cli.goals import GoalManager
-                gm = GoalManager(agent.session_id)
-                if gm.is_active():
-                    gm.wait_for_seconds(120, reason=f"TIER_1 floor exhausted ({type(api_error).__name__} {status_code})")
-            except Exception as exc:
-                logger.debug("GoalManager transition to WAIT(120s) failed: %s", exc)
-
-    return wait
-
-
 def _is_local_validation_error(api_error: Any) -> bool:
     """ValueError/TypeError are local bugs, except: UnicodeEncodeError (surrogate recovery
     path), json.JSONDecodeError / provider stream-parse ValueErrors (transient provider/network failure, must retry),
@@ -468,12 +418,6 @@ def settle_unrecovered_error(
         logger.info("%sFree-tier cooldown outlasts the attended wait — ending retries after attempt %s",
                     agent.log_prefix, retry_count)
         retry_count = max_retries
-    # Tier-pinned models follow their own (15, 30, 60, 120) schedule up to 300s cumulative wait;
-    # do not exhaust generic retries prematurely while tier-1 backoff is active and budget remains.
-    from agent.tier_floor_policy import is_tier_pinned_model
-    _pinned_model = getattr(agent, "_tier_pinned_primary", None) or getattr(agent, "model", None)
-    if is_tier_pinned_model(_pinned_model) and getattr(agent, "_tier1_cumulative_wait_s", 0) < 300:
-        max_retries = max(max_retries, 5)
 
     if retry_count >= max_retries:
         # Before fallback, rebuild the primary client once per API call block for transient
@@ -521,18 +465,6 @@ def settle_unrecovered_error(
         is_rate_limited=is_rate_limited, is_zai_coding_overload=_is_zai_coding_overload,
         base_url=_base, model=_model,
     )
-    _tier_wait = tier_floor_wait_override(agent, api_error, status_code=status_code)
-    if _tier_wait is None and getattr(agent, "_tier1_cumulative_wait_s", 0) >= 300:
-        _delivered = settle_delivered_partial(agent, messages, current_turn_user_idx)
-        return _verdict("return", {
-            "error": "Tier 1 floor wait budget exhausted (>= 300s); parked in WAIT(120s)",
-            "status": "wait_parked",
-            "delivered": _delivered,
-        })
-    if _tier_wait is not None:
-        wait_time = max(float(wait_time or 0), float(_tier_wait))
-        if wait_time > _tier_wait:
-            agent._tier1_cumulative_wait_s = min(300, int(getattr(agent, "_tier1_cumulative_wait_s", 0) or 0) + int(wait_time - _tier_wait))
     # Same preserve-redirect rule as the invalid-response wait: a steering correction
     # must survive backoff, not die as "Operation interrupted".
     _interrupted = interruptible_backoff_sleep(

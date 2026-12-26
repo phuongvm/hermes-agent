@@ -417,10 +417,14 @@ def test_finalize_turn_starts_the_title_upgrade_the_prologue_held_back():
     assert agent._deferred_title_upgrade is None
 
 
-def test_exhausted_retries_preserves_tier_floor_and_invalid_params_without_breaking_no_reply_copy(monkeypatch):
-    from agent.tier_floor_policy import TierFloorViolationError
+def test_exhausted_retries_preserves_invalid_params_without_breaking_no_reply_copy(monkeypatch):
+    from agent.subagents.progress import TYPED_ROOT_CAUSE_REASONS
+    from agent.turn_finalizer import classify_typed_root_cause
     from agent.turn_iteration_prep import apply_retry_restarts
     from agent.turn_retry_state import TurnRetryState
+
+    assert TYPED_ROOT_CAUSE_REASONS == frozenset({"invalid_params"})
+    assert classify_typed_root_cause("Error code: 503 - upstream combo overloaded") is None
 
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
     no_reply_copy = "⚠️ No reply: the model provider didn't answer after all retries. Send /retry, or switch models with /model."
@@ -434,13 +438,13 @@ def test_exhausted_retries_preserves_tier_floor_and_invalid_params_without_break
         )
         return ag
 
-    # 1. TierFloorViolationError must NOT collapse into server_error / generic No reply.
-    tier_agent = _make_explaining_agent()
-    tier_agent._last_api_error = TierFloorViolationError(
-        model_id="gpt-5.6-sol", profile_model="cb-agent-reviewer", reason="body model rejected"
-    )
+    # 1. invalid_params across apply_retry_restarts -> _finalize must NOT collapse into server_error / generic No reply.
+    restart_params_agent = _make_explaining_agent()
+    restart_bad_params = RuntimeError("invalid_params: unknown field 'foo'")
+    restart_bad_params.code = "invalid_params"
+    restart_params_agent._last_api_error = restart_bad_params
     verdict = apply_retry_restarts(
-        tier_agent,
+        restart_params_agent,
         _retry=TurnRetryState(),
         response=None,
         interrupted=False,
@@ -459,18 +463,20 @@ def test_exhausted_retries_preserves_tier_floor_and_invalid_params_without_break
         _turn_exit_reason="unknown",
     )
     assert verdict.action == "break"
-    assert any("TIER_1_FRONTIER_REASONING" in d and "gpt-5.6-sol" in d for d in tier_agent.diagnostics)
-    assert not any("didn't answer after all retries" in d for d in tier_agent.diagnostics)
+    assert any("invalid_params" in d and "unknown field 'foo'" in d for d in restart_params_agent.diagnostics)
+    assert not any("didn't answer after all retries" in d for d in restart_params_agent.diagnostics)
 
-    tier_result = _finalize(tier_agent, final_response=None, exit_reason=verdict._turn_exit_reason, api_call_count=3)
-    assert tier_result["failed"] is True
-    assert tier_result["failure_reason"] == "tier_floor_violation"
-    assert "gpt-5.6-sol" in tier_result["error"]
-    assert "TIER_1_FRONTIER_REASONING" in tier_result["final_response"]
-    assert "didn't answer after all retries" not in tier_result["error"]
-    assert "didn't answer after all retries" not in tier_result["final_response"]
+    restart_params_result = _finalize(
+        restart_params_agent, final_response=None, exit_reason=verdict._turn_exit_reason, api_call_count=3
+    )
+    assert restart_params_result["failed"] is True
+    assert restart_params_result["failure_reason"] == "invalid_params"
+    assert restart_params_result["failure_retryable"] is False
+    assert "unknown field 'foo'" in restart_params_result["error"]
+    assert "didn't answer after all retries" not in restart_params_result["error"]
+    assert "didn't answer after all retries" not in restart_params_result["final_response"]
 
-    # 2. invalid_params must preserve typed failure_reason='invalid_params' and root cause.
+    # 2. Direct _finalize with invalid_params preserves typed failure_reason='invalid_params' and root cause.
     params_agent = _make_explaining_agent()
     bad_params_exc = RuntimeError("invalid_params: unknown field 'foo'")
     bad_params_exc.code = "invalid_params"
@@ -495,15 +501,16 @@ def test_exhausted_retries_preserves_tier_floor_and_invalid_params_without_break
 
 
 def test_stale_typed_error_state_does_not_flip_completed_or_advisory_turn_to_failed(monkeypatch):
-    from agent.tier_floor_policy import TierFloorViolationError
-
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
+
+    def _make_invalid_params_error():
+        exc = RuntimeError("invalid_params: unknown field 'foo'")
+        exc.code = "invalid_params"
+        return exc
 
     # 1. Stale _last_api_error on a succeeded turn must NOT mark the turn failed.
     ok_agent = _LimitAgent()
-    ok_agent._last_api_error = TierFloorViolationError(
-        model_id="gpt-5.6-sol", profile_model="cb-agent-reviewer", reason="body model rejected"
-    )
+    ok_agent._last_api_error = _make_invalid_params_error()
     ok_result = _finalize(ok_agent, final_response="done", exit_reason="text_response(1)", api_call_count=1)
     assert ok_result["failed"] is False
     assert ok_result["completed"] is True
@@ -514,7 +521,7 @@ def test_stale_typed_error_state_does_not_flip_completed_or_advisory_turn_to_fai
     # 2. Stale _retry_status_buffer on a succeeded turn must NOT mark the turn failed.
     buf_agent = _LimitAgent()
     buf_agent._retry_status_buffer = [
-        ("status", "retry 1/3 failed: TIER_1_FRONTIER_REASONING floor violated by gpt-5.6-sol")
+        ("status", "retry 1/3 failed: invalid_params: unknown field 'foo'")
     ]
     buf_result = _finalize(buf_agent, final_response="done", exit_reason="text_response(1)", api_call_count=1)
     assert buf_result["failed"] is False
@@ -525,9 +532,7 @@ def test_stale_typed_error_state_does_not_flip_completed_or_advisory_turn_to_fai
 
     # 3. Advisory non-failing exit (fails_turn=False) keeps failed=False and its own advisory code.
     adv_agent = _LimitAgent()
-    adv_agent._last_api_error = TierFloorViolationError(
-        model_id="gpt-5.6-sol", profile_model="cb-agent-reviewer", reason="body model rejected"
-    )
+    adv_agent._last_api_error = _make_invalid_params_error()
     adv_result = _finalize(adv_agent, final_response=None, exit_reason="empty_response_exhausted", api_call_count=3)
     assert adv_result["failed"] is False
     assert adv_result["failure_reason"] == "empty_response"
