@@ -60,9 +60,60 @@ export class CloudSignInRequiredError extends BrowserApiError {
 }
 
 const CLOUD_SIGNIN_REQUIRED = 'cloud_signin_required'
+const RELAY_SIGNIN_REQUIRED = 'relay_signin_required'
 /** Set by the serving gateway's relay on ITS OWN refusals only, never on a machine's forwarded
  *  answer (the relay keeps a fixed allow-list of upstream headers; webapp_relay_proxy.RELAY_REFUSAL_HEADER). */
 const RELAY_REFUSAL_HEADER = 'x-hermes-relay-refusal'
+
+/**
+ * The serving gateway refused to mint a relay ticket because the saved remote connection has no
+ * usable OAuth sign-in or readable token envelope (`401` + `X-Hermes-Relay-Refusal: relay_signin_required`).
+ * Never represents local Webapp session expiration.
+ */
+export class RelaySignInRequiredError extends BrowserApiError {
+  readonly needsOauthLogin: boolean
+
+  constructor(
+    readonly connectionId: string,
+    readonly reason = 'not_signed_in',
+    readonly detail = '',
+    body = ''
+  ) {
+    super(401, body)
+    this.name = 'RelaySignInRequiredError'
+    this.needsOauthLogin = reason !== 'missing_credential'
+    this.message =
+      detail ||
+      (this.needsOauthLogin
+        ? 'Sign in to this gateway in Settings → Gateways.'
+        : 'This gateway has no saved credential. Edit it in Settings → Gateways.')
+  }
+}
+
+function relaySignInRefusal(response: Response, text: string): RelaySignInRequiredError | null {
+  if (response.status !== 401 || response.headers.get(RELAY_REFUSAL_HEADER) !== RELAY_SIGNIN_REQUIRED) {
+    return null
+  }
+
+  let parsed: { connection_id?: unknown; detail?: unknown; error?: unknown; reason?: unknown } | null
+
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+
+  if (parsed?.error !== RELAY_SIGNIN_REQUIRED || typeof parsed.connection_id !== 'string') {
+    return null
+  }
+
+  return new RelaySignInRequiredError(
+    parsed.connection_id,
+    String(parsed.reason || 'not_signed_in'),
+    typeof parsed.detail === 'string' ? parsed.detail : '',
+    text
+  )
+}
 
 /** The refusal a `cloud_signin_required` body names, or null for any other body. */
 function refusalFromBody(text: string): CloudSignInRequiredError | null {
@@ -358,6 +409,10 @@ interface BrowserFetchRequest {
 }
 
 function enforceResponseAuth(bootstrap: BrowserBootstrap, response: Response, text: string): void {
+  if (response.headers.get(RELAY_REFUSAL_HEADER)) {
+    return
+  }
+
   if (!bootstrap.authRequired && response.status === 401) {
     throw webappSignInRequired()
   }
@@ -578,13 +633,22 @@ export async function browserApi<T>(
   })
 
   if (!response.ok) {
+    const relaySignIn = relaySignInRefusal(response, text)
+
+    if (relaySignIn) {
+      throw relaySignIn
+    }
+
     if (response.status === 409 && response.headers.get(RELAY_REFUSAL_HEADER) === 'transfer_target_changed') {
       throw new TransferTargetChanged()
     }
     const refusal = cloudSignInRefusal(response, text, !request.passive)
 
     if (refusal) {
-      parkedSignIns.set(bootstrap.basePath, refusal)
+      const parkPath = bootstrap.basePath.includes('/api/relay/')
+        ? bootstrap.basePath
+        : `${bootstrap.basePath}/api/relay/${encodeURIComponent(refusal.connectionId)}`
+      parkedSignIns.set(parkPath, refusal)
 
       throw refusal
     }

@@ -68,6 +68,7 @@ __all__ = [
     "dial_snapshot",
     "drop_tokens",
     "find_connection",
+    "find_raw_connection",
     "local_machine_display_name",
     "mutate_registry",
     "public_registry",
@@ -155,15 +156,56 @@ def _replace(path: Path, doc: dict, corrupt: bool, still_ours: Callable[[], bool
     atomic_json_write(path, doc, mode=0o600)
 
 
-def read_registry(path: Optional[Path] = None) -> dict:
+def _policy_context(path: Path, app_state: Any = None):
+    from hermes_cli import gateway_connections_policy as policy
+
+    root = path.parent
+    self_urls = policy.own_self_urls(app_state, root=root)
+    tenant_policy = policy.resolve_host_tenant_policy(app_state, root=root, self_urls=self_urls)
+    return policy, self_urls, tenant_policy
+
+
+def read_registry(path: Optional[Path] = None, *, heal_persist: bool = False, app_state: Any = None) -> dict:
     """The normalized registry, secrets included (server-internal), plus ``revision``."""
-    doc, _corrupt = _read_doc(path or store_path())
-    return {**normalize_registry(doc), "revision": _revision(doc)}
+    target_path = path or store_path()
+    doc, _corrupt = _read_doc(target_path)
+    normalized = normalize_registry(doc)
+    policy, self_urls, tenant_policy = _policy_context(target_path, app_state)
+    healed = policy.heal_registry(normalized, self_urls=self_urls, tenant_policy=tenant_policy, quarantine=True)
+    if heal_persist and doc is not None and healed["connections"] != normalized["connections"]:
+        persisted, _ = _mutate(lambda reg: (reg, None), path=target_path, app_state=app_state)
+        return persisted
+    return {**healed, "revision": _revision(doc)}
 
 
-def find_connection(connection_id: object) -> Optional[dict]:
+def find_connection(connection_id: object, *, app_state: Any = None) -> Optional[dict]:
     """The row *connection_id* names, else None."""
-    return next((c for c in read_registry()["connections"] if c["id"] == connection_id), None)
+    return next((c for c in read_registry(app_state=app_state)["connections"] if c["id"] == connection_id), None)
+
+
+def find_raw_connection(connection_id: object, path: Optional[Path] = None) -> Optional[dict]:
+    """Look up *connection_id* in raw on-disk connections or policy-quarantined entries so dial
+    readiness can distinguish ``409 relay_self_loop`` / ``403 relay_tenant_denied`` from ``404``."""
+    from hermes_cli.gateway_connections_policy import (
+        CROSS_TENANT_QUARANTINE_REASON,
+        SELF_RELAY_QUARANTINE_REASON,
+    )
+
+    target_path = path or store_path()
+    doc, _corrupt = _read_doc(target_path)
+    normalized = normalize_registry(doc)
+    found = next((c for c in normalized["connections"] if c["id"] == connection_id), None)
+    if found is not None:
+        return found
+    for item in normalized.get("quarantined") or ():
+        if (
+            isinstance(item, dict)
+            and item.get("reason") in (SELF_RELAY_QUARANTINE_REASON, CROSS_TENANT_QUARANTINE_REASON)
+            and isinstance(item.get("entry"), dict)
+            and item["entry"].get("id") == connection_id
+        ):
+            return item["entry"]
+    return None
 
 
 def _machine_source(entry: dict) -> Optional[dict]:
@@ -179,15 +221,29 @@ def _signed_in_ids_gone(before: dict, after: dict) -> list[str]:
             if c["id"] not in now or any(c.get(k) != now[c["id"]].get(k) for k in ("url", "authMode"))]
 
 
-def _mutate(change: Callable[[dict], Any], path: Optional[Path] = None) -> tuple[dict, Any]:
+def _mutate(
+    change: Callable[[dict], Any],
+    path: Optional[Path] = None,
+    *,
+    app_state: Any = None,
+) -> tuple[dict, Any]:
     """Apply *change* to the fresh registry under the lock and land the result; *change* returns
     ``(registry, extra)``. An unchanged registry writes nothing."""
     path = path or store_path()
+    policy, self_urls, tenant_policy = _policy_context(path, app_state)
     with _locked(path) as still_ours:
         doc, corrupt = _read_doc(path)
         current = normalize_registry(doc)
-        updated, extra = change(current)
-        updated = normalize_registry(updated)
+        healed_current = policy.heal_registry(
+            current, self_urls=self_urls, tenant_policy=tenant_policy, quarantine=True
+        )
+        updated, extra = change(healed_current)
+        updated = policy.heal_registry(
+            normalize_registry(updated),
+            self_urls=self_urls,
+            tenant_policy=tenant_policy,
+            quarantine=True,
+        )
         revision = _revision(doc)
         gone: list[str] = []
         detached = {}
@@ -290,13 +346,15 @@ def _server_fields(entry: dict, existing: Optional[dict]) -> dict:
     return {**{k: v for k, v in entry.items() if k not in SERVER_FIELDS}, **kept}
 
 
-def save_connection(payload: dict) -> tuple[dict, dict]:
+def save_connection(payload: dict, *, app_state: Any = None) -> tuple[dict, dict]:
     """Create or edit one connection: Electron ``saveRegistryConnection``. Returns
     ``(public connection, registry)``. Raises :class:`DuplicateConnection` on a label, URL or SSH
     target collision and :class:`ConnectionStoreError` on any other invalid payload."""
     if not isinstance(payload, dict):
         raise ConnectionStoreError("A connection save needs a JSON object.")
     payload = {k: v for k, v in payload.items() if k not in SERVER_FIELDS}
+    target_path = store_path()
+    policy, self_urls, tenant_policy = _policy_context(target_path, app_state)
 
     def change(registry: dict):
         existing = next((c for c in registry["connections"] if payload.get("id") and c["id"] == payload["id"]), None)
@@ -309,13 +367,22 @@ def save_connection(payload: dict) -> tuple[dict, dict]:
         if isinstance(payload.get("headers"), dict):
             data["headers"] = _incoming_headers(payload["headers"], (existing or {}).get("headers"))
         entry = normalize_connection_input(merge_connection_input(data, existing), registry)
+        if entry["kind"] in ("remote", "cloud"):
+            if policy.is_self_relay_url(entry["url"], self_urls):
+                raise ConnectionStoreError(
+                    "This URL points to this Hermes instance itself; use the Local connection instead."
+                )
+            if tenant_policy.enforced and not policy.is_remote_url_allowed(entry["url"], tenant_policy):
+                raise ConnectionStoreError(
+                    f'Gateway URL "{entry["url"]}" is not permitted by this host\'s tenant policy ({tenant_policy.tenant}).'
+                )
         if (entry["kind"] == "remote" and entry.get("authMode") != "oauth" and not _plain(entry.get("token"))
                 and not _kept_envelope(entry.get("token"), existing)):
             raise ConnectionStoreError("Remote gateway session token is required.")
         entry = _server_fields(entry, existing)
         return upsert_connection(registry, entry), entry
 
-    registry, entry = _mutate(change)
+    registry, entry = _mutate(change, path=target_path, app_state=app_state)
     return _public_connection(entry), registry
 
 

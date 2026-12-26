@@ -266,7 +266,7 @@ export function createBrowserSavedConnections({
 
     const minted = await browserApi<null | { ticket?: string }>(bootstrap, {
       method: 'POST',
-      path: '/api/webapp/socket-ticket?socket=relay'
+      path: `/api/webapp/socket-ticket?socket=relay&connection_id=${encodeURIComponent(connectionId)}`
     })
 
     const ticket = String(minted?.ticket || '').trim()

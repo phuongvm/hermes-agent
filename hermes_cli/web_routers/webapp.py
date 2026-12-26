@@ -302,6 +302,18 @@ def _check_socket_surface(request: Request, socket: str) -> bool:
     return checks_profile
 
 
+def _validate_relay_connection_id(connection_id: str | None) -> str:
+    trimmed_conn = (connection_id or "").strip()
+    if (
+        not trimmed_conn
+        or trimmed_conn == "local"
+        or len(trimmed_conn) > 128
+        or any(c in "/\\?#" for c in trimmed_conn)
+    ):
+        raise HTTPException(400, "Invalid connection id")
+    return trimmed_conn
+
+
 def _ticket_scope(socket: str, checks_profile: bool, profile: str | None, plugin: str | None,
                   connection_id: str | None) -> dict:
     """What one *socket* ticket is bound to (``mint_socket_ticket``'s scope keywords), validated:
@@ -322,7 +334,7 @@ def _ticket_scope(socket: str, checks_profile: bool, profile: str | None, plugin
     validated_connection: str | None = None
     if checks_profile:
         if connection_id is not None:
-            raise HTTPException(400, "Connection scope is only valid for relayed plugin tickets")
+            raise HTTPException(400, "Connection scope is only valid for relay tickets")
         if socket == PLUGIN_SOCKET:
             if profile is not None and not _is_current_profile(profile):
                 _name, home = _cron_profile_home(profile)
@@ -336,10 +348,7 @@ def _ticket_scope(socket: str, checks_profile: bool, profile: str | None, plugin
     elif socket == RELAY_SOCKET and validated_plugin is not None:
         from hermes_cli.profiles import normalize_profile_name, validate_profile_name
 
-        trimmed_conn = (connection_id or "").strip()
-        if not trimmed_conn or trimmed_conn == "local" or len(trimmed_conn) > 128 or any(c in "/\\?#" for c in trimmed_conn):
-            raise HTTPException(400, "Invalid connection id")
-        validated_connection = trimmed_conn
+        validated_connection = _validate_relay_connection_id(connection_id)
         raw_profile = (profile or "").strip()
         if raw_profile:
             normalized_profile = normalize_profile_name(raw_profile)
@@ -350,10 +359,90 @@ def _ticket_scope(socket: str, checks_profile: bool, profile: str | None, plugin
             remote_profile = normalized_profile
         else:
             remote_profile = ""
+    elif socket == RELAY_SOCKET:
+        if connection_id is not None:
+            validated_connection = _validate_relay_connection_id(connection_id)
     elif connection_id is not None:
-        raise HTTPException(400, "Connection scope is only valid for relayed plugin tickets")
+        raise HTTPException(400, "Connection scope is only valid for relay tickets")
     return {"profile_home": profile_home, "plugin": validated_plugin, "remote_profile": remote_profile,
             "connection_id": validated_connection}
+
+
+def _relay_ticket_refusal(
+    connection_id: str, error: str, reason: str, detail: str, status: int
+) -> JSONResponse:
+    from hermes_cli.web_routers.webapp_relay_proxy import RELAY_REFUSAL_HEADER
+
+    return JSONResponse(
+        {
+            "error": error,
+            "connection_id": connection_id,
+            "reason": reason,
+            "detail": detail,
+        },
+        status_code=status,
+        headers={"Cache-Control": "no-store", RELAY_REFUSAL_HEADER: error},
+    )
+
+
+async def _check_relay_ticket_readiness(
+    request: Request, connection_id: str
+) -> JSONResponse | None:
+    from hermes_cli import gateway_connections as store
+    from hermes_cli import webapp_relay_target as reach
+    from hermes_cli.cloud_agents.passes import actor_of
+    from hermes_cli.web_routers.webapp_relay_proxy import _SIGN_IN_DETAIL, _reconnect_detail
+
+    actor = actor_of(getattr(request.state, "session", None))
+    try:
+        await reach.check_dial_readiness(
+            connection_id, app_state=request.app.state, actor_token=actor
+        )
+    except store.NoSuchConnection as exc:
+        return _relay_ticket_refusal(
+            connection_id, "relay_not_found", "relay_not_found", str(exc), 404
+        )
+    except reach.TenantDeniedError as exc:
+        return _relay_ticket_refusal(
+            connection_id, "relay_tenant_denied", "relay_tenant_denied", str(exc), 403
+        )
+    except reach.SelfRelayError as exc:
+        return _relay_ticket_refusal(
+            connection_id, "relay_self_loop", "relay_self_loop", str(exc), 409
+        )
+    except reach.RelaySignInRequired as exc:
+        return _relay_ticket_refusal(
+            connection_id,
+            "relay_signin_required",
+            exc.reason or "not_signed_in",
+            str(exc),
+            401,
+        )
+    except reach.SignInRequired as exc:
+        return _relay_ticket_refusal(
+            connection_id,
+            "cloud_signin_required",
+            exc.reason or "cloud_signin_required",
+            _SIGN_IN_DETAIL,
+            409,
+        )
+    except reach.Asleep:
+        return _relay_ticket_refusal(
+            connection_id,
+            "machine_asleep",
+            "machine_asleep",
+            "Open this machine to wake it.",
+            409,
+        )
+    except reach.Unreachable as exc:
+        return _relay_ticket_refusal(
+            connection_id,
+            "relay_unreachable",
+            "relay_unreachable",
+            _reconnect_detail(exc),
+            502,
+        )
+    return None
 
 
 @router.post("/api/webapp/socket-ticket")
@@ -381,6 +470,10 @@ async def issue_socket_ticket(request: Request, socket: str = "", profile: str |
         checks_profile = _check_socket_surface(request, socket)
         identity, session_token = _ticket_principal(request)
         scope = _ticket_scope(socket, checks_profile, profile, plugin, connection_id)
+        if socket == RELAY_SOCKET and scope["connection_id"] is not None:
+            refusal = await _check_relay_ticket_readiness(request, scope["connection_id"])
+            if refusal is not None:
+                return refusal
         return _socket_ticket_response(request, identity, socket, session_token, **scope)
     if plugin is not None or connection_id is not None:
         raise HTTPException(400, "Plugin and connection scopes are minted one ticket per request")

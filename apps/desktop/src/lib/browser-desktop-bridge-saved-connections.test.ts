@@ -665,7 +665,7 @@ describe('a Webapp on a machine with saved gateway connections', () => {
     const requests = servingGateway({ mini: { own: 'default', row: cloud }, miniAsleep: true })
     const desktop = install()
     await desktop.connections!.list()
-    const relayTickets = () => requests.filter(entry => entry.search === '?socket=relay').length
+    const relayTickets = () => requests.filter(entry => entry.search === '?socket=relay&connection_id=mini').length
 
     // The store's redial after this gateway restarted (wake: false): refused without minting the
     // socket's relay ticket, so the relay never mints the machine's ws-ticket that would wake it.

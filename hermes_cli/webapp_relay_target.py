@@ -14,12 +14,13 @@ import contextvars
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 
 from hermes_cli import gateway_connections as store
 from hermes_cli import gateway_connections_oauth as oauth
+from hermes_cli import gateway_connections_policy as policy
 from hermes_cli import gateway_connections_reach as reach
 from hermes_cli.cloud_agents.passes import MachineAsleep, PassRefused
 from hermes_cli.cloud_agents.state import SIGN_IN_REFUSAL_CODES as _SIGN_IN_CODES
@@ -30,7 +31,7 @@ _OWN_TICKET_PATHS = {"/api/host-terminal": "host-terminal"}
 #: What resolving a saved connection can refuse with: a reason the browser is shown.
 _REACH_ERRORS = (store.ConnectionStoreError, oauth.NotSignedIn, oauth.OAuthSignInError, SshReachError)
 _POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="gateway-reach")
-_resolving: dict[tuple[str, str, bool, str], Future] = {}
+_resolving: dict[tuple[str, str, bool, str, int], Future] = {}
 _resolving_lock = threading.Lock()
 
 
@@ -52,6 +53,22 @@ class SignInRequired(Unreachable):
         self.reason = reason
 
 
+class RelaySignInRequired(Unreachable):
+    """The saved gateway requires OAuth sign-in or a readable credential before dialing."""
+
+    def __init__(self, message: str, reason: str = "not_signed_in"):
+        super().__init__(message)
+        self.reason = reason
+
+
+class SelfRelayError(Unreachable):
+    """The saved gateway URL resolves to this Hermes instance itself."""
+
+
+class TenantDeniedError(Unreachable):
+    """The saved gateway URL is denied by this host's tenant isolation policy."""
+
+
 @dataclass(frozen=True)
 class Target:
     connection_id: str
@@ -67,8 +84,12 @@ class Target:
         return self.headers.get("Authorization", "").removeprefix("Bearer ")
 
 
-def _entry(connection_id: str) -> Optional[dict]:
-    return store.find_connection(connection_id)
+def _entry(connection_id: str, app_state: Any = None) -> Optional[dict]:
+    return store.find_connection(connection_id, app_state=app_state)
+
+
+def _raw_entry(connection_id: str) -> Optional[dict]:
+    return store.find_raw_connection(connection_id)
 
 
 def entry_url(connection_id: str) -> Optional[str]:
@@ -77,10 +98,28 @@ def entry_url(connection_id: str) -> Optional[str]:
     return (entry.get("url") or entry.get("host") or entry["id"]) if entry else None
 
 
-def _resolve(connection_id: str, rejected_token: str, background: bool, actor_token: str = "") -> Optional[Target]:
-    entry = _entry(connection_id)
-    if entry is None or entry["kind"] == "local":
+def _resolve(
+    connection_id: str,
+    rejected_token: str,
+    background: bool,
+    actor_token: str = "",
+    app_state: Any = None,
+) -> Optional[Target]:
+    entry = _raw_entry(connection_id)
+    if entry is None or entry.get("kind") == "local":
         return None
+    is_remote_like = entry.get("kind") in ("remote", "cloud")
+    self_urls: frozenset[str] = frozenset()
+    tenant_policy = policy.HostTenantPolicy()
+    if is_remote_like:
+        self_urls = policy.own_self_urls(app_state)
+        tenant_policy = policy.resolve_host_tenant_policy(app_state, self_urls=self_urls)
+        if tenant_policy.enforced and not policy.is_remote_url_allowed(entry.get("url"), tenant_policy):
+            raise TenantDeniedError(f'{entry["label"]} is blocked by this host\'s tenant policy.')
+        if policy.is_self_relay_url(entry.get("url"), self_urls):
+            raise SelfRelayError(
+                f'{entry["label"]} points to this Hermes instance itself; use the Local connection instead.'
+            )
     try:
         base_url, headers = reach.resolve_target(connection_id, rejected_token=rejected_token, background=background,
                                                  actor_token=actor_token)
@@ -92,10 +131,22 @@ def _resolve(connection_id: str, rejected_token: str, background: bool, actor_to
         if exc.code in _SIGN_IN_CODES:
             raise SignInRequired(str(exc), exc.code) from exc
         raise Unreachable(str(exc)) from exc
+    except oauth.NotSignedIn as exc:
+        raise RelaySignInRequired(str(exc), reason="not_signed_in") from exc
     except _REACH_ERRORS as exc:
         raise Unreachable(str(exc)) from exc
+    if is_remote_like:
+        if tenant_policy.enforced and not policy.is_remote_url_allowed(base_url, tenant_policy):
+            raise TenantDeniedError(f'{entry["label"]} is blocked by this host\'s tenant policy.')
+        if policy.is_self_relay_url(base_url, self_urls):
+            raise SelfRelayError(
+                f'{entry["label"]} points to this Hermes instance itself; use the Local connection instead.'
+            )
     if not any(k in headers for k in ("Authorization", reach.SESSION_TOKEN_HEADER)):
-        raise Unreachable(f"{entry['label']} has no saved credential. Edit it in Settings → Gateways.")
+        raise RelaySignInRequired(
+            f"{entry['label']} has no saved credential. Edit it in Settings → Gateways.",
+            reason="missing_credential",
+        )
     return Target(connection_id=connection_id, label=entry["label"], base_url=base_url, headers=headers,
                   actor_token=actor_token)
 
@@ -104,30 +155,53 @@ def _submit(fn, *args) -> Future:
     return _POOL.submit(contextvars.copy_context().run, fn, *args)
 
 
-def _settled(key: tuple[str, str, bool, str], done: Future) -> None:
+def _settled(key: tuple[str, str, bool, str, int], done: Future) -> None:
     with _resolving_lock:
         if _resolving.get(key) is done:
             del _resolving[key]
 
 
 async def resolve_target(connection_id: str, *, rejected: Optional[Target] = None,
-                         background: bool = False, actor_token: str = "") -> Optional[Target]:
+                         background: bool = False, actor_token: str = "",
+                         app_state: Any = None) -> Optional[Target]:
     """*connection_id*'s target; None for no such saved connection or this machine's own (``local``).
     With *rejected* (the target the remote just answered 401), one forced sign-in refresh. With
     *background* (no user asked: ``X-Hermes-Background: 1``), a sleeping Cloud machine raises
     :class:`Asleep` instead of being woken. *actor_token*: the viewer a Hermes Cloud machine's pass is
     minted for, part of the key so one viewer never joins another's resolution. A caller that arrives
     while the same resolution is in flight gets its answer."""
-    key = (connection_id, rejected.bearer if rejected else "", background, actor_token)
+    rejected_bearer = rejected.bearer if rejected else ""
+    state_key = id(app_state) if app_state is not None else 0
+    key = (connection_id, rejected_bearer, background, actor_token, state_key)
     with _resolving_lock:
         work = _resolving.get(key)
         started = work is None
         if started:
-            work = _resolving[key] = _submit(_resolve, *key)
+            work = _resolving[key] = _submit(
+                _resolve, connection_id, rejected_bearer, background, actor_token, app_state
+            )
     if started:
         work.add_done_callback(lambda done: _settled(key, done))
     # Shielded: one caller giving up must not cancel the resolution the others wait on.
     return await asyncio.shield(asyncio.wrap_future(work))
+
+
+async def check_dial_readiness(
+    connection_id: str,
+    *,
+    app_state: Any = None,
+    actor_token: str = "",
+) -> Target:
+    """Verify pre-dial readiness for *connection_id* before minting a connection-bound relay ticket."""
+    target = await resolve_target(
+        connection_id,
+        background=False,
+        actor_token=actor_token,
+        app_state=app_state,
+    )
+    if target is None:
+        raise store.NoSuchConnection(f'No connection with id "{connection_id}".')
+    return target
 
 
 def _socket_credential(target: Target, path: str) -> tuple[str, str]:

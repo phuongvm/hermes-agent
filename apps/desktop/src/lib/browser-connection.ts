@@ -22,6 +22,7 @@ import {
   gatewaySocketUrl,
   isMachineAsleep,
   navigateToBrowserLogin,
+  RelaySignInRequiredError,
   ticketedWebsocketUrl
 } from '@/lib/browser-transport'
 import { browserLaunchProfileOrDefault } from '@/lib/platform'
@@ -297,6 +298,14 @@ export function createBrowserConnectionBridge({
     try {
       return { ok: true as const, wsUrl: await relays!.socketUrl(connectionId, '/api/ws', profile) }
     } catch (error) {
+      if (error instanceof CloudSignInRequiredError) {
+        throw error
+      }
+
+      if (error instanceof RelaySignInRequiredError) {
+        return { error: error.message, needsOauthLogin: error.needsOauthLogin, ok: false as const }
+      }
+
       if (error instanceof BrowserReauthRequiredError) {
         return { error: error.message, needsOauthLogin: true, ok: false as const }
       }

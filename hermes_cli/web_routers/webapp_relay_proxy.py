@@ -195,7 +195,7 @@ async def _resolve(state, connection_id: str, rejected: Optional[reach.Target] =
     if not _available(state):
         return None
     return await reach.resolve_target(connection_id, rejected=rejected, background=background,
-                                      actor_token=actor_token)
+                                      actor_token=actor_token, app_state=state)
 
 
 def _actor(request: Request) -> str:
@@ -332,6 +332,8 @@ RELAY_REFUSAL_HEADER = "X-Hermes-Relay-Refusal"
 # Resolution errors can include transport diagnostics. Only send browser-facing guidance.
 _SIGN_IN_DETAIL = "Sign in to Nous again to access this machine."
 _RECONNECT_DETAIL = "Could not connect to this gateway. Check Settings → Gateways."
+_SELF_RELAY_DETAIL = "This connection points to this Hermes instance itself; use the Local connection instead."
+_TENANT_DENIED_DETAIL = "This gateway is blocked by this host's tenant policy."
 
 
 def _reconnect_detail(exc: reach.Unreachable) -> str:
@@ -340,8 +342,11 @@ def _reconnect_detail(exc: reach.Unreachable) -> str:
 
 
 def _refusal(error: str, connection_id: str, detail: str, status: int, **extra: str) -> JSONResponse:
-    return JSONResponse({"error": error, "connection_id": connection_id, "detail": detail, **extra},
-                        status_code=status, headers={RELAY_REFUSAL_HEADER: error})
+    return JSONResponse(
+        {"error": error, "connection_id": connection_id, "detail": detail, **extra},
+        status_code=status,
+        headers={"Cache-Control": "no-store", RELAY_REFUSAL_HEADER: error},
+    )
 
 
 def _record_profiles_backoff(backoff_key: tuple[str, str], status: int, body: bytes, hdrs: dict[str, str], ttl: float) -> None:
@@ -374,6 +379,10 @@ async def _fetch_peer_profiles_once(
 
     try:
         row = await _resolve(request.app.state, connection_id, background=is_bg, actor_token=actor)
+    except reach.TenantDeniedError:
+        return _refusal_outcome(backoff_key, ttl, _refusal("relay_tenant_denied", connection_id, _TENANT_DENIED_DETAIL, 403))
+    except reach.SelfRelayError:
+        return _refusal_outcome(backoff_key, ttl, _refusal("relay_self_loop", connection_id, _SELF_RELAY_DETAIL, 409))
     except reach.Asleep:
         return _refusal_outcome(backoff_key, ttl, _refusal("machine_asleep", connection_id, "Open this machine to wake it.", 409))
     except reach.SignInRequired as exc:
@@ -402,6 +411,10 @@ async def _fetch_peer_profiles_once(
             raise httpx.ReadTimeout(f"Relay /api/profiles timed out after {read_budget}s") from exc
     except _TransferTargetChanged:
         return _refusal_outcome(backoff_key, ttl, _refusal("transfer_target_changed", connection_id, "Transfer gateway changed.", 409))
+    except reach.TenantDeniedError:
+        return _refusal_outcome(backoff_key, ttl, _refusal("relay_tenant_denied", connection_id, _TENANT_DENIED_DETAIL, 403))
+    except reach.SelfRelayError:
+        return _refusal_outcome(backoff_key, ttl, _refusal("relay_self_loop", connection_id, _SELF_RELAY_DETAIL, 409))
     except reach.SignInRequired as exc:
         return _refusal_outcome(backoff_key, ttl, _refusal("cloud_signin_required", connection_id, _SIGN_IN_DETAIL, 409, reason=exc.reason))
     except reach.Unreachable as exc:
@@ -531,6 +544,10 @@ async def relay_http(request: Request, connection_id: str, path: str):
         return await _relay_peer_profiles_get(request, connection_id, pre_target)
     try:
         row = await _resolve(state, connection_id, background=_background(request), actor_token=_actor(request))
+    except reach.TenantDeniedError:
+        return _refusal("relay_tenant_denied", connection_id, _TENANT_DENIED_DETAIL, 403)
+    except reach.SelfRelayError:
+        return _refusal("relay_self_loop", connection_id, _SELF_RELAY_DETAIL, 409)
     except reach.Asleep:
         return _refusal("machine_asleep", connection_id, "Open this machine to wake it.", 409)
     except reach.SignInRequired as exc:
@@ -550,6 +567,10 @@ async def relay_http(request: Request, connection_id: str, path: str):
         sent = await _send(request, row, method, target, headers, has_body)
     except _TransferTargetChanged:
         return _refusal("transfer_target_changed", connection_id, "Transfer gateway changed.", 409)
+    except reach.TenantDeniedError:
+        return _refusal("relay_tenant_denied", connection_id, _TENANT_DENIED_DETAIL, 403)
+    except reach.SelfRelayError:
+        return _refusal("relay_self_loop", connection_id, _SELF_RELAY_DETAIL, 409)
     except reach.SignInRequired as exc:
         return _refusal("cloud_signin_required", connection_id, _SIGN_IN_DETAIL, 409, reason=exc.reason)
     except reach.Unreachable as exc:
@@ -701,7 +722,9 @@ def _admit_browser(
             or not _relay_plugin_profile_matches(ws, bound_profile)
         ):
             return None, False, ""
-    elif info.get("plugin") is not None:
+    elif info.get("plugin") is not None or (
+        info.get("connection_id") is not None and info.get("connection_id") != connection_id
+    ):
         return None, False, ""
     ws._hermes_auth_identity = info
     return admitted, proto_reason == "ok", bound_profile
@@ -738,6 +761,18 @@ async def relay_ws(ws: WebSocket, connection_id: str, path: str) -> None:
             credential = await reach.plugin_socket_credential(row, plugin_name, bound_profile or None)
         else:
             credential = await reach.socket_credential(row, f"/{path}")
+    except reach.TenantDeniedError as exc:
+        _log.info("Gateway relay socket to %s denied by tenant policy: %s", connection_id, exc)
+        await ws.close(code=4403, reason="Tenant policy denied")
+        return
+    except reach.SelfRelayError as exc:
+        _log.info("Gateway relay socket to %s blocked self-relay: %s", connection_id, exc)
+        await ws.close(code=4409, reason="Self-relay blocked")
+        return
+    except reach.RelaySignInRequired as exc:
+        _log.info("Gateway relay socket to %s requires sign-in: %s", connection_id, exc)
+        await ws.close(code=4401, reason="Sign in to remote gateway")
+        return
     except (reach.Unreachable, httpx.HTTPError, ValueError) as exc:
         _log.info("Gateway relay socket to %s refused before dialing: %s", connection_id, exc)
         await ws.close(code=4403)

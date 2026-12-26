@@ -694,3 +694,312 @@ def test_a_relay_ticket_carries_the_viewer_to_the_relayed_socket(webapp, monkeyp
         with webapp.browser.websocket_connect(url, headers=_ORIGIN) as ws:
             ws.receive_text()
     assert asked == ["viewer-token"]
+
+
+def test_predial_relay_socket_ticket_refusal_triples_headers_and_zero_session_mutation(
+    webapp, monkeypatch, tmp_path
+):
+    from hermes_cli import gateway_connections as store
+    from hermes_cli.dashboard_auth import clear_providers, register_provider
+    from hermes_cli.dashboard_auth.ws_tickets import _reset_for_tests
+    from tests.hermes_cli.conftest_dashboard_auth import StubAuthProvider
+    from tests.hermes_cli.test_dashboard_auth_ws_auth import _logged_in
+
+    home = tmp_path / ".hermes"
+    (home / "config.yaml").write_text(
+        "dashboard:\n  public_url: https://hermes-dashboard.inspire-robotics.com\n",
+        encoding="utf-8",
+    )
+
+    locked_env = {"encoding": "safeStorage", "value": "djEwAAAAlocked"}
+    store.store_path().write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "revision": 1,
+                "primary": "local",
+                "connections": [
+                    {"id": "local", "kind": "local", "label": "asus-vb"},
+                    {
+                        "id": "self-loop",
+                        "kind": "remote",
+                        "label": "Self Loop",
+                        "url": "https://hermes-dashboard.inspire-robotics.com/",
+                        "authMode": "oauth",
+                    },
+                    {
+                        "id": "ptdev-denied",
+                        "kind": "remote",
+                        "label": "PTDev NUC",
+                        "url": "https://intel-dashboard.ptdev.vip",
+                        "authMode": "oauth",
+                    },
+                    {
+                        "id": "oauth-unsigned",
+                        "kind": "remote",
+                        "label": "Unsigned IR",
+                        "url": "https://hermes-vm-01-dashboard.inspire-robotics.com",
+                        "authMode": "oauth",
+                    },
+                    {
+                        "id": "token-missing",
+                        "kind": "remote",
+                        "label": "Locked Token IR",
+                        "url": "https://hermes-vm-02-dashboard.inspire-robotics.com",
+                        "authMode": "token",
+                        "token": locked_env,
+                    },
+                    {
+                        "id": "ready-token",
+                        "kind": "remote",
+                        "label": "Ready IR",
+                        "url": "https://pi120-dashboard.inspire-robotics.com",
+                        "authMode": "token",
+                        "token": {"encoding": "plain", "value": TOKEN},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def assert_refusal(resp, status: int, code: str, expected_reason: str | None = None):
+        assert resp.status_code == status, (status, code, resp.status_code, resp.text)
+        assert resp.headers.get("X-Hermes-Relay-Refusal") == code
+        assert resp.headers.get("Cache-Control") == "no-store"
+        assert "set-cookie" not in {k.lower() for k in resp.headers}
+        body = resp.json()
+        assert body["error"] == code
+        assert body["connection_id"]
+        assert body["detail"]
+        if expected_reason is not None:
+            assert body["reason"] == expected_reason
+
+    # Legacy client omitting connection_id never receives the new 401 refusal.
+    legacy = webapp.browser.post("/api/webapp/socket-ticket?socket=relay")
+    assert legacy.status_code == 200, legacy.text
+    assert "ticket" in legacy.json() and "connection_id" not in legacy.json()
+
+    # 404 relay_not_found
+    assert_refusal(
+        webapp.browser.post("/api/webapp/socket-ticket?socket=relay&connection_id=does-not-exist"),
+        404,
+        "relay_not_found",
+        "relay_not_found",
+    )
+    # "local" is rejected as invalid connection_id (400)
+    assert webapp.browser.post("/api/webapp/socket-ticket?socket=relay&connection_id=local").status_code == 400
+
+    # 403 relay_tenant_denied
+    assert_refusal(
+        webapp.browser.post("/api/webapp/socket-ticket?socket=relay&connection_id=ptdev-denied"),
+        403,
+        "relay_tenant_denied",
+        "relay_tenant_denied",
+    )
+
+    # 409 relay_self_loop
+    assert_refusal(
+        webapp.browser.post("/api/webapp/socket-ticket?socket=relay&connection_id=self-loop"),
+        409,
+        "relay_self_loop",
+        "relay_self_loop",
+    )
+
+    # 401 relay_signin_required (not_signed_in & missing_credential) on loopback private session
+    assert_refusal(
+        webapp.browser.post("/api/webapp/socket-ticket?socket=relay&connection_id=oauth-unsigned"),
+        401,
+        "relay_signin_required",
+        "not_signed_in",
+    )
+    assert_refusal(
+        webapp.browser.post("/api/webapp/socket-ticket?socket=relay&connection_id=token-missing"),
+        401,
+        "relay_signin_required",
+        "missing_credential",
+    )
+    # Local Webapp session remains 100% valid after remote 401 refusal.
+    assert webapp.browser.get("/api/status").status_code == 200
+    assert webapp.browser.post("/api/webapp/socket-ticket?socket=gateway").status_code == 200
+
+    # 409 cloud_signin_required & 502 relay_unreachable via check_dial_readiness exceptions
+    orig_check = webapp_relay_target.check_dial_readiness
+
+    async def cloud_refused(cid, **_kw):
+        raise webapp_relay_target.SignInRequired("Nous login needed", "insufficient_scope")
+
+    monkeypatch.setattr(webapp_relay_target, "check_dial_readiness", cloud_refused)
+    assert_refusal(
+        webapp.browser.post("/api/webapp/socket-ticket?socket=relay&connection_id=ready-token"),
+        409,
+        "cloud_signin_required",
+        "insufficient_scope",
+    )
+
+    async def upstream_down(cid, **_kw):
+        raise webapp_relay_target.Unreachable("connect ETIMEDOUT internal-ip")
+
+    monkeypatch.setattr(webapp_relay_target, "check_dial_readiness", upstream_down)
+    unreach_resp = webapp.browser.post("/api/webapp/socket-ticket?socket=relay&connection_id=ready-token")
+    assert_refusal(unreach_resp, 502, "relay_unreachable", "relay_unreachable")
+    assert "ETIMEDOUT" not in unreach_resp.text
+
+    monkeypatch.setattr(webapp_relay_target, "check_dial_readiness", orig_check)
+
+    # Ready connection mints a connection-bound ticket.
+    ready = webapp.browser.post("/api/webapp/socket-ticket?socket=relay&connection_id=ready-token")
+    assert ready.status_code == 200, ready.text
+    assert ready.headers.get("Cache-Control") == "no-store"
+    assert ready.json()["connection_id"] == "ready-token"
+
+    # Also verify gated OIDC session cookie experiences ZERO Set-Cookie / logout mutation on 401 refusal.
+    server = webapp.server
+    _reset_for_tests()
+    clear_providers()
+    register_provider(StubAuthProvider())
+    monkeypatch.setattr(server.app.state, "bound_host", "hermes-dashboard.inspire-robotics.com")
+    monkeypatch.setattr(server.app.state, "bound_port", 443, raising=False)
+    monkeypatch.setattr(server.app.state, "auth_required", True)
+    try:
+        gated = TestClient(server.app, base_url="https://hermes-dashboard.inspire-robotics.com")
+        _logged_in(gated)
+        cookies_before = dict(gated.cookies)
+        gated_refusal = gated.post("/api/webapp/socket-ticket?socket=relay&connection_id=oauth-unsigned")
+        assert_refusal(gated_refusal, 401, "relay_signin_required", "not_signed_in")
+        assert dict(gated.cookies) == cookies_before
+        assert gated.post("/api/webapp/socket-ticket?socket=gateway").status_code == 200
+    finally:
+        clear_providers()
+        _reset_for_tests()
+
+
+def test_connection_bound_relay_ticket_rejects_cross_connection_redemption(live_other):
+    from hermes_cli import gateway_connections
+
+    webapp, connection_id, seen, stop = live_other
+    other_saved, _ = gateway_connections.save_connection(
+        {
+            "kind": "remote",
+            "label": "SecondRemote",
+            "url": "http://second-remote.lan:8000",
+            "authMode": "token",
+            "token": TOKEN,
+        }
+    )
+    other_id = other_saved["id"]
+
+    # Ticket bound to other_id must be rejected with 4401 when redeemed against connection_id.
+    wrong_ticket = webapp.browser.post(
+        f"/api/webapp/socket-ticket?socket=relay&connection_id={other_id}"
+    ).json()["ticket"]
+    with pytest.raises(WebSocketDisconnect) as cross_refused:
+        with webapp.browser.websocket_connect(
+            f"ws://localhost/api/relay/{connection_id}/api/audio/speak-stream?relay_ticket={wrong_ticket}",
+            headers=_ORIGIN,
+        ) as ws:
+            ws.receive_text()
+    assert cross_refused.value.code == 4401
+    assert seen["dials"] == []
+
+    # Ticket bound to connection_id succeeds on connection_id.
+    right_ticket = webapp.browser.post(
+        f"/api/webapp/socket-ticket?socket=relay&connection_id={connection_id}"
+    ).json()["ticket"]
+    with webapp.browser.websocket_connect(
+        f"ws://localhost/api/relay/{connection_id}/api/audio/speak-stream?relay_ticket={right_ticket}",
+        headers=_ORIGIN,
+    ) as ws:
+        ws.send_text(json.dumps({"text": "bound-ok"}))
+        assert ws.receive_json() == {"echo": {"text": "bound-ok"}}
+        stop.set()
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc", "expected_code", "expected_reason"),
+    [
+        (webapp_relay_target.RelaySignInRequired("unsigned", reason="not_signed_in"), 4401, "Sign in to remote gateway"),
+        (webapp_relay_target.SelfRelayError("self loop"), 4409, "Self-relay blocked"),
+        (webapp_relay_target.TenantDeniedError("cross tenant"), 4403, "Tenant policy denied"),
+        (webapp_relay_target.Unreachable("generic unreachable"), 4403, ""),
+    ],
+)
+async def test_relay_ws_prioritizes_specific_subclass_close_codes_before_unreachable(
+    monkeypatch, exc, expected_code, expected_reason
+):
+    from types import SimpleNamespace
+
+    closed: list[tuple[int, str]] = []
+
+    class FakeWs:
+        scope = {"raw_path": b"/api/relay/cid/api/ws", "path": "/api/relay/cid/api/ws", "query_string": b""}
+        headers = {}
+        query_params = {}
+        app = SimpleNamespace(state=SimpleNamespace())
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            closed.append((code, reason))
+
+    async def fail_resolve(*_a, **_k):
+        raise exc
+
+    monkeypatch.setattr(webapp_relay_proxy, "_admit_browser", lambda *_a, **_k: ("gen-1", False, ""))
+    monkeypatch.setattr(webapp_relay_proxy, "_resolve", fail_resolve)
+
+    await webapp_relay_proxy.relay_ws(FakeWs(), "cid", "api/ws")
+    assert closed == [(expected_code, expected_reason)]
+
+
+def test_direct_http_relay_refuses_self_relay_409_and_cross_tenant_403_without_forwarding(
+    webapp, tmp_path
+):
+    from hermes_cli import gateway_connections as store
+
+    home = tmp_path / ".hermes"
+    (home / "config.yaml").write_text(
+        "dashboard:\n  public_url: https://hermes-dashboard.inspire-robotics.com\n",
+        encoding="utf-8",
+    )
+    store.store_path().write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "revision": 1,
+                "primary": "local",
+                "connections": [
+                    {"id": "local", "kind": "local", "label": "asus-vb"},
+                    {
+                        "id": "self-http",
+                        "kind": "remote",
+                        "label": "Self HTTP",
+                        "url": "https://hermes-dashboard.inspire-robotics.com",
+                        "authMode": "token",
+                        "token": {"encoding": "plain", "value": TOKEN},
+                    },
+                    {
+                        "id": "ptdev-http",
+                        "kind": "remote",
+                        "label": "PTDev HTTP",
+                        "url": "https://intel-dashboard.ptdev.vip",
+                        "authMode": "token",
+                        "token": {"encoding": "plain", "value": TOKEN},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for path_suffix in ("/api/profiles", "/api/status"):
+        self_resp = webapp.browser.get(f"/api/relay/self-http{path_suffix}")
+        assert self_resp.status_code == 409, self_resp.text
+        assert self_resp.headers.get("X-Hermes-Relay-Refusal") == "relay_self_loop"
+
+        tenant_resp = webapp.browser.get(f"/api/relay/ptdev-http{path_suffix}")
+        assert tenant_resp.status_code == 403, tenant_resp.text
+        assert tenant_resp.headers.get("X-Hermes-Relay-Refusal") == "relay_tenant_denied"
+
+    assert not webapp.seen.get("requests")

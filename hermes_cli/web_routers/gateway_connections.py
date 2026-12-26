@@ -51,22 +51,24 @@ def list_connections(request: Request) -> dict:
         machines.list_if_stale(app_state=request.app.state)
     except Exception:  # a Cloud refresh never breaks the saved connections it feeds
         logger.warning("Hermes Cloud machines were not reconciled for the connections read", exc_info=True)
-    return store.public_registry(_call(store.read_registry))
+    return store.public_registry(
+        _call(lambda: store.read_registry(heal_persist=True, app_state=request.app.state))
+    )
 
 
-def _dial(connection_id: object) -> object:
-    entry = _call(lambda: store.find_connection(connection_id))
+def _dial(connection_id: object, app_state: Any = None) -> object:
+    entry = _call(lambda: store.find_connection(connection_id, app_state=app_state))
     return entry and {k: entry.get(k) for k in ("kind", "url", "authMode", "token", "headers")}
 
 
 @router.post("/api/gateway-connections")
-def save_connection(payload: dict = Body(...)) -> dict:
+def save_connection(request: Request, payload: dict = Body(...)) -> dict:
     from hermes_cli.web_routers.webapp_relay_proxy import close_gateway_sockets
 
-    before = _dial(payload.get("id")) if payload.get("id") else None
-    connection, registry = _call(lambda: store.save_connection(payload))
+    before = _dial(payload.get("id"), request.app.state) if payload.get("id") else None
+    connection, registry = _call(lambda: store.save_connection(payload, app_state=request.app.state))
     # An edit that moves the dial ends the Webapp's relayed sockets to the old target.
-    if before is not None and before != _dial(connection["id"]):
+    if before is not None and before != _dial(connection["id"], request.app.state):
         close_gateway_sockets(connection["id"])
     return _answer(registry, connection=connection)
 

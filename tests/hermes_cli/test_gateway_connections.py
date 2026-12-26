@@ -57,7 +57,8 @@ def test_a_profile_home_names_the_root_store_and_writes_land_owner_only(home):
         {"kind": "remote", "label": "Homelab", "url": "10.0.0.5:9119/", "token": " tok-1234567890 "})
 
     on_disk = json.loads(store.store_path().read_text())
-    assert (store.store_path().stat().st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (store.store_path().stat().st_mode & 0o777) == 0o600
     assert on_disk["revision"] == registry["revision"] == 1
     assert on_disk["connections"][1]["url"] == "http://10.0.0.5:9119"
     assert on_disk["connections"][1]["token"] == {"encoding": "plain", "value": "tok-1234567890"}
@@ -134,7 +135,12 @@ def test_a_corrupt_store_is_kept_aside_and_an_unreadable_one_refuses(home, tmp_p
     assert list(home.glob("gateway-connections.json.corrupt-*"))
     assert json.loads(store.store_path().read_text())["launchMode"] == "last-used"
 
-    if os.geteuid() != 0:
+    if os.name == "nt":
+        store.store_path().unlink()
+        store.store_path().mkdir()
+        with pytest.raises(store.ConnectionStoreBusy):
+            store.set_launch_mode("primary")
+    elif os.geteuid() != 0:
         store.store_path().chmod(0)
         with pytest.raises(store.ConnectionStoreBusy):
             store.set_launch_mode("primary")
@@ -224,3 +230,199 @@ def test_the_route_exists_only_on_the_webapp(monkeypatch, webapp_state, surface)
     else:
         monkeypatch.setattr(web_server.app.state, "ui_surface", surface, raising=False)
     assert _client(token=True).get("/api/gateway-connections").status_code == 404
+
+
+def test_saving_self_relay_url_is_rejected_and_preserves_existing_primary(home, webapp_state):
+    (home / "config.yaml").write_text(
+        "dashboard:\n"
+        "  public_url: https://hermes-dashboard.inspire-robotics.com\n"
+        "webapp:\n"
+        "  enabled: true\n"
+        "  host: 127.0.0.1\n"
+        "  port: 9120\n"
+        "  public_url: https://hermes-web.inspire-robotics.com\n",
+        encoding="utf-8",
+    )
+    tab = _client(token=True)
+    peer = tab.post(
+        "/api/gateway-connections",
+        json={
+            "kind": "remote",
+            "label": "IR Peer",
+            "url": "https://hermes-vm-01-dashboard.inspire-robotics.com",
+            "authMode": "oauth",
+        },
+    )
+    assert peer.status_code == 200, peer.text
+    assert tab.post("/api/gateway-connections/ir-peer/primary").status_code == 200
+
+    for bad_self in (
+        "https://hermes-dashboard.inspire-robotics.com",
+        "HTTPS://HERMES-DASHBOARD.INSPIRE-ROBOTICS.COM:443/",
+        "https://hermes-web.inspire-robotics.com/",
+    ):
+        resp = tab.post(
+            "/api/gateway-connections",
+            json={"kind": "remote", "label": "Self Loop", "url": bad_self, "authMode": "oauth"},
+        )
+        assert resp.status_code == 400, (bad_self, resp.text)
+        assert "itself" in resp.json()["detail"].lower() or "local" in resp.json()["detail"].lower()
+
+    after = tab.get("/api/gateway-connections").json()
+    assert after["primary"] == "ir-peer"
+    assert [c["id"] for c in after["connections"]] == ["local", "ir-peer"]
+
+
+def test_pre_existing_self_relay_primary_auto_heals_and_persists_to_local(home, webapp_state):
+    (home / "config.yaml").write_text(
+        "dashboard:\n  public_url: https://hermes-dashboard.inspire-robotics.com\n",
+        encoding="utf-8",
+    )
+    store.store_path().write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "revision": 2,
+                "primary": "ir-workspace-template",
+                "launchMode": "last-used",
+                "lastUsed": "ir-workspace-template",
+                "connections": [
+                    {"id": "local", "kind": "local", "label": "asus-vb"},
+                    {
+                        "id": "ir-workspace-template",
+                        "kind": "remote",
+                        "label": "IR Self",
+                        "url": "https://hermes-dashboard.inspire-robotics.com/",
+                        "authMode": "oauth",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Pure read_registry auto-demotes primary/lastUsed and strips the self-relay entry.
+    loaded = store.read_registry()
+    assert loaded["primary"] == "local"
+    assert loaded["lastUsed"] == "local"
+    assert [c["id"] for c in loaded["connections"]] == ["local"]
+
+    # GET /api/gateway-connections persists the heal once under the store lock.
+    tab = _client(token=True)
+    listed = tab.get("/api/gateway-connections")
+    assert listed.status_code == 200, listed.text
+    body = listed.json()
+    assert body["primary"] == "local"
+    assert body["lastUsed"] == "local"
+    assert [c["id"] for c in body["connections"]] == ["local"]
+    assert any(q["reason"] == "self-relay-auto-healed" for q in body["quarantined"])
+
+    disk = json.loads(store.store_path().read_text(encoding="utf-8"))
+    assert disk["primary"] == "local"
+    assert [c["id"] for c in disk["connections"]] == ["local"]
+    rev_after_first = disk["revision"]
+    assert rev_after_first == 3
+
+    # Subsequent GET does not bump revision again.
+    tab.get("/api/gateway-connections")
+    assert json.loads(store.store_path().read_text(encoding="utf-8"))["revision"] == rev_after_first
+
+
+def test_inspire_robotics_host_blocks_saving_and_listing_ptdev_gateways(home, webapp_state):
+    (home / "config.yaml").write_text(
+        "dashboard:\n  public_url: https://hermes-dashboard.inspire-robotics.com\n",
+        encoding="utf-8",
+    )
+    store.store_path().write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "revision": 1,
+                "primary": "ptdev-nuc",
+                "lastUsed": "ptdev-nuc",
+                "connections": [
+                    {"id": "local", "kind": "local", "label": "asus-vb"},
+                    {
+                        "id": "ptdev-nuc",
+                        "kind": "remote",
+                        "label": "Intel NUC",
+                        "url": "https://intel-dashboard.ptdev.vip",
+                        "authMode": "oauth",
+                    },
+                    {
+                        "id": "ir-vm-01",
+                        "kind": "remote",
+                        "label": "IR VM 01",
+                        "url": "https://hermes-vm-01-dashboard.inspire-robotics.com",
+                        "authMode": "oauth",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tab = _client(token=True)
+    save_attempt = tab.post(
+        "/api/gateway-connections",
+        json={
+            "kind": "remote",
+            "label": "Agent 4070",
+            "url": "https://agent4070-dashboard.ptdev.vip",
+            "authMode": "oauth",
+        },
+    )
+    assert save_attempt.status_code == 400, save_attempt.text
+
+    listed = tab.get("/api/gateway-connections").json()
+    assert listed["primary"] == "local"
+    assert listed["lastUsed"] == "local"
+    assert [c["id"] for c in listed["connections"]] == ["local", "ir-vm-01"]
+
+
+def test_ptdev_operator_workstation_allows_both_tenants_while_blocking_self_relay(home, webapp_state):
+    (home / "config.yaml").write_text(
+        "dashboard:\n"
+        "  tenant: ptdev\n"
+        "  public_url: https://agent4070-dashboard.ptdev.vip\n"
+        "  allowed_remote_tenants:\n"
+        "    - ptdev\n"
+        "    - inspire-robotics\n",
+        encoding="utf-8",
+    )
+    tab = _client(token=True)
+    r_ptdev = tab.post(
+        "/api/gateway-connections",
+        json={
+            "kind": "remote",
+            "label": "Intel NUC",
+            "url": "https://intel-dashboard.ptdev.vip",
+            "authMode": "oauth",
+        },
+    )
+    assert r_ptdev.status_code == 200, r_ptdev.text
+
+    r_ir = tab.post(
+        "/api/gateway-connections",
+        json={
+            "kind": "remote",
+            "label": "IR ASUS",
+            "url": "https://hermes-dashboard.inspire-robotics.com",
+            "authMode": "oauth",
+        },
+    )
+    assert r_ir.status_code == 200, r_ir.text
+
+    r_self = tab.post(
+        "/api/gateway-connections",
+        json={
+            "kind": "remote",
+            "label": "Agent 4070 Self",
+            "url": "https://agent4070-dashboard.ptdev.vip:443/",
+            "authMode": "oauth",
+        },
+    )
+    assert r_self.status_code == 400, r_self.text
+
+    listed = tab.get("/api/gateway-connections").json()
+    assert [c["id"] for c in listed["connections"]] == ["local", "intel-nuc", "ir-asus"]

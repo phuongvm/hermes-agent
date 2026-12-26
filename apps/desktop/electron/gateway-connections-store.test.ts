@@ -50,6 +50,7 @@ import {
   createGatewayConnectionsStore,
   GATEWAY_CONNECTION_TOKENS_FILE,
   GATEWAY_CONNECTIONS_FILE,
+  mergeRegistries,
   readLegacyUserDataRegistry,
   registryChanges,
   withStoreLockSync
@@ -586,7 +587,9 @@ test('a v1-only user (connection.json, no connections.json) migrates with the to
     remoteProfile: 'coder'
   })
   assert.equal(registry.connections.length, 3)
-  assert.equal(fs.statSync(path.join(root, GATEWAY_CONNECTIONS_FILE)).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(path.join(root, GATEWAY_CONNECTIONS_FILE)).mode & 0o777, 0o600)
+  }
   assert.equal(fs.existsSync(path.join(userData, 'connections.json')), false, 'userData is never written')
 })
 
@@ -1116,3 +1119,118 @@ test("reports another app's changes even when this app writes before noticing th
     watchFile.mockRestore()
   }
 })
+
+test('mergeRegistries filters self-relay entries matching host public URLs and demotes primary/lastUsed to local', () => {
+  const base = normalizeRegistry(null)
+  const incoming = normalizeRegistry({
+    version: 2,
+    primary: 'ir-workspace-template',
+    launchMode: 'last-used',
+    lastUsed: 'ir-workspace-template',
+    connections: [
+      { id: 'local', kind: 'local', label: 'asus-vb' },
+      {
+        id: 'ir-workspace-template',
+        kind: 'remote',
+        label: 'IR Self',
+        url: 'https://Hermes-Dashboard.Inspire-Robotics.com:443/',
+        authMode: 'oauth'
+      },
+      {
+        id: 'ir-peer',
+        kind: 'remote',
+        label: 'IR Peer',
+        url: 'https://hermes-vm-01-dashboard.inspire-robotics.com',
+        authMode: 'oauth'
+      }
+    ]
+  })
+
+  const merged = mergeRegistries(base, incoming, {
+    selfUrls: new Set(['https://hermes-dashboard.inspire-robotics.com'])
+  })
+
+  assert.deepEqual(
+    merged.connections.map(c => c.id),
+    ['local', 'ir-peer']
+  )
+  assert.equal(merged.primary, 'local')
+  assert.equal(merged.lastUsed, 'local')
+})
+
+test.each(['fresh-store', 'existing-webapp-store'] as const)(
+  'Desktop userData import filters entries matching config.yaml public_url (%s)',
+  mode => {
+    const { root, userData } = scratch()
+    fs.writeFileSync(
+      path.join(root, 'config.yaml'),
+      [
+        'dashboard:',
+        '  public_url: https://hermes-dashboard.inspire-robotics.com',
+        'webapp:',
+        '  enabled: true',
+        '  public_url: https://hermes-web.inspire-robotics.com/'
+      ].join('\n'),
+      'utf8'
+    )
+
+    if (mode === 'existing-webapp-store') {
+      writeJson(path.join(root, GATEWAY_CONNECTIONS_FILE), {
+        version: 2,
+        revision: 1,
+        primary: 'local',
+        launchMode: 'primary',
+        lastUsed: 'local',
+        connections: [{ id: 'local', kind: 'local', label: 'This device' }]
+      })
+    }
+
+    writeJson(path.join(userData, 'connections.json'), {
+      version: 2,
+      primary: 'ir-workspace-template',
+      launchMode: 'last-used',
+      lastUsed: 'ir-web-self',
+      connections: [
+        { id: 'local', kind: 'local', label: 'asus-vb' },
+        {
+          id: 'ir-workspace-template',
+          kind: 'remote',
+          label: 'IR Self Dashboard',
+          url: 'HTTPS://HERMES-DASHBOARD.INSPIRE-ROBOTICS.COM:443/',
+          authMode: 'oauth'
+        },
+        {
+          id: 'ir-web-self',
+          kind: 'cloud',
+          label: 'IR Self Webapp',
+          url: 'https://hermes-web.inspire-robotics.com',
+          authMode: 'oauth'
+        },
+        {
+          id: 'ir-vm-01',
+          kind: 'remote',
+          label: 'IR VM 01',
+          url: 'https://hermes-vm-01-dashboard.inspire-robotics.com',
+          authMode: 'oauth'
+        }
+      ]
+    })
+
+    const store = storeFor(root, userData)
+    const imported = store.read()
+    assert.deepEqual(
+      imported.connections.map(c => c.id),
+      ['local', 'ir-vm-01']
+    )
+    assert.equal(imported.primary, 'local')
+    assert.equal(imported.lastUsed, 'local')
+
+    const onDisk = readJson(path.join(root, GATEWAY_CONNECTIONS_FILE))
+    assert.deepEqual(
+      onDisk.connections.map((c: { id: string }) => c.id),
+      ['local', 'ir-vm-01']
+    )
+    assert.equal(onDisk.primary, 'local')
+    assert.equal(onDisk.lastUsed, 'local')
+  }
+)

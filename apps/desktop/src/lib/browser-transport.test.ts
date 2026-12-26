@@ -5,6 +5,7 @@ import { clearWebappSession, seedWebappSession } from '@/test/webapp-session'
 
 import { TransferTargetChanged } from './agent-transfer'
 import { installBrowserDesktopBridge } from './browser-desktop-bridge'
+import { WEBAPP_LAUNCH_REQUIRED } from './browser-launch-session'
 import {
   browserApi,
   BrowserApiError,
@@ -14,7 +15,8 @@ import {
   BrowserNetworkError,
   BrowserReauthRequiredError,
   BrowserTimeoutError,
-  GATEWAY_TICKET_MINT_TIMEOUT_MS
+  GATEWAY_TICKET_MINT_TIMEOUT_MS,
+  RelaySignInRequiredError
 } from './browser-transport'
 
 type MutableWindow = Window & {
@@ -252,5 +254,161 @@ describe('browserFetchBlob shared sign-in policy', () => {
     } finally {
       window.removeEventListener('hermes:browser-reauth-required', reauthListener)
     }
+  })
+})
+
+describe('remote relay 401 X-Hermes-Relay-Refusal isolation from local Webapp auth', () => {
+  const loopbackBootstrap: BrowserBootstrap = {
+    authRequired: false,
+    basePath: '',
+    privateSession: true,
+    token: 'loopback-session-token'
+  }
+
+  it('(1) loopback authRequired:false 401 + X-Hermes-Relay-Refusal: relay_signin_required throws RelaySignInRequiredError without webappSignInRequired or REAUTH_EVENT', async () => {
+    const reauthListener = vi.fn((event: Event) => event.preventDefault())
+    window.addEventListener('hermes:browser-reauth-required', reauthListener)
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              connection_id: 'ir-peer',
+              detail: 'Sign in to this gateway first.',
+              error: 'relay_signin_required',
+              reason: 'not_signed_in'
+            }),
+            {
+              headers: {
+                'Cache-Control': 'no-store',
+                'Content-Type': 'application/json',
+                'X-Hermes-Relay-Refusal': 'relay_signin_required'
+              },
+              status: 401
+            }
+          )
+      )
+    )
+
+    try {
+      const error = await browserApi(loopbackBootstrap, {
+        method: 'POST',
+        path: '/api/webapp/socket-ticket?socket=relay&connection_id=ir-peer'
+      }).catch(err => err)
+
+      expect(error).toBeInstanceOf(RelaySignInRequiredError)
+      expect((error as Error).message).not.toBe(WEBAPP_LAUNCH_REQUIRED)
+      expect((error as RelaySignInRequiredError).connectionId).toBe('ir-peer')
+      expect((error as RelaySignInRequiredError).reason).toBe('not_signed_in')
+      expect((error as RelaySignInRequiredError).needsOauthLogin).toBe(true)
+      expect(reauthListener).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('hermes:browser-reauth-required', reauthListener)
+    }
+  })
+
+  it('(2) gated authRequired:true 401 + X-Hermes-Relay-Refusal: relay_signin_required triggers zero local login redirect', async () => {
+    const reauthListener = vi.fn((event: Event) => event.preventDefault())
+    window.addEventListener('hermes:browser-reauth-required', reauthListener)
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              connection_id: 'ir-peer',
+              detail: 'The sign-in expired; sign in again.',
+              error: 'relay_signin_required',
+              login_url: '/login',
+              reason: 'not_signed_in'
+            }),
+            {
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Hermes-Relay-Refusal': 'relay_signin_required'
+              },
+              status: 401
+            }
+          )
+      )
+    )
+
+    try {
+      const error = await browserApi(gatedBootstrap, {
+        method: 'POST',
+        path: '/api/webapp/socket-ticket?socket=relay&connection_id=ir-peer'
+      }).catch(err => err)
+
+      expect(error).toBeInstanceOf(RelaySignInRequiredError)
+      expect(error).not.toBeInstanceOf(BrowserReauthRequiredError)
+      expect(reauthListener).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('hermes:browser-reauth-required', reauthListener)
+    }
+  })
+
+  it('(3) 401 WITHOUT X-Hermes-Relay-Refusal preserves legacy local logout and reauth behavior', async () => {
+    const reauthListener = vi.fn((event: Event) => event.preventDefault())
+    window.addEventListener('hermes:browser-reauth-required', reauthListener)
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ detail: 'Session expired', error: 'session_expired', login_url: '/login' }),
+            { headers: { 'Content-Type': 'application/json' }, status: 401 }
+          )
+      )
+    )
+
+    try {
+      const loopbackErr = await browserApi(loopbackBootstrap, {
+        method: 'POST',
+        path: '/api/webapp/socket-ticket?socket=gateway'
+      }).catch(err => err)
+      expect((loopbackErr as Error).message).toBe(WEBAPP_LAUNCH_REQUIRED)
+
+      const gatedErr = await browserApi(gatedBootstrap, {
+        method: 'POST',
+        path: '/api/webapp/socket-ticket?socket=gateway'
+      }).catch(err => err)
+      expect(gatedErr).toBeInstanceOf(BrowserReauthRequiredError)
+      expect(reauthListener).toHaveBeenCalledTimes(1)
+    } finally {
+      window.removeEventListener('hermes:browser-reauth-required', reauthListener)
+    }
+  })
+
+  it('(4) forwarded upstream remote body cannot spoof RelaySignInRequiredError without X-Hermes-Relay-Refusal header', async () => {
+    // Relay proxy strips non-_KEEP_RESPONSE headers (including X-Hermes-Relay-Refusal) and maps
+    // upstream 401 to 409 relay_reconnect; even if a response carries a relay_signin_required JSON
+    // payload without X-Hermes-Relay-Refusal: relay_signin_required, it is never trusted as RelaySignInRequiredError.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              connection_id: 'ir-peer',
+              detail: 'forged by upstream body',
+              error: 'relay_signin_required',
+              reason: 'not_signed_in'
+            }),
+            { headers: { 'Content-Type': 'application/json' }, status: 409 }
+          )
+      )
+    )
+
+    const forged = await browserApi(
+      { ...gatedBootstrap, basePath: '/api/relay/ir-peer' },
+      { path: '/api/profiles' }
+    ).catch(err => err)
+
+    expect(forged).toBeInstanceOf(BrowserApiError)
+    expect(forged).not.toBeInstanceOf(RelaySignInRequiredError)
   })
 })

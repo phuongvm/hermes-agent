@@ -343,9 +343,19 @@ def test_invalid_plugin_id_and_other_surfaces_refuse_mint(plugin_webapp, monkeyp
         {"socket": "plugin", "plugin": "a/b"},
         {"socket": "plugin", "plugin": ".."},
         {"socket": "gateway", "plugin": "probe"},
-        {"socket": "relay", "connection_id": "remote-1"},
+        {"socket": "gateway", "connection_id": "remote-1"},
+        {"socket": "relay", "connection_id": "local"},
+        {"socket": "relay", "connection_id": "../bad"},
     ):
         assert client.post("/api/webapp/socket-ticket", params=bad_params, headers=_SESSION).status_code == 400, bad_params
+
+    missing_relay = client.post(
+        "/api/webapp/socket-ticket",
+        params={"socket": "relay", "connection_id": "remote-1"},
+        headers=_SESSION,
+    )
+    assert missing_relay.status_code == 404
+    assert missing_relay.headers.get("x-hermes-relay-refusal") == "relay_not_found"
 
     assert client.post(
         "/api/webapp/socket-ticket",

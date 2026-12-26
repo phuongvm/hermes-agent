@@ -42,6 +42,8 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { load as loadYaml } from 'js-yaml'
+
 import { cloudMachineLink, type CloudMachineLink, normalizeDisconnectedCloudMachines } from './cloud-machines-types'
 import { normalizeRemoteBaseUrl } from './connection-config'
 import {
@@ -355,6 +357,67 @@ export function plainSecrets(
 
 // ── merge rules ────────────────────────────────────────────────────────────
 
+const safeUrl = (url: unknown) => {
+  try {
+    return normalizeRemoteBaseUrl(url)
+  } catch {
+    return null
+  }
+}
+
+function canonicalSelfUrls(selfUrls?: Iterable<string>): Set<string> {
+  const out = new Set<string>()
+
+  if (!selfUrls) {
+    return out
+  }
+
+  for (const raw of selfUrls) {
+    const normalized = safeUrl(raw)
+
+    if (normalized) {
+      out.add(normalized)
+    }
+  }
+
+  return out
+}
+
+export function resolveHostSelfUrls(root: string): Set<string> {
+  const rawUrls: string[] = []
+  const envUrl = String(process.env.HERMES_DASHBOARD_PUBLIC_URL || '').trim()
+
+  if (envUrl) {
+    rawUrls.push(envUrl)
+  }
+
+  try {
+    const config = loadYaml(fs.readFileSync(path.join(root, 'config.yaml'), 'utf8'))
+
+    if (config && typeof config === 'object') {
+      for (const sectionName of ['dashboard', 'webapp'] as const) {
+        const section = (config as Record<string, unknown>)[sectionName]
+
+        if (section && typeof section === 'object') {
+          const pub = (section as Record<string, unknown>).public_url
+
+          if (typeof pub === 'string' && pub.trim()) {
+            rawUrls.push(pub.trim())
+          }
+        }
+      }
+    }
+  } catch {
+    // Absent or unreadable config.yaml: no configured self public URLs.
+  }
+
+  return canonicalSelfUrls(rawUrls)
+}
+
+export interface MergeRegistriesOptions {
+  selfUrls?: Iterable<string>
+}
+
 const urlKey = (value: unknown) =>
   String(value || '')
     .trim()
@@ -387,6 +450,45 @@ function fillMissingSecrets(target: RegistryConnection, source: RegistryConnecti
   return next
 }
 
+function isSelfRelayEntry(entry: RegistryConnection, selfUrls: ReadonlySet<string>): boolean {
+  if (selfUrls.size === 0 || (entry.kind !== 'remote' && entry.kind !== 'cloud')) {
+    return false
+  }
+
+  const canonical = safeUrl(entry.url)
+
+  return Boolean(canonical && selfUrls.has(canonical))
+}
+
+function stripSelfRelayFromStore(
+  store: ConnectionRegistry,
+  selfUrls: ReadonlySet<string>
+): { connections: RegistryConnection[]; lastUsed: string; primary: string } {
+  const removedStoreIds = new Set<string>()
+  const connections: RegistryConnection[] = []
+
+  for (const entry of store.connections) {
+    if (isSelfRelayEntry(entry, selfUrls)) {
+      removedStoreIds.add(entry.id)
+    } else {
+      connections.push({ ...entry })
+    }
+  }
+
+  return {
+    connections,
+    lastUsed: removedStoreIds.has(store.lastUsed) ? LOCAL_CONNECTION_ID : store.lastUsed,
+    primary: removedStoreIds.has(store.primary) ? LOCAL_CONNECTION_ID : store.primary
+  }
+}
+
+function withoutSelfRelayEntries(
+  entries: readonly RegistryConnection[],
+  selfUrls: ReadonlySet<string>
+): RegistryConnection[] {
+  return entries.filter(entry => !isSelfRelayEntry(entry, selfUrls))
+}
+
 /**
  * Merge `incoming` (Desktop's userData registry) into `store` without losing
  * either: same id + same dial identity is one connection (the store's copy
@@ -395,11 +497,16 @@ function fillMissingSecrets(target: RegistryConnection, source: RegistryConnecti
  * Desktop's primary / launchMode / lastUsed are adopted wherever the store's
  * is still the default (a Webapp-created store never chose one).
  */
-export function mergeRegistries(store: ConnectionRegistry, incoming: ConnectionRegistry): ConnectionRegistry {
-  const connections = store.connections.map(c => ({ ...c }))
+export function mergeRegistries(
+  store: ConnectionRegistry,
+  incoming: ConnectionRegistry,
+  options?: MergeRegistriesOptions
+): ConnectionRegistry {
+  const selfUrls = canonicalSelfUrls(options?.selfUrls)
+  const { connections, primary: storePrimary, lastUsed: storeLastUsed } = stripSelfRelayFromStore(store, selfUrls)
   const idMap = new Map<string, string>([[LOCAL_CONNECTION_ID, LOCAL_CONNECTION_ID]])
 
-  for (const entry of incoming.connections) {
+  for (const entry of withoutSelfRelayEntries(incoming.connections, selfUrls)) {
     if (entry.kind === 'local') {
       const local = connections.find(c => c.kind === 'local')
 
@@ -441,8 +548,8 @@ export function mergeRegistries(store: ConnectionRegistry, incoming: ConnectionR
   const quarantined = [...(store.quarantined || []), ...(incoming.quarantined || [])].slice(0, REGISTRY_QUARANTINE_CAP)
   const mapId = (id: string) => idMap.get(id) || LOCAL_CONNECTION_ID
   // A store value still at its default is no one's choice yet; Desktop's is.
-  const primary = store.primary === LOCAL_CONNECTION_ID ? mapId(incoming.primary) : store.primary
-  const lastUsed = store.lastUsed === store.primary ? mapId(incoming.lastUsed) : store.lastUsed
+  const primary = storePrimary === LOCAL_CONNECTION_ID ? mapId(incoming.primary) : storePrimary
+  const lastUsed = storeLastUsed === storePrimary ? mapId(incoming.lastUsed) : storeLastUsed
 
   const disconnectedCloudMachines = normalizeDisconnectedCloudMachines([
     ...(store.disconnectedCloudMachines || []),
@@ -616,14 +723,6 @@ function emptyTokens(doc: null | Partial<TokensDoc>): TokensDoc {
   }
 }
 
-const safeUrl = (url: unknown) => {
-  try {
-    return normalizeRemoteBaseUrl(url)
-  } catch {
-    return null
-  }
-}
-
 function replaceUrlTokens(doc: TokensDoc, url: string, id: string | null, next: NativeTokenSet | null) {
   delete doc.unbound[url]
   delete doc.undecrypted[url]
@@ -715,11 +814,18 @@ function boundSet(set: BoundTokenSet, entry: RegistryConnection | undefined): Na
 function importLegacyTokens(
   legacy: Record<string, LegacyTokenEntry>,
   registry: ConnectionRegistry,
-  tokens: TokensDoc
+  tokens: TokensDoc,
+  selfUrls?: ReadonlySet<string>
 ): number {
   let imported = 0
 
   for (const [baseUrl, { secret, set }] of Object.entries(legacy)) {
+    const canonical = safeUrl(baseUrl)
+
+    if (canonical && selfUrls?.has(canonical)) {
+      continue
+    }
+
     const id = connectionIdForUrl(registry, baseUrl)
 
     if ((id && tokens.tokens[id]) || tokens.unbound[baseUrl] || tokens.undecrypted[baseUrl]) {
@@ -866,15 +972,20 @@ export function createGatewayConnectionsStore(deps: GatewayConnectionsStoreDeps)
         return remember(normalizeRegistry(doc), revisionOf(doc))
       }
 
+      const selfUrls = resolveHostSelfUrls(deps.root)
       const current = doc ? normalizeRegistry(doc) : null
-      const merged = current ? mergeRegistries(current, legacy) : normalizeRegistry(legacy)
+      const merged = current
+        ? mergeRegistries(current, legacy, { selfUrls })
+        : selfUrls.size > 0
+          ? mergeRegistries(normalizeRegistry(null), legacy, { selfUrls })
+          : normalizeRegistry(legacy)
       const quarantinedOverflow = current ? quarantineOverflow(current, legacy) : []
 
       const tokens = withStoreLockSync(tokensFile, tokensOurs => {
         const read = readDoc<TokensDoc>(tokensFile)
         const next = emptyTokens(read.doc)
 
-        if (importLegacyTokens(legacyTokens, merged, next)) {
+        if (importLegacyTokens(legacyTokens, merged, next, selfUrls)) {
           next.revision += 1
           replaceDoc(tokensFile, next, read.corrupt, tokensOurs)
         }

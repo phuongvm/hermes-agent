@@ -54,6 +54,7 @@ def unanswered(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ssh, "SshConnection", Unanswered)
     monkeypatch.setattr(ssh, "resolve_ssh_binary", lambda: "ssh")
+    monkeypatch.setattr(ssh, "default_control_dir", lambda _root: str(tmp_path / "ssh-mux"))
     monkeypatch.setattr(reach, "resolve_target", asked)
     yield served
     served.answer.set()
@@ -226,3 +227,161 @@ def test_windows_serving_host_refuses_ssh_relay_with_controlmaster_reason(tmp_pa
     body = refused.json()
     assert body["error"] == "relay_reconnect" and body["connection_id"] == cid
     assert "OpenSSH ControlMaster" in body["detail"] and "Windows" in body["detail"]
+
+
+def test_check_dial_readiness_validates_existence_tenant_self_relay_oauth_cloud_and_safe_storage(
+    tmp_path, monkeypatch
+):
+    import time
+
+    from hermes_cli import gateway_connections as store
+    from hermes_cli import gateway_connections_oauth as oauth
+    from hermes_cli import webapp_relay_target as reach
+    from hermes_cli.cloud_agents import passes
+
+    served = serve_webapp(tmp_path, monkeypatch)
+    home = tmp_path / ".hermes"
+    (home / "config.yaml").write_text(
+        "dashboard:\n  public_url: https://hermes-dashboard.inspire-robotics.com\n",
+        encoding="utf-8",
+    )
+
+    assert issubclass(reach.RelaySignInRequired, reach.Unreachable)
+    assert issubclass(reach.SelfRelayError, reach.Unreachable)
+    assert issubclass(reach.TenantDeniedError, reach.Unreachable)
+
+    # 1. Missing connection or "local" -> NoSuchConnection
+    with pytest.raises(store.NoSuchConnection):
+        asyncio.run(reach.check_dial_readiness("missing-conn", app_state=served.server.app.state))
+    with pytest.raises(store.NoSuchConnection):
+        asyncio.run(reach.check_dial_readiness("local", app_state=served.server.app.state))
+
+    # Seed pre-existing rows on disk (including self-relay, cross-tenant ptdev, unsigned oauth,
+    # undecrypted safeStorage token-mode, and signed-in oauth peer).
+    locked_env = {"encoding": "safeStorage", "value": "djEwAAAAlocked"}
+    store.store_path().write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "revision": 1,
+                "primary": "self-ir",
+                "connections": [
+                    {"id": "local", "kind": "local", "label": "asus-vb"},
+                    {
+                        "id": "self-ir",
+                        "kind": "remote",
+                        "label": "Self IR",
+                        "url": "https://Hermes-Dashboard.Inspire-Robotics.com:443/",
+                        "authMode": "oauth",
+                    },
+                    {
+                        "id": "ptdev-leak",
+                        "kind": "remote",
+                        "label": "PTDev NUC",
+                        "url": "https://intel-dashboard.ptdev.vip",
+                        "authMode": "oauth",
+                    },
+                    {
+                        "id": "unsigned-ir",
+                        "kind": "remote",
+                        "label": "IR VM 01",
+                        "url": "https://hermes-vm-01-dashboard.inspire-robotics.com",
+                        "authMode": "oauth",
+                    },
+                    {
+                        "id": "dpapi-oauth",
+                        "kind": "remote",
+                        "label": "IR VM 02",
+                        "url": "https://hermes-vm-02-dashboard.inspire-robotics.com",
+                        "authMode": "oauth",
+                    },
+                    {
+                        "id": "dpapi-token",
+                        "kind": "remote",
+                        "label": "IR Pi120",
+                        "url": "https://pi120-dashboard.inspire-robotics.com",
+                        "authMode": "token",
+                        "token": locked_env,
+                    },
+                    {
+                        "id": "ready-ir",
+                        "kind": "remote",
+                        "label": "IR Pi183",
+                        "url": "https://pi183-dashboard.inspire-robotics.com",
+                        "authMode": "oauth",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    store.tokens_path().write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "revision": 1,
+                "tokens": {
+                    "ready-ir": {
+                        "accessToken": "valid-ir-bearer",
+                        "refreshToken": "valid-ir-refresh",
+                        "expiresAt": int(time.time()) + 3600,
+                        "provider": "oidc",
+                        "userId": "ted",
+                        "baseUrl": "https://pi183-dashboard.inspire-robotics.com",
+                    }
+                },
+                "unbound": {},
+                "undecrypted": {
+                    "https://hermes-vm-02-dashboard.inspire-robotics.com": locked_env,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Cross-tenant -> TenantDeniedError
+    with pytest.raises(reach.TenantDeniedError):
+        asyncio.run(reach.check_dial_readiness("ptdev-leak", app_state=served.server.app.state))
+
+    # 3. Self-relay -> SelfRelayError (even after read_registry(heal_persist=True) quarantines it!)
+    with pytest.raises(reach.SelfRelayError):
+        asyncio.run(reach.check_dial_readiness("self-ir", app_state=served.server.app.state))
+    store.read_registry(heal_persist=True, app_state=served.server.app.state)
+    with pytest.raises(reach.SelfRelayError):
+        asyncio.run(reach.check_dial_readiness("self-ir", app_state=served.server.app.state))
+    with pytest.raises(reach.TenantDeniedError):
+        asyncio.run(reach.check_dial_readiness("ptdev-leak", app_state=served.server.app.state))
+
+    # 4. Unsigned OAuth & undecrypted DPAPI OAuth -> RelaySignInRequired(reason="not_signed_in")
+    for cid in ("unsigned-ir", "dpapi-oauth"):
+        with pytest.raises(reach.RelaySignInRequired) as exc_info:
+            asyncio.run(reach.check_dial_readiness(cid, app_state=served.server.app.state))
+        assert exc_info.value.reason == "not_signed_in"
+
+    # 5. Undecrypted safeStorage token-mode -> RelaySignInRequired(reason="missing_credential")
+    with pytest.raises(reach.RelaySignInRequired) as token_exc:
+        asyncio.run(reach.check_dial_readiness("dpapi-token", app_state=served.server.app.state))
+    assert token_exc.value.reason == "missing_credential"
+
+    # 6. Signed-in OAuth peer -> Target returned
+    target = asyncio.run(reach.check_dial_readiness("ready-ir", app_state=served.server.app.state))
+    assert target.connection_id == "ready-ir"
+    assert target.bearer == "valid-ir-bearer"
+
+    # 7. Transient upstream OAuth refresh outage -> generic Unreachable (not RelaySignInRequired)
+    def fail_refresh(_cid, *, rejected_token=""):
+        raise oauth.OAuthSignInError("upstream 503 during token refresh")
+
+    monkeypatch.setattr(oauth, "ensure_access_token", fail_refresh)
+    with pytest.raises(reach.Unreachable) as outage_exc:
+        asyncio.run(reach.check_dial_readiness("unsigned-ir", app_state=served.server.app.state))
+    assert not isinstance(outage_exc.value, reach.RelaySignInRequired)
+
+    # 8. Cloud PassRefused sign-in code -> SignInRequired
+    def refuse_pass(_entry, _rejected, _bg, _actor):
+        raise passes.PassRefused("Portal sign-in needed", "portal_signin_required")
+
+    monkeypatch.setattr(passes, "target", refuse_pass)
+    with pytest.raises(reach.SignInRequired) as cloud_exc:
+        asyncio.run(reach.check_dial_readiness("ready-ir", app_state=served.server.app.state, actor_token="act"))
+    assert cloud_exc.value.reason == "portal_signin_required"
