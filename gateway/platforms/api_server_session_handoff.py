@@ -1785,34 +1785,34 @@ async def _admit_validated_handoff(
     return receipt, replayed, queue_position
 
 
-async def handle_session_handoff(
+def _authenticate_and_check_handoff_enabled(
     adapter: Any,
     request: web.Request,
     *,
-    authority: Any = None,
     config_loader: Callable[[], Mapping[str, Any]] | None = None,
-) -> web.Response:
-    """`POST /api/sessions/{session_id}/handoff` handler."""
-    # 1. Explicit API_SERVER_KEY authentication FIRST (before config check or body parse)
+) -> tuple[web.Response | None, tuple[str, ...]]:
+    """Run `_check_auth` FIRST, then fail-closed `is_operator_handoff_enabled` check."""
     auth_err = adapter._check_auth(request)
     if auth_err is not None:
-        return auth_err
+        return auth_err, ()
     expected_key_fn = getattr(adapter, "_expected_api_key", None)
     expected_key = expected_key_fn() if callable(expected_key_fn) else ""
     if callable(expected_key_fn) and not expected_key:
         auth_failed_fn = getattr(adapter, "_auth_failed_response", None)
         if callable(auth_failed_fn):
-            return auth_failed_fn()
-        return _error_json(
-            "Invalid gateway API key (API_SERVER_KEY)",
-            401,
-            code="gateway_auth_failed",
-            err_type="gateway_auth_error",
+            return auth_failed_fn(), ()
+        return (
+            _error_json(
+                "Invalid gateway API key (API_SERVER_KEY)",
+                401,
+                code="gateway_auth_failed",
+                err_type="gateway_auth_error",
+            ),
+            (),
         )
 
     secrets: tuple[str, ...] = (expected_key,) if expected_key else ()
 
-    # 2. Dual opt-in config toggle fail-closed
     loader = config_loader or getattr(adapter, "_handoff_config_loader", None)
     if loader is None:
         from hermes_cli.config import load_config as loader
@@ -1821,13 +1821,146 @@ async def handle_session_handoff(
     except Exception:
         cfg = None
     if not is_operator_handoff_enabled(cfg):
-        return _error_json(
-            "Operator session handoff is disabled; set gateway.api_server.allow_operator_handoff: true to enable.",
-            403,
-            code="handoff_disabled",
-            err_type="permission_error",
-            secrets=secrets,
+        return (
+            _error_json(
+                "Operator session handoff is disabled; set gateway.api_server.allow_operator_handoff: true to enable.",
+                403,
+                code="handoff_disabled",
+                err_type="permission_error",
+                secrets=secrets,
+            ),
+            secrets,
         )
+    return None, secrets
+
+
+def _read_handoff_admission_status(
+    authority: Any,
+    *,
+    session_id: str,
+    admission_id: str,
+) -> dict[str, Any]:
+    """Read live `session_admissions` or terminal tombstone status for a handoff admission."""
+    store, holder = _authority_store_and_holder(authority)
+    if store is None or holder is None:
+        admitted_mem: dict[str, tuple[str, str, AdmissionReceipt]] = (
+            getattr(authority, "_handoff_admitted_keys", None) or {}
+        )
+        for prev_sid, _prev_fp, prev_receipt in admitted_mem.values():
+            if prev_receipt.admission_id == admission_id and prev_sid == session_id:
+                status = str(prev_receipt.status)
+                return {
+                    "ok": True,
+                    "admission_id": admission_id,
+                    "session_id": session_id,
+                    "status": status,
+                    "outcome": prev_receipt.outcome,
+                    "queue_position": 1 if status == "queued" else 0,
+                    "transcript_mark": None,
+                }
+        raise HandoffError(404, "not_found", f"Handoff admission not found: {admission_id}")
+
+    from persistence.sqlite.authority._runtime import terminal_admission
+    from persistence.sqlite.conversation._store.local import local_lineage_owner
+
+    logical_fn = getattr(authority, "logical_owner", None)
+    logical_root = logical_fn(session_id) if callable(logical_fn) else session_id
+    own_profile = store.sessions.store_owner() or "default"
+
+    with holder._read_ctx() as conn:
+        raw_live = conn.execute(
+            "SELECT * FROM session_admissions WHERE admission_id=?",
+            (admission_id,),
+        ).fetchone()
+        row: dict[str, Any] | None = (
+            dict(raw_live) if raw_live is not None else terminal_admission(conn, admission_id)
+        )
+        if not isinstance(row, dict):
+            raise HandoffError(404, "not_found", f"Handoff admission not found: {admission_id}")
+
+        raw_payload = row.get("payload_json")
+        payload: dict[str, Any] = {}
+        if isinstance(raw_payload, str) and raw_payload:
+            with suppress(TypeError, ValueError):
+                decoded = json.loads(raw_payload)
+                if isinstance(decoded, dict):
+                    payload = decoded
+        elif isinstance(row.get("payload"), Mapping):
+            payload = dict(row["payload"])
+
+        is_handoff = "handoff_provenance_v1" in payload or (
+            row.get("principal_id") == "api-operator"
+            and str(row.get("request_id") or "").startswith("handoff:")
+        )
+        if not is_handoff:
+            raise HandoffError(404, "not_found", f"Handoff admission not found: {admission_id}")
+
+        target_sid = str(row.get("target_session_id") or "")
+        if not target_sid:
+            raise HandoffError(404, "not_found", f"Handoff admission not found: {admission_id}")
+
+        for probe_sid in dict.fromkeys((session_id, target_sid)):
+            sess_row = conn.execute(
+                "SELECT profile_name FROM sessions WHERE id=?",
+                (probe_sid,),
+            ).fetchone()
+            if sess_row is not None and sess_row["profile_name"] not in (None, "", own_profile):
+                raise HandoffError(404, "not_found", f"Session not found: {session_id}")
+
+        if session_id != target_sid:
+            req_sess_exists = (
+                conn.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone()
+                is not None
+            )
+            if not req_sess_exists:
+                raise HandoffError(404, "not_found", f"Session not found: {session_id}")
+            resolved_owner = local_lineage_owner(conn, logical_root or session_id)
+            if resolved_owner != target_sid:
+                raise HandoffError(404, "not_found", f"Handoff admission not found: {admission_id}")
+
+        status = str(row.get("status") or "")
+        outcome_raw = row.get("outcome")
+        outcome = str(outcome_raw) if isinstance(outcome_raw, str) and outcome_raw else None
+        raw_mark = row.get("transcript_mark")
+        transcript_mark = int(raw_mark) if _is_strict_int(raw_mark) else None
+
+        queue_position = 0
+        if status == "queued" and raw_live is not None:
+            raw_seq = row.get("seq")
+            if _is_strict_int(raw_seq):
+                q_row = conn.execute(
+                    "SELECT COUNT(*) FROM session_admissions WHERE target_session_id=? AND status='queued' AND seq<=?",
+                    (target_sid, int(raw_seq)),
+                ).fetchone()
+                queue_position = max(1, int(q_row[0]) if q_row is not None else 1)
+            else:
+                queue_position = 1
+
+    return {
+        "ok": True,
+        "admission_id": str(row.get("admission_id") or admission_id),
+        "session_id": session_id,
+        "status": status,
+        "outcome": outcome,
+        "queue_position": queue_position,
+        "transcript_mark": transcript_mark,
+    }
+
+
+async def handle_session_handoff(
+    adapter: Any,
+    request: web.Request,
+    *,
+    authority: Any = None,
+    config_loader: Callable[[], Mapping[str, Any]] | None = None,
+) -> web.Response:
+    """`POST /api/sessions/{session_id}/handoff` handler."""
+    # 1-2. Explicit API_SERVER_KEY authentication FIRST, then dual opt-in config toggle fail-closed
+    gate_err, secrets = _authenticate_and_check_handoff_enabled(
+        adapter, request, config_loader=config_loader
+    )
+    if gate_err is not None:
+        return gate_err
 
     # 3. Validate URL session_id & parse JSON body
     session_id = str(request.match_info.get("session_id") or "").strip()
@@ -1951,6 +2084,71 @@ async def handle_session_handoff(
     return web.json_response(response_payload, status=202, headers=headers)
 
 
+async def handle_session_handoff_status(
+    adapter: Any,
+    request: web.Request,
+    *,
+    authority: Any = None,
+    config_loader: Callable[[], Mapping[str, Any]] | None = None,
+) -> web.Response:
+    """`GET /api/sessions/{session_id}/handoff/{admission_id}` read-only admission status handler."""
+    gate_err, secrets = _authenticate_and_check_handoff_enabled(
+        adapter, request, config_loader=config_loader
+    )
+    if gate_err is not None:
+        return gate_err
+
+    session_id = str(request.match_info.get("session_id") or "").strip()
+    if (
+        not session_id
+        or not _is_printable_token(session_id, max_len=256)
+        or _is_path_unsafe(session_id)
+    ):
+        return _error_json(
+            "Invalid session ID",
+            400,
+            code="invalid_session_id",
+            secrets=secrets,
+        )
+
+    raw_admission_id = str(request.match_info.get("admission_id") or "")
+    if (
+        not raw_admission_id
+        or not _is_printable_token(raw_admission_id, max_len=256)
+        or any(ch.isspace() for ch in raw_admission_id)
+        or _is_path_unsafe(raw_admission_id)
+    ):
+        return _error_json(
+            "Invalid admission ID",
+            400,
+            code="invalid_admission_id",
+            secrets=secrets,
+        )
+
+    resolved_authority = authority if authority is not None else _resolve_authority(adapter)
+    if resolved_authority is None:
+        return _error_json(
+            "SessionAuthority is unavailable on this listener",
+            503,
+            code="session_authority_unavailable",
+            err_type="server_error",
+            secrets=secrets,
+            headers={"Retry-After": "1"},
+        )
+
+    try:
+        status_doc = await asyncio.to_thread(
+            _read_handoff_admission_status,
+            resolved_authority,
+            session_id=session_id,
+            admission_id=raw_admission_id,
+        )
+    except (HandoffError, AuthorityRefusal, *STORE_FAILURES, sqlite3.Error, OSError) as exc:
+        return _handoff_exception_response(exc, secrets=secrets)
+
+    return web.json_response(scrub_mapping(status_doc, secrets), status=200)
+
+
 def _handoff_route(adapter: Any):
     async def _handler(request: web.Request) -> web.Response:
         return await handle_session_handoff(adapter, request)
@@ -1958,7 +2156,15 @@ def _handoff_route(adapter: Any):
     return _handler
 
 
+def _handoff_status_route(adapter: Any):
+    async def _handler(request: web.Request) -> web.Response:
+        return await handle_session_handoff_status(adapter, request)
+
+    return _handler
+
+
 def _http_routes(adapter: Any) -> list[tuple[str, str, Any]]:
     return [
         ("POST", "/api/sessions/{session_id}/handoff", _handoff_route(adapter)),
+        ("GET", "/api/sessions/{session_id}/handoff/{admission_id}", _handoff_status_route(adapter)),
     ]

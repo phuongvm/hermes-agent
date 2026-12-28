@@ -8,6 +8,7 @@ for GatewayRunner (mixin bound via the MRO).
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING
 import asyncio
 import contextlib
@@ -41,6 +42,11 @@ logger = logging.getLogger("gateway.run")
 # A local session's ``pre_command`` (gateway/session_commands.py), awaited by the mid-run dispatch once it
 # accepts a command and before it acts, so a refused one fires nothing. Unset on messaging.
 BUSY_ACCEPTED: contextvars.ContextVar = contextvars.ContextVar("busy_accepted", default=None)
+
+_HANDOFF_SLOT_WAIT_TIMEOUT_S = 300.0
+_HANDOFF_SLOT_WAIT_INITIAL_S = 0.05
+_HANDOFF_SLOT_WAIT_MAX_S = 1.0
+_HANDOFF_SLOT_WAIT_MIN_S = 0.01
 
 
 async def _busy_accepted() -> None:
@@ -590,8 +596,122 @@ class GatewayBusySessionMixin:
         active_count = self._running_agent_count()
         if active_count < max_sessions:
             return None
-        from hermes_cli.active_sessions import active_session_limit_message
-        return active_session_limit_message(active_count, max_sessions)
+        from hermes_cli.active_sessions import (
+            MAX_CONCURRENT_SESSIONS,
+            ActiveSessionRefusal,
+            active_session_limit_message,
+        )
+        return ActiveSessionRefusal(
+            active_session_limit_message(active_count, max_sessions),
+            MAX_CONCURRENT_SESSIONS,
+        )
+
+    @staticmethod
+    def _is_max_concurrent_sessions_refusal(limit_message: Optional[str]) -> bool:
+        if limit_message is None:
+            return False
+        from hermes_cli.active_sessions import MAX_CONCURRENT_SESSIONS
+        reason = getattr(limit_message, "reason", None)
+        if reason is not None:
+            return reason == MAX_CONCURRENT_SESSIONS
+        return str(limit_message).startswith("Hermes is at the active session limit (")
+
+    def _should_wait_for_handoff_session_slot(self, limit_message: Optional[str]) -> bool:
+        if not self._is_max_concurrent_sessions_refusal(limit_message):
+            return False
+        from gateway.session_operator import admission_handoff_provenance
+        prov = admission_handoff_provenance()
+        return prov is not None and prov.get("authority_active", True) is not False
+
+    def _resolve_handoff_slot_wait_timeout(self) -> float:
+        raw = getattr(self, "_handoff_slot_wait_timeout_s", None)
+        if raw is None:
+            cfg = getattr(self, "config", None)
+            if isinstance(cfg, dict):
+                raw = cfg.get("handoff_slot_wait_timeout_s")
+                if raw is None and isinstance(cfg.get("gateway"), dict):
+                    raw = cfg["gateway"].get("handoff_slot_wait_timeout_s")
+            elif cfg is not None:
+                raw = getattr(cfg, "handoff_slot_wait_timeout_s", None)
+        if raw is None or isinstance(raw, bool):
+            return _HANDOFF_SLOT_WAIT_TIMEOUT_S
+        try:
+            parsed = float(raw)
+        except (TypeError, ValueError):
+            return _HANDOFF_SLOT_WAIT_TIMEOUT_S
+        if not math.isfinite(parsed):
+            return _HANDOFF_SLOT_WAIT_TIMEOUT_S
+        return parsed if parsed >= 0.0 else 0.0
+
+    def _handoff_slot_wait_abort_reason(self) -> Optional[str]:
+        if getattr(self, "_draining", False):
+            return "draining"
+        if getattr(self, "_external_drain_active", False):
+            return "external_drain_active"
+        if not getattr(self, "_running", True):
+            return "not_running"
+        return None
+
+    async def _await_handoff_active_session_slot(
+        self, session_key: str, source: SessionSource, initial_limit_message: str
+    ) -> tuple[Any, Optional[str]]:
+        """Await a free active-session slot via bounded async backoff for an admitted handoff."""
+        timeout_s = self._resolve_handoff_slot_wait_timeout()
+        abort = self._handoff_slot_wait_abort_reason()
+        if abort is not None or timeout_s <= 0.0:
+            logger.warning(
+                "Aborting handoff active-session slot wait for %s (%s)",
+                session_key,
+                abort or f"timeout={timeout_s:.2f}s",
+            )
+            return None, initial_limit_message
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        delay = max(
+            _HANDOFF_SLOT_WAIT_MIN_S,
+            float(getattr(self, "_handoff_slot_wait_initial_s", _HANDOFF_SLOT_WAIT_INITIAL_S)),
+        )
+        max_delay = max(
+            delay,
+            float(getattr(self, "_handoff_slot_wait_max_s", _HANDOFF_SLOT_WAIT_MAX_S)),
+        )
+        last_limit_message: Optional[str] = initial_limit_message
+        logger.info(
+            "Handoff admission for session %s waiting up to %.1fs for a free active-session slot",
+            session_key,
+            timeout_s,
+        )
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                logger.warning(
+                    "Timed out waiting %.1fs for active-session slot for handoff on session %s",
+                    timeout_s,
+                    session_key,
+                )
+                return None, last_limit_message
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 2.0, max_delay)
+
+            abort = self._handoff_slot_wait_abort_reason()
+            if abort is not None:
+                logger.warning(
+                    "Aborting handoff active-session slot wait for %s (%s)",
+                    session_key,
+                    abort,
+                )
+                return None, last_limit_message
+
+            if self._is_session_running(session_key):
+                return None, None
+
+            lease, limit_message = self._claim_active_session_slot(session_key, source)
+            if limit_message is None:
+                return lease, None
+            last_limit_message = limit_message
+            if not self._is_max_concurrent_sessions_refusal(limit_message):
+                return None, limit_message
 
     def _claim_active_session_slot(
         self, session_key: str, source: SessionSource

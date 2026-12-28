@@ -2031,5 +2031,709 @@ class TestDeliveryModeAdmissionReplayAndClosure:
             close_stores_under(tmp_path)
 
 
+async def _build_live_runner_handoff_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    max_concurrent_sessions: int | None = 1,
+):
+    """Build a real `GatewayRunner` + `SessionAuthority` + `APIServerAdapter` harness."""
+    from gateway import run as gw_run
+    from gateway.run import GatewayRunner
 
+    home = tmp_path / "hermes_home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(
+        gw_run,
+        "_load_gateway_config",
+        lambda *_a, **_kw: {"platform_toolsets": {"cli": [], "desktop": []}},
+    )
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda *_a, **_kw: ENABLED_CANONICAL_CFG)
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
+    monkeypatch.setattr("approval.slash_confirm.get_pending", lambda *_a, **_kw: None)
+    monkeypatch.setattr("approval.slash_confirm.clear_if_stale", lambda *_a, **_kw: None)
+    monkeypatch.setattr("approval.gate.has_blocking_approval", lambda *_a, **_kw: False)
+
+    gw_cfg = GatewayConfig(
+        sessions_dir=home / "sessions",
+        multiplex_profiles=False,
+        max_concurrent_sessions=max_concurrent_sessions,
+    )
+    runner = GatewayRunner(gw_cfg)
+    runner._running = True
+    runner._is_user_authorized = lambda _source: True
+
+    authority = await initialize_session_authority(
+        runner, profile_id=str(home), instance_id="test-live-runner-handoff"
+    )
+    adapter = APIServerAdapter(
+        PlatformConfig(enabled=True, extra={"host": "127.0.0.1", "port": 0, "key": API_KEY})
+    )
+    adapter.gateway_runner = runner
+    runner.adapters[Platform.API_SERVER] = adapter
+
+    app = web.Application(middlewares=[adapter._make_profile_prefix_middleware()])
+    for method, path, handler in adapter._http_route_table():
+        app.router.add_route(method, path, handler)
+        app.router.add_route(method, f"/p/{{profile}}{path}", handler)
+
+    owner_caps = frozenset(
+        {"session:create", "session:read", "session:submit", "session:control"}
+    )
+    owner_actor = SessionActor("uid:1000", str(home), owner_caps, "desktop-ws")
+    desktop_ref = create_local_session(
+        authority,
+        owner_actor,
+        {
+            "request_id": "create-live-desktop-1",
+            "source": "gui",
+            "cwd": str(home),
+            "model": "fixture-model",
+            "toolsets": [],
+        },
+    )
+    _db(authority)._execute_write(
+        lambda conn: conn.execute(
+            "UPDATE sessions SET source='desktop' WHERE id=?",
+            (desktop_ref.session_id,),
+        )
+    )
+    return home, app, runner, authority, owner_actor, desktop_ref.session_id
+
+
+async def _wait_for_terminal_admission(
+    authority: Any, session_id: str, admission_id: str, *, timeout: float = 4.0
+) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        rows = list_session_admissions(_db(authority), session_id=session_id, pending_only=False)
+        for row in rows:
+            if row["admission_id"] == admission_id and row["status"] == "terminal":
+                return row
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"Admission {admission_id} did not settle terminal within {timeout}s")
+
+
+class TestHandoffConcurrencySlotWaitAndFailClosed:
+    @pytest.mark.asyncio
+    async def test_handoff_awaits_free_active_session_slot_at_max_concurrent_sessions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gateway.session_results import execution_result
+        from hermes_cli.active_sessions import (
+            active_session_registry_snapshot,
+            try_acquire_active_session,
+        )
+
+        home, app, runner, authority, _owner, desktop_sid = await _build_live_runner_handoff_harness(
+            tmp_path, monkeypatch, max_concurrent_sessions=1
+        )
+        executed_turns: list[tuple[str, dict[str, Any] | None]] = []
+
+        async def _stub_agent_turn(event: Any, source: Any, quick_key: str, run_generation: int) -> str:
+            from gateway.session_operator import admission_handoff_provenance
+
+            executed_turns.append((event.text, admission_handoff_provenance()))
+            captured = execution_result.get()
+            if captured is not None:
+                captured["result"] = {"final_response": "handoff-executed-ok", "messages": []}
+            return "handoff-executed-ok"
+
+        monkeypatch.setattr(runner, "_handle_message_with_agent", _stub_agent_turn)
+
+        # Hold the single global active-session slot via another open session; release ONLY after
+        # the handoff turn's first _claim_active_session_slot deterministically hits MAX_CONCURRENT_SESSIONS.
+        other_lease, refusal = try_acquire_active_session(
+            session_id="other-desktop-session-busy",
+            surface="desktop",
+            config={"max_concurrent_sessions": 1},
+            registry_home=home,
+        )
+        assert other_lease is not None and refusal is None
+
+        first_refusal_seen = asyncio.Event()
+        orig_claim_slot = runner._claim_active_session_slot
+
+        def _observed_claim_slot(session_key: str, source: Any) -> tuple[Any, str | None]:
+            lease_res, limit_msg = orig_claim_slot(session_key, source)
+            if limit_msg is not None and not first_refusal_seen.is_set():
+                first_refusal_seen.set()
+            return lease_res, limit_msg
+
+        monkeypatch.setattr(runner, "_claim_active_session_slot", _observed_claim_slot)
+
+        async def _release_other_slot_after_first_refusal() -> None:
+            await asyncio.wait_for(first_refusal_seen.wait(), timeout=4.0)
+            await asyncio.sleep(0.05)
+            other_lease.release()
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                release_task = asyncio.create_task(_release_other_slot_after_first_refusal())
+                resp = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(idempotency_key="idem-slot-wait-1", correlation_id="corr-slot-wait-1"),
+                    headers=_auth_headers(),
+                )
+                assert resp.status == 202
+                admission_id = (await resp.json())["admission_id"]
+                await release_task
+
+                settled = await _wait_for_terminal_admission(authority, desktop_sid, admission_id)
+                assert first_refusal_seen.is_set()
+                assert len(executed_turns) == 1
+                assert executed_turns[0][1] is not None
+                assert settled["outcome"] == "completed"
+                await asyncio.sleep(0.05)
+                assert active_session_registry_snapshot(registry_home=home) == []
+        finally:
+            if not other_lease.released:
+                other_lease.release()
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_unexecuted_handoff_settles_fail_closed_with_warning(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import logging
+
+        _home, app, runner, authority, _owner, desktop_sid = await _build_live_runner_handoff_harness(
+            tmp_path, monkeypatch, max_concurrent_sessions=1
+        )
+        # Simulate _handle_message returning early without executing TurnRunner (result is None).
+        async def _early_refusal(_event: Any) -> str:
+            return "Hermes is at the active session limit (1/1). Try again when another session finishes."
+
+        monkeypatch.setattr(runner, "_handle_message", _early_refusal)
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                with caplog.at_level(logging.WARNING, logger="gateway.session_ingress"):
+                    resp = await client.post(
+                        f"/api/sessions/{desktop_sid}/handoff",
+                        json=_valid_envelope(idempotency_key="idem-fail-closed-1", correlation_id="corr-fail-closed-1"),
+                        headers=_auth_headers(),
+                    )
+                    assert resp.status == 202
+                    admission_id = (await resp.json())["admission_id"]
+                    settled = await _wait_for_terminal_admission(authority, desktop_sid, admission_id)
+
+                assert settled["outcome"] == "failed"
+                warn_msgs = [
+                    rec.getMessage()
+                    for rec in caplog.records
+                    if rec.name == "gateway.session_ingress" and rec.levelno >= logging.WARNING
+                ]
+                assert any(admission_id in msg for msg in warn_msgs)
+        finally:
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "abort_mode",
+        ["timeout", "draining", "external_drain_active", "not_running"],
+    )
+    async def test_slot_wait_aborts_cleanly_without_leaking_leases_and_fails_closed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        abort_mode: str,
+    ) -> None:
+        from hermes_cli.active_sessions import (
+            active_session_registry_snapshot,
+            try_acquire_active_session,
+        )
+
+        home, app, runner, authority, _owner, desktop_sid = await _build_live_runner_handoff_harness(
+            tmp_path, monkeypatch, max_concurrent_sessions=1
+        )
+        runner._handoff_slot_wait_initial_s = 0.02
+        runner._handoff_slot_wait_max_s = 0.04
+        runner._handoff_slot_wait_timeout_s = 0.06 if abort_mode == "timeout" else 3.0
+
+        agent_called = False
+
+        async def _boom_agent(*_a: Any, **_kw: Any) -> str:
+            nonlocal agent_called
+            agent_called = True
+            raise AssertionError("Agent turn must not run when slot-wait aborts")
+
+        monkeypatch.setattr(runner, "_handle_message_with_agent", _boom_agent)
+
+        other_lease, refusal = try_acquire_active_session(
+            session_id="other-busy-holder",
+            surface="desktop",
+            config={"max_concurrent_sessions": 1},
+            registry_home=home,
+        )
+        assert other_lease is not None and refusal is None
+
+        first_refusal_seen = asyncio.Event()
+        orig_claim_slot = runner._claim_active_session_slot
+
+        def _observed_claim_slot(session_key: str, source: Any) -> tuple[Any, str | None]:
+            lease_res, limit_msg = orig_claim_slot(session_key, source)
+            if limit_msg is not None and not first_refusal_seen.is_set():
+                first_refusal_seen.set()
+            return lease_res, limit_msg
+
+        monkeypatch.setattr(runner, "_claim_active_session_slot", _observed_claim_slot)
+
+        async def _trigger_abort_mid_wait() -> None:
+            await asyncio.wait_for(first_refusal_seen.wait(), timeout=4.0)
+            await asyncio.sleep(0.01)
+            if abort_mode == "draining":
+                runner._draining = True
+            elif abort_mode == "external_drain_active":
+                runner._external_drain_active = True
+            elif abort_mode == "not_running":
+                runner._running = False
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                abort_task = asyncio.create_task(_trigger_abort_mid_wait())
+                resp = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(
+                        idempotency_key=f"idem-abort-{abort_mode}",
+                        correlation_id=f"corr-abort-{abort_mode}",
+                    ),
+                    headers=_auth_headers(),
+                )
+                assert resp.status == 202
+                admission_id = (await resp.json())["admission_id"]
+                await abort_task
+
+                settled = await _wait_for_terminal_admission(authority, desktop_sid, admission_id)
+                assert settled["outcome"] == "failed"
+                assert not agent_called
+
+                # Only the pre-existing other_lease remains; zero leaked handoff leases!
+                snap = active_session_registry_snapshot(registry_home=home)
+                assert [entry["lease_id"] for entry in snap] == [other_lease.lease_id]
+        finally:
+            if not other_lease.released:
+                other_lease.release()
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_non_handoff_turns_preserve_immediate_max_concurrent_sessions_refusal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gateway.platforms.event import MessageEvent, MessageType
+        from gateway.session import SessionSource
+        from hermes_cli.active_sessions import try_acquire_active_session
+
+        home, _app, runner, _authority, _owner, _desktop_sid = await _build_live_runner_handoff_harness(
+            tmp_path, monkeypatch, max_concurrent_sessions=1
+        )
+        # Disable authority routing on this direct inbound probe to exercise runner._handle_message slot check directly
+        runner.session_authority = None
+        runner.session_authorities = None
+        runner._handoff_slot_wait_timeout_s = 2.0
+
+        other_lease, refusal = try_acquire_active_session(
+            session_id="other-busy-holder-non-handoff",
+            surface="desktop",
+            config={"max_concurrent_sessions": 1},
+            registry_home=home,
+        )
+        assert other_lease is not None and refusal is None
+
+        claim_calls = 0
+        orig_claim = runner._claim_active_session_slot
+
+        def _counting_claim(session_key: str, source: Any) -> tuple[Any, str | None]:
+            nonlocal claim_calls
+            claim_calls += 1
+            return orig_claim(session_key, source)
+
+        monkeypatch.setattr(runner, "_claim_active_session_slot", _counting_claim)
+
+        try:
+            tg_event = MessageEvent(
+                text="ordinary telegram message",
+                message_type=MessageType.TEXT,
+                source=SessionSource(
+                    platform=Platform.TELEGRAM,
+                    chat_id="tg-chat-99",
+                    chat_type="dm",
+                    user_id="tg-user-99",
+                ),
+            )
+            reply = await runner._handle_message(tg_event)
+            assert isinstance(reply, str) and "(1/1)" in reply
+            assert claim_calls == 1
+        finally:
+            if not other_lease.released:
+                other_lease.release()
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_in_process_concurrent_session_finishes_on_same_loop_and_unblocks_waiting_handoff(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gateway.session_results import execution_result
+        from hermes_cli.active_sessions import active_session_registry_snapshot
+
+        home, app, runner, authority, owner_actor, desktop_sid = await _build_live_runner_handoff_harness(
+            tmp_path, monkeypatch, max_concurrent_sessions=1
+        )
+        runner._handoff_slot_wait_initial_s = 0.02
+        runner._handoff_slot_wait_max_s = 0.05
+
+        other_ref = create_local_session(
+            authority,
+            owner_actor,
+            {
+                "request_id": "create-live-desktop-2",
+                "source": "gui",
+                "cwd": str(home),
+                "model": "fixture-model",
+                "toolsets": [],
+            },
+        )
+
+        first_turn_running = asyncio.Event()
+        allow_first_turn_exit = asyncio.Event()
+        turn_order: list[str] = []
+
+        async def _concurrent_turns(event: Any, source: Any, quick_key: str, run_generation: int) -> str:
+            if "FIRST_SESSION_HOLD" in event.text:
+                turn_order.append("first:start")
+                first_turn_running.set()
+                await allow_first_turn_exit.wait()
+                turn_order.append("first:end")
+                reply_text = "first-done"
+            else:
+                turn_order.append("handoff:run")
+                reply_text = "handoff-done"
+            captured = execution_result.get()
+            if captured is not None:
+                captured["result"] = {"final_response": reply_text, "messages": []}
+            return reply_text
+
+        monkeypatch.setattr(runner, "_handle_message_with_agent", _concurrent_turns)
+
+        try:
+            # Start an active in-process turn on other_ref occupying _running_agents (1/1)
+            first_receipt = await authority.submit(
+                owner_actor,
+                Submission(
+                    request_id="req-first-hold",
+                    ref=other_ref,
+                    intent="queue",
+                    payload={"text": "FIRST_SESSION_HOLD"},
+                ),
+            )
+            await asyncio.wait_for(first_turn_running.wait(), timeout=4.0)
+            assert runner._running_agent_count() == 1
+
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(
+                        idempotency_key="idem-inproc-wait",
+                        correlation_id="corr-inproc-wait",
+                    ),
+                    headers=_auth_headers(),
+                )
+                assert resp.status == 202
+                handoff_adm = (await resp.json())["admission_id"]
+
+                # Give the handoff drain a tick so it hits _active_session_limit_message and enters async slot-wait
+                await asyncio.sleep(0.05)
+                allow_first_turn_exit.set()
+
+                await _wait_for_terminal_admission(authority, other_ref.session_id, first_receipt.admission_id)
+                settled = await _wait_for_terminal_admission(authority, desktop_sid, handoff_adm)
+                assert settled["outcome"] == "completed"
+                assert turn_order == ["first:start", "first:end", "handoff:run"]
+
+                status_resp = await client.get(
+                    f"/api/sessions/{desktop_sid}/handoff/{handoff_adm}",
+                    headers=_auth_headers(),
+                )
+                assert status_resp.status == 200
+                assert (await status_resp.json())["outcome"] == "completed"
+
+                await asyncio.sleep(0.05)
+                assert active_session_registry_snapshot(registry_home=home) == []
+        finally:
+            allow_first_turn_exit.set()
+            close_stores_under(tmp_path)
+
+
+class TestHandoffAdmissionStatusRoute:
+    @pytest.mark.asyncio
+    async def test_status_route_enforces_auth_first_then_config_toggle_then_id_validation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_calls = 0
+        cfg_box: list[dict[str, Any]] = [{}]
+
+        def _tracked_config(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            nonlocal config_calls
+            config_calls += 1
+            return cfg_box[0]
+
+        app, _adapter, _authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch
+        )
+        monkeypatch.setattr("hermes_cli.config.load_config", _tracked_config)
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                # 1. Missing/wrong auth -> 401 BEFORE config loader runs
+                for bad_headers in ({}, {"Authorization": "Bearer wrong-token"}):
+                    r_unauth = await client.get(
+                        f"/api/sessions/{desktop_sid}/handoff/adm-123",
+                        headers=bad_headers,
+                    )
+                    assert r_unauth.status == 401
+                    assert _extract_code(await r_unauth.json()) == "gateway_auth_failed"
+                assert config_calls == 0
+
+                # 2. Disabled allow_operator_handoff -> 403 fail-closed
+                r_disabled = await client.get(
+                    f"/api/sessions/{desktop_sid}/handoff/adm-123",
+                    headers=_auth_headers(),
+                )
+                assert r_disabled.status == 403
+                assert _extract_code(await r_disabled.json()) == "handoff_disabled"
+                assert config_calls == 1
+
+                # 3. Enable handoff, test 400 on invalid session_id and invalid admission_id
+                cfg_box[0] = ENABLED_CANONICAL_CFG
+                r_bad_sid = await client.get(
+                    "/api/sessions/bad..session/handoff/adm-123",
+                    headers=_auth_headers(),
+                )
+                assert r_bad_sid.status == 400
+                assert _extract_code(await r_bad_sid.json()) == "invalid_session_id"
+
+                for bad_adm in ("bad..adm", "adm%20with%20space", "adm%00null"):
+                    r_bad_adm = await client.get(
+                        f"/api/sessions/{desktop_sid}/handoff/{bad_adm}",
+                        headers=_auth_headers(),
+                    )
+                    assert r_bad_adm.status == 400
+                    assert _extract_code(await r_bad_adm.json()) == "invalid_admission_id"
+        finally:
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_status_route_returns_404_for_missing_wrong_session_or_non_handoff_admission(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _adapter, authority, _store, owner_actor, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        other_ref = create_local_session(
+            authority,
+            owner_actor,
+            {
+                "request_id": "create-other-desktop",
+                "source": "gui",
+                "cwd": str(tmp_path),
+                "model": "fixture-model",
+                "toolsets": [],
+            },
+        )
+        non_handoff_receipt = await authority.submit(
+            owner_actor,
+            Submission(
+                request_id="viewer-prompt-1",
+                ref=SessionRef(str(authority.profile_id), desktop_sid),
+                intent="queue",
+                payload={"text": "ordinary local user prompt"},
+            ),
+        )
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                r_post = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(idempotency_key="idem-st-404", correlation_id="corr-st-404"),
+                    headers=_auth_headers(),
+                )
+                assert r_post.status == 202
+                handoff_adm_id = (await r_post.json())["admission_id"]
+
+                # Missing admission_id
+                r_missing = await client.get(
+                    f"/api/sessions/{desktop_sid}/handoff/nonexistent-admission-id",
+                    headers=_auth_headers(),
+                )
+                assert r_missing.status == 404
+                assert _extract_code(await r_missing.json()) == "not_found"
+
+                # Existing handoff admission queried under wrong existing session_id
+                r_wrong_sess = await client.get(
+                    f"/api/sessions/{other_ref.session_id}/handoff/{handoff_adm_id}",
+                    headers=_auth_headers(),
+                )
+                assert r_wrong_sess.status == 404
+                assert _extract_code(await r_wrong_sess.json()) == "not_found"
+
+                # Existing handoff admission queried under nonexistent session_id
+                r_ghost_sess = await client.get(
+                    f"/api/sessions/ghost-session-id/handoff/{handoff_adm_id}",
+                    headers=_auth_headers(),
+                )
+                assert r_ghost_sess.status == 404
+                assert _extract_code(await r_ghost_sess.json()) == "not_found"
+
+                # Non-handoff admission on the same session must not be exposed via handoff status route
+                r_non_handoff = await client.get(
+                    f"/api/sessions/{desktop_sid}/handoff/{non_handoff_receipt.admission_id}",
+                    headers=_auth_headers(),
+                )
+                assert r_non_handoff.status == 404
+                assert _extract_code(await r_non_handoff.json()) == "not_found"
+        finally:
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_status_route_tracks_queued_started_terminal_and_retired_tombstones(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from gateway.session_results import execution_result
+        from persistence.conversation.messages import NewMessage
+
+        home, app, runner, authority, _owner, desktop_sid = await _build_live_runner_handoff_harness(
+            tmp_path, monkeypatch, max_concurrent_sessions=2
+        )
+        # Seed one transcript message so claim snapshots transcript_mark >= 1
+        seeded_msg_id = int(
+            authority.persistence.messages.append(
+                desktop_sid,
+                NewMessage(role="user", content="seed message before handoff"),
+            )
+        )
+
+        turn1_started = asyncio.Event()
+        release_turn1 = asyncio.Event()
+
+        async def _controlled_turn(event: Any, source: Any, quick_key: str, run_generation: int) -> str:
+            if not turn1_started.is_set():
+                turn1_started.set()
+                await release_turn1.wait()
+            captured = execution_result.get()
+            if captured is not None:
+                captured["result"] = {"final_response": "done-turn", "messages": []}
+            return "done-turn"
+
+        monkeypatch.setattr(runner, "_handle_message_with_agent", _controlled_turn)
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                # 1. Admit first handoff -> starts running (`started`, queue_position=0, transcript_mark >= seeded_msg_id)
+                r1 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(idempotency_key="idem-st-1", correlation_id="corr-st-1"),
+                    headers=_auth_headers(),
+                )
+                assert r1.status == 202
+                adm1 = (await r1.json())["admission_id"]
+                await asyncio.wait_for(turn1_started.wait(), timeout=4.0)
+
+                # 2. Admit second handoff while turn 1 holds the session -> stays `queued` (`queue_position=1`, `transcript_mark=None`)
+                r2 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(idempotency_key="idem-st-2", correlation_id="corr-st-2"),
+                    headers=_auth_headers(),
+                )
+                assert r2.status == 202
+                adm2 = (await r2.json())["admission_id"]
+
+                s1_started = await (
+                    await client.get(
+                        f"/api/sessions/{desktop_sid}/handoff/{adm1}",
+                        headers=_auth_headers(),
+                    )
+                ).json()
+                assert s1_started == {
+                    "ok": True,
+                    "admission_id": adm1,
+                    "session_id": desktop_sid,
+                    "status": "started",
+                    "outcome": None,
+                    "queue_position": 0,
+                    "transcript_mark": seeded_msg_id,
+                }
+
+                s2_queued = await (
+                    await client.get(
+                        f"/api/sessions/{desktop_sid}/handoff/{adm2}",
+                        headers=_auth_headers(),
+                    )
+                ).json()
+                assert s2_queued == {
+                    "ok": True,
+                    "admission_id": adm2,
+                    "session_id": desktop_sid,
+                    "status": "queued",
+                    "outcome": None,
+                    "queue_position": 1,
+                    "transcript_mark": None,
+                }
+
+                # 3. Release turn 1 -> both settle `terminal` with `outcome='completed'`
+                release_turn1.set()
+                await _wait_for_terminal_admission(authority, desktop_sid, adm1)
+                await _wait_for_terminal_admission(authority, desktop_sid, adm2)
+
+                s2_terminal = await (
+                    await client.get(
+                        f"/api/sessions/{desktop_sid}/handoff/{adm2}",
+                        headers=_auth_headers(),
+                    )
+                ).json()
+                assert s2_terminal == {
+                    "ok": True,
+                    "admission_id": adm2,
+                    "session_id": desktop_sid,
+                    "status": "terminal",
+                    "outcome": "completed",
+                    "queue_position": 0,
+                    "transcript_mark": seeded_msg_id,
+                }
+
+                # 4. Retire/delete the session via public repository seam into terminal tombstones and verify GET!
+                removed = authority.persistence.sessions.delete(
+                    desktop_sid, media_root=str(home / "media")
+                )
+                assert desktop_sid in removed
+
+                r_tombstone = await client.get(
+                    f"/api/sessions/{desktop_sid}/handoff/{adm2}",
+                    headers=_auth_headers(),
+                )
+                assert r_tombstone.status == 200
+                assert await r_tombstone.json() == {
+                    "ok": True,
+                    "admission_id": adm2,
+                    "session_id": desktop_sid,
+                    "status": "terminal",
+                    "outcome": "completed",
+                    "queue_position": 0,
+                    "transcript_mark": seeded_msg_id,
+                }
+
+                r_tombstone_wrong_sid = await client.get(
+                    f"/api/sessions/other-session-after-retire/handoff/{adm2}",
+                    headers=_auth_headers(),
+                )
+                assert r_tombstone_wrong_sid.status == 404
+                assert _extract_code(await r_tombstone_wrong_sid.json()) == "not_found"
+        finally:
+            release_turn1.set()
+            close_stores_under(tmp_path)
 

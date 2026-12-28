@@ -1443,6 +1443,15 @@ class GatewayInboundMixin(
         # registering the real AIAgent; without this sentinel a second message during any of them
         # passes the "already running" guard and spins up a duplicate agent for the same session.
         _active_session_lease, _limit_message = self._claim_active_session_slot(_quick_key, source)
+        if _limit_message is not None and self._should_wait_for_handoff_session_slot(_limit_message):
+            _active_session_lease, _limit_message = await self._await_handoff_active_session_slot(
+                _quick_key, source, _limit_message
+            )
+            if _limit_message is None and self._is_session_running(_quick_key):
+                if _active_session_lease is not None:
+                    from gateway.active_lease_io import release_soon
+                    release_soon(_active_session_lease)
+                return await self._hm_handle_running_session_message(event, source, _quick_key)
         if _limit_message is not None:
             logger.info("Rejecting new active session %s: max_concurrent_sessions reached", _quick_key)
             return _limit_message

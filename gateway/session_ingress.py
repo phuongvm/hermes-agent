@@ -449,6 +449,7 @@ async def _execute_claimed(authority, ref, row):
             with _adapter_turn(authority.runner._adapter_for_source(event.source), event), \
                     _wait_evidence(authority, ref, row, live.source, event):
                 response = await authority.runner._handle_message(event)
+            is_handoff = 'handoff_provenance_v1' in row['payload']
             result = captured.get('terminal_result', captured.get('result'))
             if result is None:
                 # No TurnRunner result means the handler answered without executing the turn.
@@ -459,7 +460,13 @@ async def _execute_claimed(authority, ref, row):
                 # a finite (``chat -q`` / ``-z``) prompt, whose exit code is the only verdict a
                 # script reads, unless the prompt was a command and the reply is its answer.
                 result = {'final_response': response or '', 'messages': []}
-                if is_api or (row['payload'].get('finite') is True and not event.get_command()):
+                if is_api or is_handoff or (row['payload'].get('finite') is True and not event.get_command()):
+                    if is_handoff:
+                        logger.warning(
+                            'Handoff admission %s on session %s ended without executing a turn; settling failed',
+                            row['admission_id'],
+                            ref.session_id,
+                        )
                     result = {'final_response': '', 'messages': [], 'failed': True, 'completed': False,
                               'error': response or 'The admitted turn failed.'}
             # The drain commits this under the stream lock so no viewer reads `terminal`
