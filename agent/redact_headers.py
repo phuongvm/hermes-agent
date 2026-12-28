@@ -52,6 +52,56 @@ _REFERENCE_VALUE_RE = re.compile(
     r")[`)\]},;]*"
 )
 _ALNUM_RUN_RE = re.compile(r"[A-Za-z0-9]{8,}")
+_SECRET_REF_URI_RE = re.compile(r"(?:vw|op|vault)://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]+")
+
+
+def is_secret_reference_uri(value: str) -> bool:
+    """True when ``value`` is a ``vw://``, ``op://``, or ``vault://`` secret-reference URI."""
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in "\"'":
+        cleaned = cleaned[1:-1]
+    return _SECRET_REF_URI_RE.fullmatch(cleaned) is not None
+
+
+_DUMMY_ASSIGN_PLACEHOLDER_RE = re.compile(
+    r"\*{3,}|\.{3,}|x{3,}|X{3,}|YOUR_[A-Z0-9_]+|CHANGE_?ME",
+    re.IGNORECASE,
+)
+_ANGLE_ALPHA_PLACEHOLDER_RE = re.compile(
+    r"<[A-Za-z][A-Za-z_ ./:-]{0,79}>"
+    r"|<[A-Za-z][A-Za-z0-9_-]{0,30}>(?:[_./:-]<[A-Za-z][A-Za-z0-9_-]{0,30}>)+",
+)
+_ANGLE_TEMPLATE_PLACEHOLDER_RE = re.compile(
+    r"<(?=[A-Za-z0-9_ ./:-]{1,80}>)[A-Za-z][A-Za-z0-9]*[ _./:-][A-Za-z0-9_ ./:-]*>",
+)
+_ANGLE_TEMPLATE_WORD_RE = re.compile(
+    r"(?:^|[ _./:-])(?:your|my|insert|replace|enter|put|set|placeholder|example|sample"
+    r"|dummy|template|here|token|key|apikey|secret|password|passwd|value|credential|id|name|uri|url|ref)"
+    r"(?:$|[ _./:-])",
+    re.IGNORECASE,
+)
+
+
+def is_assignment_placeholder(value: str) -> bool:
+    """True for angle-bracket template placeholders (``<your-api-key-here>``) and dummy tokens."""
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in "\"'":
+        cleaned = cleaned[1:-1]
+    if not cleaned or len(cleaned) > 82:
+        return False
+    if _DUMMY_ASSIGN_PLACEHOLDER_RE.fullmatch(cleaned) is not None:
+        return True
+    if _ANGLE_ALPHA_PLACEHOLDER_RE.fullmatch(cleaned) is not None:
+        return True
+    if _ANGLE_TEMPLATE_PLACEHOLDER_RE.fullmatch(cleaned) is not None:
+        from agent.redact import _is_opaque_prefixed_token
+        inner = cleaned[1:-1]
+        return _ANGLE_TEMPLATE_WORD_RE.search(inner) is not None and not _is_opaque_prefixed_token(inner)
+    return False
 
 
 def _is_reference(m: "re.Match[str] | None") -> bool:
@@ -63,12 +113,17 @@ def _is_reference(m: "re.Match[str] | None") -> bool:
 
 def is_reference_value(value: str) -> bool:
     """True when a header value is a reference or placeholder, not a literal credential."""
+    if is_secret_reference_uri(value):
+        return True
     return _is_reference(_REFERENCE_VALUE_RE.fullmatch(value.strip().strip("\"'")))
 
 
 def _reference_at(text: str, pos: int) -> bool:
     """A reference starts at ``pos`` and ends at a word boundary: the inline pass's value
     class stops inside ``$(cat key.txt)`` and ``<token>`` before the reference does."""
+    uri_match = _SECRET_REF_URI_RE.match(text, pos)
+    if uri_match is not None and (uri_match.end() == len(text) or text[uri_match.end()] in " \t\r\n\"'"):
+        return True
     m = _REFERENCE_VALUE_RE.match(text, pos)
     return m is not None and _is_reference(m) and (m.end() == len(text) or text[m.end()] in " \t\r\n\"'")
 
@@ -351,7 +406,7 @@ def json_header_value_is_credential(key: str, value: str) -> bool:
         return cookie_value_is_credential(value)
     # An earlier pass's marker keeps its vendor label (``«redacted:ghp_…»``), as main's field pass does.
     return not (value == "***" or value.startswith("«redacted") or _ENV_LOOKUP_VALUE_RE.match(value)
-                or re.fullmatch(_SHELL_VAR_REF, value))
+                or re.fullmatch(_SHELL_VAR_REF, value) or is_secret_reference_uri(value))
 
 
 def _redact_cookie_assignment(m: "re.Match[str]", mask) -> str:
@@ -369,3 +424,139 @@ def redact_cookie_assignments(text: str, mask) -> str:
     """``cookie=`` / ``*_COOKIE=`` assignment values (an ``=`` gated assignment pass in
     agent/redact.py)."""
     return _COOKIE_ASSIGN_RE.sub(lambda m: _redact_cookie_assignment(m, mask), text)
+
+
+from collections.abc import Mapping  # noqa: E402
+from contextvars import ContextVar  # noqa: E402
+import logging  # noqa: E402
+import threading  # noqa: E402
+from typing import Any, Optional  # noqa: E402
+
+_dlp_logger = logging.getLogger(__name__)
+_active_prompt_dlp: ContextVar[Optional[dict[str, Any]]] = ContextVar("active_prompt_dlp", default=None)
+_FALLBACK_DLP_BLOCK_MSG = (
+    "Prompt blocked: raw secret detected. Rotate the exposed credential and store it via "
+    "Vaultwarden (`vw_run.py --from-stdin`)."
+)
+
+
+def get_active_prompt_dlp() -> Optional[dict[str, Any]]:
+    """Return server-trusted ``{'dlp_blocked': bool, 'dlp_guide': str}`` for the executing admission."""
+    bound = _active_prompt_dlp.get()
+    return dict(bound) if isinstance(bound, dict) else None
+
+
+def resolve_pre_llm_dlp_state(redact_withheld_out: Optional[list[bool]] = None) -> tuple[bool, str, str]:
+    """Read server-trusted DLP metadata bound by ``PromptSubmitDlpTracker`` for ``pre_llm_call``."""
+    trusted = get_active_prompt_dlp() or {}
+    blocked = trusted.get("dlp_blocked") is True
+    guide = str(trusted.get("dlp_guide") or "").strip()
+    if blocked and redact_withheld_out is not None:
+        redact_withheld_out.append(True)
+    return blocked, guide, (guide or _FALLBACK_DLP_BLOCK_MSG)
+
+
+def _apply_prompt_redaction(
+    raw_payload: dict[str, Any], hook_results: list[Any],
+) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    for res in hook_results:
+        if not (isinstance(res, dict) and res.get("action") == "redact"):
+            continue
+        redacted = res.get("text")
+        if isinstance(redacted, str):
+            from agent.redact import redact_sensitive_text
+            orig = raw_payload["text"]
+            raw_payload = dict(raw_payload, text=redacted)
+            if isinstance(raw_payload.get("title_preview"), str):
+                raw_payload["title_preview"] = redacted[:1000]
+            if isinstance(raw_payload.get("api_text"), str):
+                raw_payload["api_text"] = (
+                    redacted if raw_payload["api_text"] == orig
+                    else redact_sensitive_text(raw_payload["api_text"], force=True)
+                )
+        meta = (
+            {"dlp_blocked": True, "dlp_guide": str(res.get("dlp_guide") or "").strip()}
+            if res.get("dlp_blocked") is True else None
+        )
+        return raw_payload, meta
+    return raw_payload, None
+
+
+class PromptSubmitDlpTracker:
+    """Server-trusted pre-persist ``pre_prompt_submit`` redaction and turn-scoped DLP carrier."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_admission: dict[str, dict[str, Any]] = {}
+        self._by_identity: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    @staticmethod
+    def strip_untrusted(payload: Any) -> Any:
+        if not isinstance(payload, Mapping):
+            return payload
+        return {k: v for k, v in payload.items() if k not in ("dlp_blocked", "dlp_guide")}
+
+    async def run_pre_submit(
+        self, raw_payload: Mapping[str, Any], *, session_id: str, principal_id: str, request_id: str, source: Any,
+    ) -> tuple[dict[str, Any], Optional[tuple[str, str, str]]]:
+        from hermes_cli.lifecycle import ainvoke_hook
+        client = raw_payload.get("client")
+        kind = client.get("kind") if isinstance(client, dict) else client
+        plat = (
+            raw_payload.get("surface")
+            or kind
+            or getattr(getattr(source, "platform", None), "value", None)
+            or "local"
+        )
+        try:
+            results = await ainvoke_hook(
+                "pre_prompt_submit", session_id=session_id, text=raw_payload["text"], platform=str(plat),
+                surface=str(raw_payload.get("surface") or ""), client=str(kind or ""),
+                principal_id=principal_id, request_id=request_id,
+            )
+        except Exception as exc:  # health: allow BLE001 -- plugin hook errors must not crash authority submit
+            _dlp_logger.warning("pre_prompt_submit invocation failed: %s", exc)
+            results = []
+        updated, meta = _apply_prompt_redaction(dict(raw_payload), results)
+        if meta is None:
+            return updated, None
+        key = (principal_id, session_id, request_id)
+        with self._lock:
+            self._by_identity[key] = meta
+        return updated, key
+
+    def on_admitted(self, key: Any, row: Any) -> None:
+        if key is not None and row is not None:
+            with self._lock:
+                if (meta := self._by_identity.get(key)) is not None:
+                    self._by_admission[str(row["admission_id"])] = dict(meta)
+
+    def on_refused(self, key: Any) -> None:
+        if key is not None:
+            with self._lock:
+                self._by_identity.pop(key, None)
+
+    def on_cancelled(self, admission_id: str) -> None:
+        with self._lock:
+            self._by_admission.pop(admission_id, None)
+
+    def enter_claim(self, row: Mapping[str, Any]) -> Any:
+        ids = (str(row["admission_id"]), *(str(x) for x in (row.get("batch_ids") or ())))
+        ident = (
+            str(row.get("principal_id", "")),
+            str(row.get("target_session_id", "")),
+            str(row.get("request_id", "")),
+        )
+        with self._lock:
+            bound = next((dict(self._by_admission[a]) for a in ids if a in self._by_admission), None)
+            if bound is None and ident in self._by_identity:
+                bound = dict(self._by_identity[ident])
+        return _active_prompt_dlp.set(bound), ids, ident
+
+    def exit_claim(self, state: Any) -> None:
+        token, ids, ident = state
+        _active_prompt_dlp.reset(token)
+        with self._lock:
+            for aid in ids:
+                self._by_admission.pop(aid, None)
+            self._by_identity.pop(ident, None)

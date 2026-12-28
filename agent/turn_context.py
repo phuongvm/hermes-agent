@@ -1044,14 +1044,11 @@ def _ensure_session_row(agent: Any, pending_cli_message: Any) -> None:
 PRE_LLM_BLOCK_EXIT_REASON = "blocked_by_plugin_pre_llm_call"
 
 
-def _withhold_blocked_prompt(agent: Any, turn_user_msg: dict[str, Any], typed: Any) -> None:
+def _withhold_blocked_prompt(agent: Any, turn_user_msg: dict[str, Any], typed: Any, redact_withheld: bool = False) -> None:
     """Store a vetoed prompt as the withheld placeholder. ``content`` is what compaction,
-    session_search, memory providers and background review read, so the placeholder is the row's
-    content (and the persist override, so no flush restores the typed text); what the user typed is
-    kept only in ``display_metadata`` for transcript views. A row another writer materialized first
-    (the TUI/Desktop submit-time row) is rewritten in place under the persist lock. A row merged with
-    an earlier compaction handoff keeps the handoff and an unanswered earlier message merged into the
-    row keeps its text; only this turn's ask becomes the placeholder."""
+    session_search, memory providers and background review read; what the user typed is kept only in
+    ``display_metadata`` (force-redacted when ``redact_withheld`` is True). Any submit-time row is
+    rewritten under the persist lock while preserving merged compaction handoffs or earlier asks."""
     from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
     from session_rules.turns import _handoff_only_content, _durable_content
     from agent.message_metadata import WITHHELD_PROMPT
@@ -1066,8 +1063,10 @@ def _withhold_blocked_prompt(agent: Any, turn_user_msg: dict[str, Any], typed: A
         turn_uid = agent._current_turn_message_uid
         typed = _content_with_turn_override(turn_user_msg, content, typed, turn_uid)
         withheld, spans = _turn_override(turn_user_msg, content, PRE_LLM_BLOCK_WITHHELD_PROMPT, turn_uid)
-    metadata = turn_user_msg.get("display_metadata")
-    metadata = {**(metadata if isinstance(metadata, dict) else {}), WITHHELD_PROMPT: str(_durable_content(typed) or "")}
+    from agent.redact import redact_sensitive_text
+    durable_typed = str(_durable_content(typed) or "")
+    durable_typed = redact_sensitive_text(durable_typed, force=True) if redact_withheld else durable_typed
+    metadata = {**(turn_user_msg.get("display_metadata") if isinstance(turn_user_msg.get("display_metadata"), dict) else {}), WITHHELD_PROMPT: durable_typed}
     # The vetoed text never reaches providers: the typed-ask stamp goes from the dict and (a null merges
     # as a delete) from the row.
     metadata.pop(TYPED_ASK, None)
@@ -1100,14 +1099,19 @@ def _withhold_blocked_prompt(agent: Any, turn_user_msg: dict[str, Any], typed: A
 
 def _collect_pre_llm_call_context(
     agent: Any, *, effective_task_id: str, turn_id: str, original_user_message: Any,
-    messages: list[Any], conversation_history: Optional[list[Any]], blocks: Optional[list[str]] = None,
+    messages: list[Any], conversation_history: Optional[list[Any]],
+    blocks: Optional[list[str]] = None, redact_withheld_out: Optional[list[bool]] = None,
 ) -> str:
     """Run ``pre_llm_call`` plugins; their context is injected into the user message
     (never the system prompt). Oversized per-hook context is spilled to disk so a
     runaway plugin can't inflate every subsequent turn's prompt. Each
     ``{"action": "block", "message": ...}`` veto is appended to ``blocks`` (#57364); one
     without a message is ignored, as for ``pre_tool_call``."""
+    from agent.redact_headers import resolve_pre_llm_dlp_state
+    _dlp_blocked, _dlp_guide, _fallback_dlp_msg = resolve_pre_llm_dlp_state(redact_withheld_out)
     if getattr(agent, "_persist_disabled", False):
+        if _dlp_blocked and blocks is not None:
+            blocks.append(_fallback_dlp_msg)
         return ""
     try:
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
@@ -1119,19 +1123,14 @@ def _collect_pre_llm_call_context(
             model=agent.model, platform=platform,
         )
         _pre_results = _invoke_hook(
-            "pre_llm_call",
-            session_id=agent.session_id,
-            task_id=effective_task_id,
-            turn_id=turn_id,
-            user_message=original_user_message,
-            conversation_history=list(messages),
-            is_first_turn=(not bool(conversation_history)),
-            model=agent.model,
-            platform=platform,
+            "pre_llm_call", session_id=agent.session_id, task_id=effective_task_id, turn_id=turn_id,
+            user_message=original_user_message, conversation_history=list(messages),
+            is_first_turn=(not bool(conversation_history)), model=agent.model, platform=platform,
             parent_session_id=getattr(agent, "_parent_session_id", None) or "",
             sender_id=getattr(agent, "_user_id", None) or "",
             task_intent=current_task_intent(agent.session_id, getattr(agent, "_parent_session_id", None) or ""),
             turn_provenance=get_active_turn_provenance_wire(agent.session_id, turn_id),
+            dlp_blocked=_dlp_blocked, dlp_guide=_dlp_guide,
         )
         try:
             # Spill oversized per-hook context to disk so a runaway plugin can't inflate every subsequent
@@ -1151,6 +1150,8 @@ def _collect_pre_llm_call_context(
                 _msg = r.get("message")
                 if blocks is not None and isinstance(_msg, str) and _msg.strip():
                     blocks.append(_msg.strip())
+                    if r.get("redact_withheld") is True and redact_withheld_out is not None:
+                        redact_withheld_out.append(True)
                 continue
             if isinstance(r, dict) and r.get("context"):
                 _piece = str(r["context"])
@@ -1167,9 +1168,13 @@ def _collect_pre_llm_call_context(
                 except Exception as _spill_exc:
                     logger.warning("hook context spill failed: %s", _spill_exc)
             _ctx_parts.append(_piece)
+        if _dlp_blocked and blocks is not None and not blocks:
+            blocks.append(_fallback_dlp_msg)
         return "\n\n".join(_ctx_parts)
     except Exception as exc:
         logger.warning("pre_llm_call hook failed: %s", exc)
+        if _dlp_blocked and blocks is not None and not blocks:
+            blocks.append(_fallback_dlp_msg)
     return ""
 
 
@@ -1325,7 +1330,7 @@ def _record_voice_transcript(agent: Any, msg: dict[str, Any]) -> None:
 
 def _stamp_turn_user_row(
     agent: Any, messages: list[Any], idx: int, ext_prefetch_cache: str, plugin_user_context: str,
-    plugin_block_message: Any, original_user_message: Any, *, preflight_compressed: bool,
+    plugin_block_message: Any, original_user_message: Any, *, preflight_compressed: bool, redact_withheld: bool = False,
 ) -> None:
     """What the turn's user row records beside its content: the withheld prompt, the injected context
     (sidecar skipped for codex_app_server; list content carries it as a part in every mode) and, in
@@ -1333,7 +1338,8 @@ def _stamp_turn_user_row(
     if not (0 <= idx < len(messages) and messages[idx].get("role") == "user"):
         return
     if plugin_block_message:
-        _withhold_blocked_prompt(agent, messages[idx], original_user_message)
+        (_withhold_blocked_prompt(agent, messages[idx], original_user_message, True)
+         if redact_withheld else _withhold_blocked_prompt(agent, messages[idx], original_user_message))
         return
     if isinstance(messages[idx].get("content"), list):
         _append_multimodal_context(agent, messages[idx], ext_prefetch_cache, plugin_user_context,
@@ -1628,35 +1634,24 @@ def build_turn_context(
     )
     _reset_per_turn_agent_state(agent)
     from agent.delegation_context import active_agent_task_intent
-    from agent.turn_provenance import (
-        derive_and_enter_turn_provenance,
-        update_turn_provenance_release_verified,
-    )
+    from agent.turn_provenance import derive_and_enter_turn_provenance, update_turn_provenance_release_verified
     _bound_prov = derive_and_enter_turn_provenance(
-        agent,
-        session_id=agent.session_id or "",
-        turn_id=turn_id,
-        task_id=effective_task_id,
-        platform=agent.platform or "",
-        task_intent=active_agent_task_intent(agent),
-        turn_author=turn_author,
-        display_kind=persist_user_display_kind,
+        agent, session_id=agent.session_id or "", turn_id=turn_id, task_id=effective_task_id,
+        platform=agent.platform or "", task_intent=active_agent_task_intent(agent),
+        turn_author=turn_author, display_kind=persist_user_display_kind,
     )
     if _bound_prov.principal_kind == "human" and _bound_prov.authority_active and _bound_prov.session_id:
         with suppress(Exception):
             from hermes_cli.goal_release import evaluate_turn_entry_release_attestation
-
-            _rel_ok = evaluate_turn_entry_release_attestation(
-                _bound_prov.session_id,
-                persist_user_message if persist_user_message is not None else user_message,
-                principal_kind=_bound_prov.principal_kind,
-                authority_active=_bound_prov.authority_active,
-            )
-            if _rel_ok:
+            if evaluate_turn_entry_release_attestation(
+                _bound_prov.session_id, persist_user_message if persist_user_message is not None else user_message,
+                principal_kind=_bound_prov.principal_kind, authority_active=_bound_prov.authority_active,
+            ):
                 update_turn_provenance_release_verified(_bound_prov.session_id, turn_id, True)
 
-    _preview_text = summarize_user_message_for_log(user_message)
-    _msg_preview = _preview_text[:80] + ("..." if len(_preview_text) > 80 else "")
+    from agent.redact import redact_sensitive_text
+    _preview_text = redact_sensitive_text(summarize_user_message_for_log(user_message), force=True)
+    _msg_preview = redact_sensitive_text(_preview_text[:80] + ("..." if len(_preview_text) > 80 else ""), force=True)
     _turn_fmt = (
         "conversation turn: session=%s model=%s provider=%s platform=%s history=%d msg=%r"
     )
@@ -1748,11 +1743,10 @@ def build_turn_context(
 
     # Before turn-start compaction: its summary request quotes recent user turns, this one included,
     # so a vetoed prompt skips it (the turn makes no model call at all).
-    _blocks: list[str] = []
+    _blocks, _redact_withheld_flags = [], []
     plugin_user_context = _collect_pre_llm_call_context(
-        agent, effective_task_id=effective_task_id, turn_id=turn_id,
-        original_user_message=original_user_message, messages=messages,
-        conversation_history=conversation_history, blocks=_blocks,
+        agent, effective_task_id=effective_task_id, turn_id=turn_id, original_user_message=original_user_message,
+        messages=messages, conversation_history=conversation_history, blocks=_blocks, redact_withheld_out=_redact_withheld_flags,
     )
     plugin_block_message = _blocks[0] if _blocks else ""  # first veto wins
     turn_start_session_id = _str_attr(agent, "session_id")  # compaction may rotate it
@@ -1798,7 +1792,8 @@ def build_turn_context(
         _maybe_title_session_at_turn_start(agent, messages, title_user_message)
 
     _stamp_turn_user_row(agent, messages, current_turn_user_idx, ext_prefetch_cache, plugin_user_context,
-                         plugin_block_message, original_user_message, preflight_compressed=compaction.compressed)
+                         plugin_block_message, original_user_message, preflight_compressed=compaction.compressed,
+                         redact_withheld=bool(_redact_withheld_flags))
 
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)
 

@@ -53,6 +53,7 @@ native_write_started = ContextVar('native_write_started', default=False)
 # released once the input queues behind an earlier one of its chat, so a serial reader moves on
 # while acceptance itself still waits for the commit.
 messaging_admission: ContextVar[bool | asyncio.Future | None] = ContextVar('messaging_admission', default=None)
+from agent.redact_headers import PromptSubmitDlpTracker, get_active_prompt_dlp
 
 
 # The reader doesn't yet know which profile (and hence route epoch) owns a relay frame.
@@ -226,7 +227,7 @@ class SessionAuthority:
         # Ids taken (``take_admission_raw``) while some admission write may still publish its entry:
         # that late publication is dropped. Emptied whenever no publication is in flight.
         self._raw_lock, self._raw_publishing, self._raw_taken = threading.Lock(), 0, set()
-        self.pending_results = {}
+        self._prompt_dlp, self.pending_results = PromptSubmitDlpTracker(), {}
         # Replies of recovered no-waiter turns, sent only once their terminal outcome commits.
         self.pending_deliveries = {}
         # Stops accepted for a running generation whose agent does not exist yet
@@ -1085,55 +1086,49 @@ class SessionAuthority:
                       replaces=None, supersedes=None, api_target=None, hosted=None, resumes_hold=False,
                       _on_admit_created=None, _trace=None):
         self._require_admission_open(queue_only=queue_only)
-        if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
+        raw_payload = self._prompt_dlp.strip_untrusted(request.payload)
+        if (request.intent != 'queue' or not isinstance(raw_payload, collections.abc.Mapping)
+                or not {'text'} <= set(raw_payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'hermes_launched', 'surface', 'voice_context', 'interrupted',
                 'voice_turn', 'voice_aside', 'display_kind', 'title_preview', 'reply_to', 'turn_author', 'api_text', 'goal_resume', 'model_override',
                 'clarify_batch', 'observe_computer', 'client'}
-                or not isinstance(request.payload['text'], str)):
+                or not isinstance(raw_payload['text'], str)):
             raise AuthorityRefusal('invalid_params')
+        source = self.sessions[request.ref.session_id].source
+        raw_payload, dlp_key = await self._prompt_dlp.run_pre_submit(
+            raw_payload, session_id=request.ref.session_id, principal_id=actor.subject, request_id=request.request_id, source=source)
         from gateway.session_ingress_media import admit_attachments
         from gateway.session_finite import admit_finite
         from gateway.session_surface import admit_surface
         from gateway.session_display import admit_display
         from gateway.session_cli_turn import admit_cli_turn
-        finite = admit_finite(request.payload)
-        store = authority_persistence(self)
+        finite, store = admit_finite(raw_payload), authority_persistence(self)
         def admitted():
-            # The exact durable identity (authenticated principal + target + request id); the
-            # attachment fields it yields still pass the full payload-digest comparison below.
-            return admission_row(store.admissions.find(principal_id=actor.subject, session_id=request.ref.session_id,
-                                                       request_id=request.request_id))
-        payload = {'text': request.payload['text'], **finite, **admit_surface(request.payload),
-                   **admit_display(request.payload), **admit_cli_turn(request.payload),
-                   **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
+            return admission_row(store.admissions.find(principal_id=actor.subject, session_id=request.ref.session_id, request_id=request.request_id))
+        payload = {'text': raw_payload['text'], **finite, **admit_surface(raw_payload), **admit_display(raw_payload),
+                   **admit_cli_turn(raw_payload), **admit_attachments(raw_payload.get('attachments'), admitted=admitted)}
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
         if _handoff_provenance is not None:
             from gateway.session_operator import admit_handoff_provenance
             payload['handoff_provenance_v1'] = admit_handoff_provenance(_handoff_provenance)
-        source = self.sessions[request.ref.session_id].source
         from gateway.owner_identity import same_owner
         if source is not None and not same_owner(source.user_id, actor.subject):
-            # Durable server authorization, not a client payload field. The original
-            # principal remains the admission/retry identity across owner restarts.
-            # Operator provenance is about who was authorized at this boundary, not
-            # whether the bound session happens to use the LOCAL transport.
-            payload['local_operator_v1'] = {
-                'profile_id': self.profile_id, 'session_id': request.ref.session_id,
-                'principal_id': actor.subject}
+            payload['local_operator_v1'] = {'profile_id': self.profile_id, 'session_id': request.ref.session_id, 'principal_id': actor.subject}
         def admit():
-            decision = AdmissionHold()  # the store's release decision, from this write: a second read could fail
+            decision = AdmissionHold()
             try:
                 row, created = store.admissions.admit(
-                    epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
-                    request_id=request.request_id, payload=payload,
-                    intent='redirect' if request.interrupt_admission_id else request.intent,
+                    epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id, request_id=request.request_id,
+                    payload=payload, intent='redirect' if request.interrupt_admission_id else request.intent,
                     gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
                     api_target=api_target, hosted=hosted, resumes_hold=bool(resumes_hold), hold_result=decision)
-                if _on_admit_created is not None:
-                    _on_admit_created(bool(created))
-                return admission_row(row), created, decision.kept
+                admitted_row = admission_row(row)
+                self._prompt_dlp.on_admitted(dlp_key, admitted_row)
+                if _on_admit_created is not None: _on_admit_created(bool(created))
+                return admitted_row, created, decision.kept
             except Exception:
+                self._prompt_dlp.on_refused(dlp_key)
                 self._release_refused_capture(request, payload)
                 raise
 
@@ -1275,6 +1270,7 @@ class SessionAuthority:
         self.native_waiters.discard(admission_id)
         self.proposal_commands.pop(admission_id, None)
         self.take_admission_raw(admission_id)
+        self._prompt_dlp.on_cancelled(admission_id)
         drop_producer_turn(self, admission_id)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is not None and not waiter.done():
@@ -1852,6 +1848,7 @@ class SessionAuthority:
         from gateway.session_managed_worker import ManagedExecutionUnknown
         review = getattr(live.review, '_background_review_run', None)
         from gateway.session_open import settled
+        dlp_state = self._prompt_dlp.enter_claim(row)
         try:
             try:
                 if resume is not None:
@@ -1866,6 +1863,7 @@ class SessionAuthority:
                 await settled(ref)  # plugins see a session's open before its first turn
                 return await execute_finite_admission(self, ref, row), 'completed'
             finally:
+                self._prompt_dlp.exit_claim(dlp_state)
                 with live.event_stream.lock:
                     self.executing.pop(ref.session_id, None)
         except ManagedExecutionUnknown:

@@ -28,8 +28,8 @@ from agent.redact_credential_stores import (
     may_have_assignment_key, redact_credential_store_lines,
 )
 from agent.redact_headers import (
-    _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
-    _SECRET_HEADER_JSON_UNTERMINATED_RE, is_reference_value, json_header_value_is_credential,
+    _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE, _SECRET_HEADER_JSON_UNTERMINATED_RE,
+    is_assignment_placeholder, is_reference_value, is_secret_reference_uri, json_header_value_is_credential,
     redact_authorization_headers, redact_cookie_assignments, redact_header_credentials,
 )
 from agent.redact_partial_keys import _redact_partial_private_keys
@@ -483,6 +483,7 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
     # literal under a secret-named key corrupts the config view the agent copies back (#142574).
     if value.lower() in _CONFIG_LITERAL_VALUES:
         return False
+    if is_secret_reference_uri(value) or is_assignment_placeholder(value): return False
     if check_keyword and not _key_has_secret_keyword(key):
         return False
     # A shell rc's ``SSH_AUTH_SOCK=$HOME/.ssh/agent.sock`` is configuration the agent must keep
@@ -971,7 +972,7 @@ def _mask_flag_value(match: "re.Match[str]", mask=None) -> str:
         return match.group(0)
     # ``--password=$DB_PASS`` / ``--token=${TOKEN}`` name a variable; the reference is
     # not the credential and masking it would make the command unreplayable.
-    if stripped[0] in "$<{%":
+    if stripped[0] in "$<{%" or is_secret_reference_uri(stripped):
         return match.group(0)
     if stripped.isdigit():
         return match.group(0)  # ``--token 60`` is a timeout, not a credential
@@ -1136,7 +1137,7 @@ def _redact_python_repr_fields(text: str) -> str:
 
         # Mapping repr can contain code-shaped fixture values too. Preserve
         # programmatic env lookups just like the ENV/JSON/YAML passes do.
-        if _ENV_LOOKUP_VALUE_RE.match(value):
+        if _ENV_LOOKUP_VALUE_RE.match(value) or is_secret_reference_uri(value) or is_assignment_placeholder(value):
             return match.group(0)
         # An upstream pass (MCP probe header scrub, _mask_token) already masked this
         # value; re-masking would erase the scheme word it deliberately kept

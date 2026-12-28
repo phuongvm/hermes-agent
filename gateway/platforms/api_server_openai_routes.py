@@ -378,7 +378,13 @@ class _ResponsesStream:
 
     def _history_with_user(self) -> list[dict[str, Any]]:
         # Only snapshots (in-progress, incomplete) read this: same no-inline-audio rule as the terminal one.
-        return history_without_audio(list(self.conversation_history) + [{"role": "user", "content": self.user_message}])
+        from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON, PRE_LLM_BLOCK_WITHHELD_PROMPT
+        user_content = (
+            PRE_LLM_BLOCK_WITHHELD_PROMPT
+            if isinstance(self.result, dict) and self.result.get("turn_exit_reason") == PRE_LLM_BLOCK_EXIT_REASON
+            else self.user_message
+        )
+        return history_without_audio(list(self.conversation_history) + [{"role": "user", "content": user_content}])
 
     async def persist_snapshot(self, response_env: dict[str, Any], *, history=None, session_id=None):
         if self.store:
@@ -1566,10 +1572,12 @@ class OpenAICompatRoutesMixin:
         ``tool_output_max_chars`` > 0 caps tool outputs / tool-call argument blobs in the
         stored copy (gateway.api_server.history_tool_output_max_chars; 0 = store verbatim).
         """
+        from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON, PRE_LLM_BLOCK_WITHHELD_PROMPT
         from gateway.platforms.api_server import APIServerAdapter
+        vetoed = isinstance(result, dict) and result.get("turn_exit_reason") == PRE_LLM_BLOCK_EXIT_REASON
         prior = list(conversation_history)
-        current_user = {"role": "user", "content": user_message}
-        if isinstance(result, dict) and isinstance(result.get("_turn_user_row"), dict):
+        current_user = {"role": "user", "content": PRE_LLM_BLOCK_WITHHELD_PROMPT if vetoed else user_message}
+        if not vetoed and isinstance(result, dict) and isinstance(result.get("_turn_user_row"), dict):
             current_user = dict(result["_turn_user_row"])  # settled canonical turn: carries api_content
         agent_messages = result.get("messages") if isinstance(result, dict) else None
         if isinstance(agent_messages, list) and agent_messages:
