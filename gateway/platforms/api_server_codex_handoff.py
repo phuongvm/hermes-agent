@@ -26,6 +26,7 @@ DEFAULT_WORKFLOW_ROUND = 1
 DEFAULT_MAX_ROUNDS = 3
 HARD_MAX_ROUNDS = 10
 HARD_MAX_HOPS = 4
+UNFETCHED_CORRELATION = object()
 _RELAY_MARKER_RE = re.compile(r"(?i)<<<(?=(?:BEGIN|END)\s+RELAYED\s+MESSAGE)")
 
 
@@ -124,9 +125,12 @@ def _parse_bounded_int(
     code: str,
     msg: str,
     error_cls: type[Exception],
+    allow_none_default: bool = True,
 ) -> int:
-    if raw_val is None and default is not None:
-        return default
+    if raw_val is None:
+        if allow_none_default and default is not None:
+            return default
+        raise error_cls(400, code, msg)
     if not _is_strict_int(raw_val) or raw_val < min_val or (max_val is not None and raw_val > max_val):
         raise error_cls(400, code, msg)
     return int(raw_val)
@@ -148,13 +152,14 @@ def parse_hop_round_and_scope_fields(
         error_cls=error_cls,
     )
     raw_max_hops = _parse_bounded_int(
-        payload.get("max_hops", HARD_MAX_HOPS),
+        payload["max_hops"] if "max_hops" in payload else HARD_MAX_HOPS,
         default=HARD_MAX_HOPS,
         min_val=1,
         max_val=None,
         code="invalid_max_hops",
         msg="Envelope max_hops must be an integer >= 1.",
         error_cls=error_cls,
+        allow_none_default=False,
     )
     raw_safety = payload.get("safety_mode")
     if raw_safety is None:
@@ -574,10 +579,14 @@ def peek_codex_safety_and_correlation(
     env: Any,
     error_cls: type[Exception],
     candidate_lineage_fn: Callable[..., tuple[Any, list[str]]],
-) -> tuple[str, dict[str, Any] | None]:
-    """Pure read-only pre-reconciliation safety_mode gate returning `(effective_safety_mode, prefetched_corr)`."""
+) -> tuple[str, Any]:
+    """Pure read-only pre-reconciliation safety_mode gate returning `(effective_safety_mode, prefetched_corr)`.
+
+    `prefetched_corr` is `UNFETCHED_CORRELATION` when no lookup was performed, `None` on an
+    authoritative validated miss, or a `dict` copy of the validated correlation record.
+    """
     if env.sender.surface != "codex":
-        return env.safety_mode, None
+        return env.safety_mode, UNFETCHED_CORRELATION
     if env.safety_mode != DEFAULT_SAFETY_MODE:
         raise error_cls(
             403,
@@ -585,20 +594,22 @@ def peek_codex_safety_and_correlation(
             f"Peer surface 'codex' requires safety_mode='read_only_default' (got {env.safety_mode!r}).",
             err_type="permission_error",
         )
-    prefetched: dict[str, Any] | None = None
-    if env.intent == "REPLY" and authority is not None:
-        from hermes_cli.bridge_correlations import get_bridge_correlation_for_sessions
+    if env.intent != "REPLY" or authority is None:
+        return DEFAULT_SAFETY_MODE, UNFETCHED_CORRELATION
 
-        eff_home, dedup_sids = candidate_lineage_fn(authority, session_id=session_id, owner_id=owner_id)
-        orig = get_bridge_correlation_for_sessions(dedup_sids, env.correlation_id, hermes_home=eff_home)
-        if isinstance(orig, Mapping):
-            prefetched = dict(orig)
-            rec_sm = str(prefetched.get("safety_mode") or "").strip()
-            if rec_sm and rec_sm != DEFAULT_SAFETY_MODE:
-                raise error_cls(
-                    403,
-                    "safety_mode_not_allowed",
-                    f"Peer surface 'codex' cannot inherit safety_mode={rec_sm!r}; read_only_default is required.",
-                    err_type="permission_error",
-                )
+    from hermes_cli.bridge_correlations import get_bridge_correlation_for_sessions
+
+    eff_home, dedup_sids = candidate_lineage_fn(authority, session_id=session_id, owner_id=owner_id)
+    orig = get_bridge_correlation_for_sessions(dedup_sids, env.correlation_id, hermes_home=eff_home)
+    if not isinstance(orig, Mapping):
+        return DEFAULT_SAFETY_MODE, None
+    prefetched = dict(orig)
+    rec_sm = str(prefetched.get("safety_mode") or "").strip()
+    if rec_sm and rec_sm != DEFAULT_SAFETY_MODE:
+        raise error_cls(
+            403,
+            "safety_mode_not_allowed",
+            f"Peer surface 'codex' cannot inherit safety_mode={rec_sm!r}; read_only_default is required.",
+            err_type="permission_error",
+        )
     return DEFAULT_SAFETY_MODE, prefetched

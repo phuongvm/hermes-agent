@@ -8,7 +8,16 @@ observe → commit → project pipeline so the tool-result wire shape is produce
 
 from __future__ import annotations
 
-import concurrent.futures, contextlib, copy, importlib, json, logging, os, random, threading, time
+import concurrent.futures
+import contextlib
+import copy
+import importlib
+import json
+import logging
+import os
+import random
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -148,24 +157,13 @@ _AUTHORIZATION_GATE_LOCK_TIMEOUT_S = 360.0
 
 def _authorization_gate_lock_timeout() -> float:
     """Authorization-lock bound = ``approval.human_wait.human_wait_ceiling`` (approval timeout +
-    margin, capped so it can't overflow Lock.acquire): never break serialization while a
-    prompt is answerable, never let a wedged holder park workers forever. Deliberately NOT
-    min()'d with the fallback so the gate never gives up early.
-
-    Delegates to ``approval.human_wait.human_wait_ceiling`` — the same bound that clamps a human-wait window's
-    deadline contribution — so the two can't drift. Long enough that serialization is never broken while a
-    legitimate approval prompt is still answerable; short enough that a wedged holder (hanging
-    ``pre_tool_call`` plugin, dead approval client) cannot park other workers forever (#79719). Resolved
-    once per gate (per batch), so a mid-process ``approvals.timeout`` change applies from the next batch.
+    margin, platform-safety-capped so it can't overflow Lock.acquire): never break serialization
+    while a prompt is answerable (#79719), never let a wedged holder park workers forever (#83220).
+    Deliberately NOT min()'d with ``_AUTHORIZATION_GATE_LOCK_TIMEOUT_S`` so the gate never gives up early.
     """
     try:
         from approval.human_wait import human_wait_ceiling
 
-        # human_wait_ceiling is platform-safety-capped (agent/deadline.py MAX_SAFE_TIMEOUT_S): a huge
-        # approvals.timeout can no longer overflow Lock.acquire's time_t on macOS (#83220). Deliberately NOT
-        # min()'d with _AUTHORIZATION_GATE_LOCK_TIMEOUT_S — the gate must never give up while a legitimate
-        # approval prompt is still answerable (#79719), so a configured approvals.timeout above 360s must
-        # extend the gate.
         return human_wait_ceiling()
     except Exception:
         return _AUTHORIZATION_GATE_LOCK_TIMEOUT_S

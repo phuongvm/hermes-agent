@@ -13,7 +13,6 @@ import inspect
 import json
 import logging
 import re
-import shlex
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -351,8 +350,21 @@ def parse_handoff_envelope(
             "invalid_target",
             "Envelope to.session_id does not match target URL session_id.",
         )
+    raw_to_surface = raw_to.get("surface")
+    if raw_to_surface is None:
+        to_surface = "hermes"
+    elif isinstance(raw_to_surface, str) and (
+        not raw_to_surface.strip() or raw_to_surface.strip() in ALLOWED_SURFACES
+    ):
+        to_surface = raw_to_surface.strip() or "hermes"
+    else:
+        raise HandoffError(
+            400,
+            "invalid_target",
+            "Envelope to.surface must be 'antigravity', 'hermes', or 'codex'.",
+        )
     target = HandoffTarget(
-        surface=_clean_optional_str(raw_to.get("surface")) or "hermes",
+        surface=to_surface,
         node=_clean_optional_str(raw_to.get("node")) or "asus-vb",
         profile=_clean_optional_str(raw_to.get("profile")) or active_profile or "default",
         session_id=session_id,
@@ -439,6 +451,7 @@ def render_envelope_prompt(
     safe_node = scrub_secrets(env.sender.node, secrets)
     safe_sender_session = scrub_secrets(env.sender.session_id, secrets) if env.sender.session_id else None
     sender_session = safe_sender_session or "unspecified"
+    safe_target_surface = scrub_secrets(env.target.surface, secrets)
     safe_target_node = scrub_secrets(env.target.node, secrets)
     safe_target_profile = scrub_secrets(env.target.profile, secrets)
     target_session = scrub_secrets(env.target.session_id, secrets) if env.target.session_id else "unspecified"
@@ -502,7 +515,7 @@ def render_envelope_prompt(
         header,
         f"Intent: {env.intent} | Delivery-Mode: {delivery_mode} | Correlation-ID: {safe_corr} | Hop: {env.hop_count}/{env.max_hops}",
         from_line,
-        f"To: {env.target.surface}:{safe_target_node} (profile={safe_target_profile}, session={target_session})",
+        f"To: {safe_target_surface}:{safe_target_node} (profile={safe_target_profile}, session={target_session})",
     ]
     if delivery_mode == "agent_turn" and env.intent in TERMINAL_INTENTS and env.sender.surface in ALLOWED_SURFACES:
         lines.append(
@@ -1246,7 +1259,7 @@ def _inherit_outbound_bridge_correlation_context_full(
     session_id: str,
     owner_id: str,
     env: HandoffEnvelope,
-    prefetched_orig: Mapping[str, Any] | None = None,
+    prefetched_orig: Any = _codex_handoff.UNFETCHED_CORRELATION,
 ) -> tuple[HandoffEnvelope, bool, bool]:
     """Deterministically inherit outbound REQUEST context onto REPLY envelopes, returning `(env, mismatch, owned)`."""
     if env.intent != "REPLY" or authority is None:
@@ -1255,15 +1268,21 @@ def _inherit_outbound_bridge_correlation_context_full(
     from hermes_cli.bridge_correlations import get_bridge_correlation_for_sessions
 
     eff_home, dedup_sids = _candidate_lineage_sessions(authority, session_id=session_id, owner_id=owner_id)
-    orig = (
-        dict(prefetched_orig)
-        if prefetched_orig is not None
-        else get_bridge_correlation_for_sessions(dedup_sids, env.correlation_id, hermes_home=eff_home)
-    )
+    if prefetched_orig is _codex_handoff.UNFETCHED_CORRELATION:
+        orig = get_bridge_correlation_for_sessions(dedup_sids, env.correlation_id, hermes_home=eff_home)
+    else:
+        orig = dict(prefetched_orig) if isinstance(prefetched_orig, Mapping) else None
     if orig is None:
         return env, False, False
 
     rec_sm = str(orig.get("safety_mode") or "").strip()
+    if env.sender.surface == "codex" and rec_sm and rec_sm != DEFAULT_SAFETY_MODE:
+        raise HandoffError(
+            403,
+            "safety_mode_not_allowed",
+            f"Peer surface 'codex' cannot inherit safety_mode={rec_sm!r}; read_only_default is required.",
+            err_type="permission_error",
+        )
     inh_sm = rec_sm if (env.safety_mode == DEFAULT_SAFETY_MODE and rec_sm in WORKTREE_WRITE_SAFETY_MODES) else env.safety_mode
     rec_round = orig.get("workflow_round")
     inh_round = rec_round if (env.workflow_round == DEFAULT_WORKFLOW_ROUND and isinstance(rec_round, int) and rec_round >= 1) else env.workflow_round
@@ -1432,6 +1451,13 @@ async def _admit_validated_handoff(
                 owner_id=owner_id,
                 env=env,
                 prefetched_orig=prefetched_corr,
+            )
+        if env.sender.surface == "codex" and env.safety_mode != DEFAULT_SAFETY_MODE:
+            raise HandoffError(
+                403,
+                "safety_mode_not_allowed",
+                f"Peer surface 'codex' requires safety_mode='read_only_default' (got {env.safety_mode!r}).",
+                err_type="permission_error",
             )
         with suppress(Exception):
             mission_ctx = await asyncio.to_thread(

@@ -78,11 +78,41 @@ _CODEX_READONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
         "remote",
     }
 )
-_CODEX_GIT_FLAGS_WITH_ARG: frozenset[str] = frozenset(
-    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+_CODEX_GIT_FLAGS_WITH_ARG: frozenset[str] = frozenset({"-C", "--git-dir", "--work-tree"})
+_CODEX_GIT_SAFE_BOOL_FLAGS: frozenset[str] = frozenset({"--no-pager", "--bare", "--no-optional-locks"})
+_CODEX_GIT_FORBIDDEN_SUBARGS: frozenset[str] = frozenset({"--output", "--ext-diff", "--textconv"})
+_CODEX_GIT_BRANCH_FLAGS: frozenset[str] = frozenset(
+    {
+        "-a",
+        "--all",
+        "-r",
+        "--remotes",
+        "-v",
+        "-vv",
+        "--verbose",
+        "--show-current",
+        "--no-color",
+        "--abbrev",
+        "--no-abbrev",
+        "--column",
+        "--no-column",
+        "-l",
+        "--list",
+    }
 )
-_CODEX_GIT_SAFE_BOOL_FLAGS: frozenset[str] = frozenset(
-    {"--no-pager", "--bare", "-p", "--paginate", "--no-optional-locks"}
+_CODEX_GIT_TAG_LIST_FLAGS: frozenset[str] = frozenset(
+    {"-l", "--list", "-n", "--no-color", "--column", "--no-column"}
+)
+_CODEX_GIT_LIST_EQ_PREFIXES: tuple[str, ...] = (
+    "--format=",
+    "--sort=",
+    "--color=",
+    "--abbrev=",
+    "--points-at=",
+    "--contains=",
+    "--no-contains=",
+    "--merged=",
+    "--no-merged=",
 )
 _CODEX_FORBIDDEN_PS_TOKENS: frozenset[str] = frozenset(
     {
@@ -237,23 +267,44 @@ def _validate_codex_reply_handoff_tokens(tokens: list[str], script_idx: int) -> 
 
 
 def _check_git_branch_args(sub_args: list[str]) -> str | None:
-    bad = {"-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "--set-upstream-to", "-u"}
-    if any(sa in bad or sa.startswith("--set-upstream-to=") for sa in sub_args):
-        return "Codex peer consultation turn denied mutating git branch flags."
+    has_list = "-l" in sub_args or "--list" in sub_args
+    for sa in sub_args:
+        if sa.startswith("-"):
+            if sa not in _CODEX_GIT_BRANCH_FLAGS and not sa.startswith(_CODEX_GIT_LIST_EQ_PREFIXES):
+                return f"Codex peer consultation turn denied mutating or unsupported git branch flag {sa!r}."
+        elif not has_list:
+            return "Codex peer consultation turn denied positional git branch creation; use --list/-l or --show-current."
     return None
 
 
 def _check_git_tag_args(sub_args: list[str]) -> str | None:
-    bad = {"-a", "-s", "-d", "-f", "-u", "--delete", "--annotate", "--sign", "--force"}
-    if any(sa in bad for sa in sub_args):
-        return "Codex peer consultation turn denied mutating git tag flags."
+    if not sub_args:
+        return None
+    if "-l" not in sub_args and "--list" not in sub_args:
+        return "Codex peer consultation turn denied git tag mutation; only bare `git tag` or `git tag -l/--list` is allowed."
+    for sa in sub_args:
+        if sa.startswith("-") and sa not in _CODEX_GIT_TAG_LIST_FLAGS and not sa.startswith(_CODEX_GIT_LIST_EQ_PREFIXES):
+            return f"Codex peer consultation turn denied mutating or unsupported git tag flag {sa!r}."
     return None
 
 
 def _check_git_remote_args(sub_args: list[str]) -> str | None:
-    if sub_args and sub_args[0] not in ("-v", "--verbose", "get-url", "show"):
-        return f"Codex peer consultation turn denied mutating git remote subcommand {sub_args[0]!r}."
-    return None
+    if not sub_args or sub_args in (["-v"], ["--verbose"]):
+        return None
+    action, rest = sub_args[0], sub_args[1:]
+    if action == "get-url":
+        pos = [a for a in rest if not a.startswith("-")]
+        bad_flags = [a for a in rest if a.startswith("-") and a not in ("--push", "--all")]
+        if len(pos) == 1 and not bad_flags:
+            return None
+        return "Codex peer consultation turn requires `git remote get-url [--push] [--all] <name>`."
+    if action == "show":
+        pos = [a for a in rest if not a.startswith("-")]
+        bad_flags = [a for a in rest if a.startswith("-") and a != "-n"]
+        if len(pos) <= 1 and not bad_flags:
+            return None
+        return "Codex peer consultation turn requires `git remote show [-n] [name]`."
+    return f"Codex peer consultation turn denied mutating git remote subcommand {action!r}."
 
 
 _GIT_SUBCMD_VALIDATORS: dict[str, Callable[[list[str]], str | None]] = {
@@ -264,7 +315,7 @@ _GIT_SUBCMD_VALIDATORS: dict[str, Callable[[list[str]], str | None]] = {
 
 
 def _scan_git_subcommand(git_args: list[str]) -> tuple[str | None, list[str], str | None]:
-    eq_prefixes = ("--git-dir=", "--work-tree=", "--namespace=", "--super-prefix=")
+    eq_prefixes = ("--git-dir=", "--work-tree=")
     idx = 0
     while idx < len(git_args):
         tok = git_args[idx]
@@ -291,8 +342,8 @@ def _validate_codex_readonly_git_tokens(git_args: list[str]) -> str | None:
             f"Codex peer consultation turn denied mutating or unsupported git subcommand {subcmd!r}; "
             "only read-only git inspection is permitted."
         )
-    if any(sa == "--output" or sa.startswith("--output=") for sa in sub_args):
-        return "Codex peer consultation turn denied git --output file write."
+    if any(sa in _CODEX_GIT_FORBIDDEN_SUBARGS or sa.startswith("--output=") for sa in sub_args):
+        return "Codex peer consultation turn denied git file-write or external-diff option."
     validator = _GIT_SUBCMD_VALIDATORS.get(subcmd)
     return validator(sub_args) if validator is not None else None
 
