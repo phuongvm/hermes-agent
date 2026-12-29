@@ -21,6 +21,7 @@ from agent.compaction.compression_marker import elide
 from agent.subagents.effect_fence import refusal as fenced_refusal
 from agent.turn_provenance import get_active_turn_provenance_wire
 from approval.tool_policy import tool_policy_block
+from gateway.session_operator import codex_peer_readonly_tool_refusal
 from hermes_cli import middleware
 from session_rules.tool_call_entries import LEGACY_TOOL_ALIASES as _LEGACY_TOOL_ALIASES, normalize_tool_call_entries
 from tools import context as tool_context, schemas
@@ -282,6 +283,13 @@ def _pre_dispatch_guards(function_name: str, function_args: dict[str, Any], skip
     # A resumed child never re-submits a call that may already have run (agent/subagents/effect_fence.py).
     if receipt := fenced_refusal(ids.session_id, function_name, function_args):
         return function_args, (receipt, "effect_fence", "fenced uncertain side effect")
+    try:
+        codex_refusal = codex_peer_readonly_tool_refusal(function_name, function_args)
+    except Exception as _codex_guard_err:
+        logger.debug("Codex peer read-only guard error: %s", _codex_guard_err)
+        codex_refusal = "Codex peer consultation turn is strictly read-only (guard evaluation failed)."
+    if codex_refusal is not None:
+        return function_args, (tool_error(codex_refusal), "codex_peer_readonly_refused", codex_refusal)
     # pre_tool_call fires exactly once per execution: one invoke_hook pass yields
     # both the block message and modified args. skip=True: caller already fired it.
     if not skip_pre_tool_call_hook:
@@ -300,6 +308,13 @@ def _pre_dispatch_guards(function_name: str, function_args: dict[str, Any], skip
             # hook's instruction to the agent.
             block_message = elide(block_message, DEFAULT_RESULT_SIZE_CHARS)
             return function_args, (json.dumps({"error": block_message}, ensure_ascii=False), "plugin_block", block_message)
+        try:
+            post_hook_codex_refusal = codex_peer_readonly_tool_refusal(function_name, function_args)
+        except Exception as _codex_post_err:
+            logger.debug("Codex peer read-only post-hook guard error: %s", _codex_post_err)
+            post_hook_codex_refusal = "Codex peer consultation turn is strictly read-only (guard evaluation failed)."
+        if post_hook_codex_refusal is not None:
+            return function_args, (tool_error(post_hook_codex_refusal), "codex_peer_readonly_refused", post_hook_codex_refusal)
 
     # ACP/Zed edit approval before any file mutation. The requester is bound
     # via ContextVar only for ACP sessions, so CLI/gateway paths are unaffected.
@@ -451,10 +466,25 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
         policy_cleared[:] = [copy.deepcopy(args)]
         return None
 
+    def _codex_readonly_refusal(args: dict[str, Any]) -> Optional[str]:
+        try:
+            codex_msg = codex_peer_readonly_tool_refusal(function_name, args)
+        except Exception as _codex_dispatch_err:
+            logger.debug("Codex peer read-only dispatch guard error: %s", _codex_dispatch_err)
+            codex_msg = "Codex peer consultation turn is strictly read-only (guard evaluation failed)."
+        if codex_msg is not None:
+            if policy_blocks is not None:
+                policy_blocks.append(codex_msg)
+            return tool_error(codex_msg)
+        return None
+
     def _dispatch(next_args: dict[str, Any]) -> Any:
         if tool_policy_checked:
             policy_cleared[:] = [copy.deepcopy(next_args)]
-        if (refusal := _policy_refusal(next_args := coerce_tool_args(function_name, next_args))) is not None:
+        next_args = coerce_tool_args(function_name, next_args)
+        if (codex_refusal := _codex_readonly_refusal(next_args)) is not None:
+            return codex_refusal
+        if (refusal := _policy_refusal(next_args)) is not None:
             return refusal
         if receipt := fenced_refusal(ids.session_id, function_name, next_args):
             return receipt
@@ -480,13 +510,19 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
                     enabled_toolsets, disabled_toolsets, quiet_mode=True
                 ):
                     return tool_error(f"'{function_name}' is not available in this session.")
-                if (refusal := _policy_refusal(next_args := coerce_tool_args(function_name, next_args))) is not None:
+                next_args = coerce_tool_args(function_name, next_args)
+                if (codex_refusal := _codex_readonly_refusal(next_args)) is not None:
+                    return codex_refusal
+                if (refusal := _policy_refusal(next_args)) is not None:
                     return refusal
         if validate_deferred_after_revival:
             from tools import deferral as ts  # health: allow PLC0415 -- keep deferral lazy on direct calls
             if probe_err := ts.validate_deferred_call_args(function_name, next_args):
                 return probe_err
-            if (refusal := _policy_refusal(next_args := coerce_tool_args(function_name, next_args))) is not None:
+            next_args = coerce_tool_args(function_name, next_args)
+            if (codex_refusal := _codex_readonly_refusal(next_args)) is not None:
+                return codex_refusal
+            if (refusal := _policy_refusal(next_args)) is not None:
                 return refusal
         return device_dispatch(function_name, next_args, dispatch_kwargs, ids.tool_call_id,
                                lambda args, kwargs: dispatch_registry(function_name, args, ids, kwargs))

@@ -13,6 +13,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from gateway.session_operator import codex_peer_readonly_tool_refusal
+
 WORKTREE_WRITE_SAFETY_MODES: frozenset[str] = frozenset({"worktree_write", "worktree_auto_iterate"})
 
 
@@ -136,7 +138,7 @@ def build_handoff_provenance(
         raw_proj = str(getattr(mission_snapshot, "objective_projection", "") or "").strip()
         if raw_proj:
             anchored_goal = scrub(raw_proj, secrets)
-    return {
+    prov: dict[str, Any] = {
         "schema_version": 1,
         "principal_kind": "peer_bridge",
         "is_bot_author": bool(normalized_author.get("is_bot", True)),
@@ -151,3 +153,7 @@ def build_handoff_provenance(
         "explicit_pinned_paths": [],
         "authority_active": True,
     }
+    raw_sender_surface = str(getattr(getattr(env, "sender", None), "surface", "") or "").strip()
+    if raw_sender_surface:
+        prov["sender_surface"] = raw_sender_surface
+    return prov

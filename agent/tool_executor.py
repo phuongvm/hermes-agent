@@ -61,6 +61,7 @@ from tools.arg_coercion import coerce_tool_args
 from tools.connectors.dispatch_facts import DispatchFacts, collect_dispatch_facts
 from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforcing
 from tools.context import bound_call_abandoned, bound_tool_progress, hosted_tool_refusal, propagate_context_to_thread
+from gateway.session_operator import codex_peer_readonly_tool_refusal
 from tools.results import (
     result_environment,
     maybe_persist_tool_result,
@@ -685,6 +686,9 @@ def _dispatch_authorized_once(
     # engine, registry) only through here.
     block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
     if block_message is None:
+        if codex_refusal := codex_peer_readonly_tool_refusal(ref.name, ref.args):
+            block_message, block_error_type = codex_refusal, "codex_peer_readonly_refused"
+    if block_message is None:
         block_message, block_error_type = scope_block, "tool_scope_block"
     _sid = getattr(agent, "session_id", None)
     raw_args = copy.deepcopy(ref.args) if (has_effect_fence(_sid) and isinstance(ref.args, dict)) else ref.args
@@ -711,7 +715,9 @@ def _dispatch_authorized_once(
             # same serialization as plugin prompts so concurrent asks never interleave on screen.
             from approval.tool_policy import tool_policy_block
             ref.args = state.args = coerce_tool_args(ref.name, ref.args)  # judge exactly what the handler receives
-            if receipt := fenced_refusal(_sid, ref.name, ref.args):
+            if codex_refusal := codex_peer_readonly_tool_refusal(ref.name, ref.args):
+                block_body, block_error_type = {"error": codex_refusal}, "codex_peer_readonly_refused"
+            elif receipt := fenced_refusal(_sid, ref.name, ref.args):
                 block_body, block_error_type = json.loads(receipt), "effect_fence"
             elif policy_block := (tool_policy_block(ref.name, ref.args) if authorization_gate is None else authorization_gate.run(lambda: tool_policy_block(ref.name, ref.args))):
                 block_body, block_error_type = {"error": policy_block}, "tool_policy_block"
@@ -740,6 +746,9 @@ def _dispatch_authorized_once(
             return _blocked(block_body, block_error_type, guardrail_decision)
 
     def dispatch(args: dict[str, Any]) -> Any:
+        args = coerce_tool_args(ref.name, args)
+        if codex_refusal := codex_peer_readonly_tool_refusal(ref.name, args):
+            return _blocked({"error": codex_refusal}, "codex_peer_readonly_refused")
         state.dispatched = True
         ref.args = args
         from agent.terminal_approval_batch import prepare_current_terminal
