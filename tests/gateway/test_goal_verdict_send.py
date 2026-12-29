@@ -212,3 +212,84 @@ async def test_goal_verdict_budget_exhausted_sends_pause(hermes_home):
     assert not adapter._pending_messages
 
 
+@pytest.mark.asyncio
+async def test_auto_armed_two_phase_mission_evaluates_turn1_even_when_created_after_turn_received_at(
+    hermes_home,
+):
+    """Turn-1 outbound 2-phase REQUEST auto-arms GoalManager on load with created_at > turn_received_at;
+    _post_turn_goal_continuation MUST still evaluate Turn 1 so WAIT barrier parks on corr1,
+    while a manually created mid-turn /goal still skips."""
+    import time
+    from hermes_cli import goals
+    from hermes_cli.bridge_correlations import record_open_bridge_correlation
+    from hermes_cli.goals import GoalManager
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+
+    runner, _adapter, session_entry, src = _make_runner_with_adapter("local-auto-arm-t1")
+    runner._goal_max_turns_from_config = lambda: 20
+
+    async def _run_sync(fn, *args):
+        return fn(*args)
+
+    runner._run_in_executor_with_context = _run_sync
+
+    async def _noop_async(*_a, **_kw):
+        return None
+
+    runner._defer_goal_status_notice_after_delivery = _noop_async
+
+    db = goals._get_session_db()
+    assert db is not None
+    db.sessions.create(NewSession(session_id=session_entry.session_id, source="cli"))
+    db.messages.append(
+        session_entry.session_id,
+        NewMessage(role="user", content="Run 2-phase mission across bridge"),
+    )
+
+    turn_received_at = time.time() - 5.0
+    record_open_bridge_correlation(
+        session_entry.session_id,
+        "corr-auto-t1-001",
+        hermes_home=hermes_home,
+        scope_tier="OPERATIONAL_TASK",
+        mission_phase_index=1,
+        mission_phases_total=2,
+        summary="Phase 1",
+    )
+
+    await runner._post_turn_goal_continuation(
+        session_entry=session_entry,
+        source=src,
+        final_response="Phase 1 sent; awaiting reply.",
+        turn_had_tool_calls=True,
+        turn_received_at=turn_received_at,
+    )
+
+    mgr = GoalManager(session_entry.session_id)
+    assert mgr.state is not None
+    assert mgr.state.status == "active"
+    assert mgr.state.turns_used == 1
+    assert mgr.state.waiting_on_bridge_correlation == "corr-auto-t1-001"
+    assert mgr.state.last_verdict == "wait"
+
+    # Manual mid-turn /goal (not mission auto-armed) MUST still be skipped when created_at > turn_received_at
+    runner2, adapter2, se2, src2 = _make_runner_with_adapter("local-manual-midturn")
+    runner2._goal_max_turns_from_config = lambda: 20
+    runner2._run_in_executor_with_context = _run_sync
+    runner2._defer_goal_status_notice_after_delivery = _noop_async
+    old_ts = time.time() - 10.0
+    GoalManager(se2.session_id).set("Manual mid-turn goal")
+    with patch(
+        "hermes_cli.goals.manager.judge_goal",
+        side_effect=AssertionError("judge must not evaluate manual mid-turn goal"),
+    ):
+        await runner2._post_turn_goal_continuation(
+            session_entry=se2,
+            source=src2,
+            final_response="Unrelated turn",
+            turn_received_at=old_ts,
+        )
+    assert not adapter2._pending_messages
+
+

@@ -377,7 +377,11 @@ class GatewayGoalsMixin:
         # A goal paused waiting on the user is judged too: this reply may clear its blocker.
         if mgr is None or not mgr.judges_after_turn():
             return
-        if turn_received_at is not None and turn_received_at < mgr.state.created_at:
+        if (
+            turn_received_at is not None
+            and turn_received_at < mgr.state.created_at
+            and not getattr(mgr, "auto_armed_mission_on_load", False)
+        ):
             return
 
         # A claimed event is constructed at dequeue. Only its original admission order

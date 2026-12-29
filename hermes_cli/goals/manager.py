@@ -588,6 +588,7 @@ class GoalState:
     mission_id: Optional[str] = None
     paused_at_principal_db_id: Optional[int] = None
     last_mission_rounds_seen: int = 0
+    mission_auto_armed: bool = False
     # Needs-user pause: automatic blocker checks spent (MAX_BLOCKER_CHECKS, then a plain hold), when the
     # next idle verify turn is due, and whether the turn just queued is that verify turn.
     blocker_checks: int = 0
@@ -684,6 +685,7 @@ class GoalState:
                 if data.get("paused_at_principal_db_id") is not None
                 else None
             ),
+            mission_auto_armed=bool(data.get("mission_auto_armed", False)),
             **ints, **floats,
         )
 
@@ -1258,6 +1260,7 @@ def judge_goal(
     subgoals: Optional[list[str]] = None,
     contract: Optional[GoalContract] = None,
     progress_state: Optional[GoalState] = None,
+    mission_status_note: Optional[str] = None,
 ) -> tuple[str, str, bool, Optional[dict[str, Any]], bool]:
     """Ask the auxiliary model whether the goal is satisfied.
 
@@ -1301,6 +1304,12 @@ def judge_goal(
         prompt = JUDGE_USER_PROMPT_WITH_SUBGOALS_TEMPLATE.format(subgoals_block=_truncate(subgoals_block, 2000), **common)
     else:
         prompt = JUDGE_USER_PROMPT_TEMPLATE.format(**common)
+    if mission_status_note:
+        mission_block = f"Authoritative bridge mission ledger:\n{mission_status_note}\n\n"
+        if "\n\nCurrent time: " in prompt:
+            prompt = prompt.replace("\n\nCurrent time: ", f"\n\n{mission_block}Current time: ", 1)
+        else:
+            prompt = f"{prompt}\n\n{mission_block}"
 
     try:
         system = JUDGE_SYSTEM_PROMPT
@@ -1473,6 +1482,31 @@ _JUDGE_CONFIG_HINT = (
 )
 
 
+def _completed_mission_judge_note(session_id: str, expected_mission_id: Optional[str]) -> Optional[str]:
+    """Build authoritative bridge ledger summary for judge_goal once a linked mission closes all phases."""
+    if not expected_mission_id:
+        return None
+    try:
+        from hermes_cli import bridge_mission
+
+        mv = bridge_mission.view(session_id)
+    except (ImportError, OSError, ValueError) as exc:
+        logger.debug("GoalManager: completed mission view failed for %s: %s", session_id, exc, exc_info=True)
+        return None
+    if mv is None or mv.mission_id != expected_mission_id or not mv.is_complete():
+        return None
+    phases_str = ", ".join(
+        f"{idx}:{lbl}=CLOSED" for idx, lbl in enumerate(mv.phase_labels, start=1)
+    ) or f"{mv.phases_total}/{mv.phases_total} CLOSED"
+    return (
+        f"mission_id={mv.mission_id}, status=complete, "
+        f"phases={mv.phases_total}/{mv.phases_total} ({phases_str}), "
+        f"rounds={mv.rounds_used}/{mv.max_mission_rounds}. "
+        "All listed bridge mission phases are authoritatively CLOSED in the bridge mission ledger; "
+        "evaluate verdict DONE when the response summarizes mission completion and no unrelated local criteria remain."
+    )
+
+
 def _session_db_principal_lookup(session_id: str) -> Any:
     """Newest human-principal user row for ``session_id`` across compression lineage; ``None`` on error."""
     if not session_id:
@@ -1511,6 +1545,7 @@ class GoalManager:
         self._state: Optional[GoalState] = load_goal(session_id)
         self._judged: Optional[dict[str, Any]] = None
         self.superseded = False
+        self.auto_armed_mission_on_load = False
         self._reconcile_on_load()
 
     @contextlib.contextmanager
@@ -1527,6 +1562,7 @@ class GoalManager:
         """Re-read state from the DB (another writer, e.g. a tool, moved it; a compression moved it on)."""
         self.session_id = rotation.live_session(_get_session_db(), self.session_id, _meta_key)
         self._state = load_goal(self.session_id)
+        self.auto_armed_mission_on_load = False
         self._reconcile_on_load()
 
     def _reconcile_on_load(self) -> None:
@@ -1559,8 +1595,10 @@ class GoalManager:
                             subgoals=list(mv.phase_labels),
                             mission_id=mv.mission_id,
                             last_mission_rounds_seen=mv.rounds_used,
+                            mission_auto_armed=True,
                         )
                         self._save()
+                        self.auto_armed_mission_on_load = True
                 elif (
                     self._state is not None
                     and self._state.status in {"active", "paused"}
@@ -2558,9 +2596,14 @@ class GoalManager:
         if mission_decision is not None:
             return mission_decision
 
+        judge_kwargs: dict[str, Any] = {}
+        mission_note = _completed_mission_judge_note(self.session_id, state.mission_id)
+        if mission_note:
+            judge_kwargs["mission_status_note"] = mission_note
         verdict, reason, parse_failed, wait_directive, transport_failed = judge_goal(
             state.goal, last_response, subgoals=state.subgoals or None, progress_state=state,
             contract=state.contract if state.has_contract() else None,
+            **judge_kwargs,
         )
         state.last_verdict = verdict
         state.last_reason = reason

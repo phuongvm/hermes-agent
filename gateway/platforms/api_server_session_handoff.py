@@ -738,7 +738,9 @@ def render_envelope_prompt(
             phase_flags = f" --phases-total {mission_snapshot.phases_total} --phase-index {next_idx}{label_arg}"
             env_flags = replace(
                 env,
-                commander_objective=mission_snapshot.objective_projection or env.commander_objective,
+                # Omit --commander-objective from next_req_cmd so notify_antigravity.py inherits
+                # the anchored projection directly without whitespace-collapsed shell quoting mismatches.
+                commander_objective=None,
                 scope_tier=mission_snapshot.approved_scope_tier or env.scope_tier,
             )
             next_req_cmd = _build_next_request_cmd(env_flags, next_round=next_wf, secrets=secrets, phase_flags=phase_flags)
