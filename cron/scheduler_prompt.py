@@ -25,6 +25,47 @@ from tools.results import DEFAULT_RESULT_SIZE_CHARS
 logger = logging.getLogger("cron.scheduler")
 
 
+_MAX_PREGATE_FAILURE_CHARS = 500
+
+
+def _parse_pregate_failure(script_output: str) -> Optional[str]:
+    """Fail-closed pre-gate directive: non-None bounded error string (<= 500 chars) iff the final
+    non-empty stdout line is JSON carrying ``{"pregateFailure": true}``.
+
+    Evaluated BEFORE ``_parse_wake_gate`` so deterministic pre-gate errors record a failed cron
+    execution without waking an LLM, while legacy scripts omitting ``pregateFailure`` preserve
+    their existing fallback behavior.
+    """
+    stripped_lines = [line for line in (script_output or "").splitlines() if line.strip()]
+    if not stripped_lines:
+        return None
+    try:
+        gate = json.loads(stripped_lines[-1].strip())
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(gate, dict) or gate.get("pregateFailure") is not True:
+        return None
+
+    detail = ""
+    for key in ("error", "reason", "reason_code"):
+        val = gate.get(key)
+        if isinstance(val, str) and val.strip():
+            detail = val.strip()
+            break
+    if not detail:
+        detail = "Pre-gate script reported failure (pregateFailure=true)."
+
+    try:
+        from agent.redact import redact_sensitive_text
+        detail = redact_sensitive_text(detail)
+    except Exception:
+        detail = "[REDACTED - redaction failed]"
+
+    if len(detail) > _MAX_PREGATE_FAILURE_CHARS:
+        detail = detail[: _MAX_PREGATE_FAILURE_CHARS - 3] + "..."
+    return detail
+
+
 def _parse_wake_gate(script_output: str) -> bool:
     """Wake gate: False only if the last non-empty stdout line is JSON ``{"wakeAgent": false}``
     (agent skipped entirely — no LLM run, no delivery); anything else wakes normally.

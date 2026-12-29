@@ -2397,6 +2397,145 @@ def _merge_retry_token_usage(first_result: Any, second_result: Any) -> dict:
 
 
 
+_POST_VERIFY_DEFAULT_TIMEOUT_SEC = 60.0
+_POST_VERIFY_MIN_TIMEOUT_SEC = 5.0
+_POST_VERIFY_MAX_TIMEOUT_SEC = 180.0
+_POST_VERIFY_DETAIL_MAX_CHARS = 400
+_SCRIPT_EXIT_CODE_RE = re.compile(r"^Script exited with code (-?\d+)(?:\n(.*))?\Z", re.DOTALL)
+
+
+def _clamp_post_verify_timeout(raw_value: Any) -> float:
+    """Clamp ``post_verify_timeout_sec`` to ``5..180s`` (default ``60s``)."""
+    if raw_value is None or raw_value == "" or isinstance(raw_value, bool):
+        return _POST_VERIFY_DEFAULT_TIMEOUT_SEC
+    try:
+        parsed = float(raw_value)
+    except (TypeError, ValueError):
+        return _POST_VERIFY_DEFAULT_TIMEOUT_SEC
+    return max(_POST_VERIFY_MIN_TIMEOUT_SEC, min(_POST_VERIFY_MAX_TIMEOUT_SEC, parsed))
+
+
+def _bound_post_verify_detail(text: str, max_chars: int = _POST_VERIFY_DETAIL_MAX_CHARS) -> str:
+    cleaned = " ".join((text or "").split()).strip()
+    if not cleaned:
+        cleaned = "post-verify failed with no output"
+    try:
+        from agent.redact import redact_sensitive_text
+        cleaned = redact_sensitive_text(cleaned)
+    except Exception:
+        cleaned = "[REDACTED - redaction failed]"
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 3] + "..."
+    return cleaned
+
+
+def _post_verify_symlink_violation(script_path: str) -> Optional[str]:
+    """Reject symlinked scripts/components beneath ``HERMES_HOME/scripts/`` without tripping on
+    parent symlinks above ``HERMES_HOME`` (e.g. ``/tmp`` -> ``/private/tmp``)."""
+    if "\x00" in str(script_path):
+        return None  # _resolve_script_path handles NUL bytes deterministically
+    scripts_dir = (_get_hermes_home() / "scripts").resolve()
+    try:
+        raw = Path(script_path).expanduser()
+    except (ValueError, RuntimeError, OSError):
+        return None
+    if raw.is_absolute():
+        with contextlib.suppress(OSError):
+            if raw.is_symlink():
+                return f"post_verify_script {script_path!r} must not be a symlink"
+        return None
+    probe = scripts_dir
+    for part in raw.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None  # _resolve_script_path rejects traversal outside scripts_dir
+        probe = probe / part
+        with contextlib.suppress(OSError):
+            if probe.is_symlink():
+                return f"post_verify_script {script_path!r} must not traverse a symlink ({part!r})"
+    return None
+
+
+def _run_post_verify_gate(
+    job: dict,
+    job_id: str,
+    execution_id: Optional[str],
+    final_response: str,
+    cancel_event: Optional[_CancelEventLike],
+    *,
+    workdir: Optional[str] = None,
+) -> Optional[str]:
+    """Execute optional jailed ``post_verify_script`` after the LLM turn finishes.
+
+    Returns ``None`` when skipped or exit ``0``; returns ``POST_VERIFY_FAILED ...`` on non-zero
+    exit, timeout, missing script, path-jail/symlink violation, or forbidden ``post_verify_cmd``.
+    """
+    if _cron_failure_marker_error(final_response) is not None:
+        return None
+
+    raw_cmd = job.get("post_verify_cmd")
+    if raw_cmd is not None and str(raw_cmd).strip() != "":
+        return (
+            "POST_VERIFY_FAILED (rejected): raw post_verify_cmd shell strings are forbidden; "
+            "use a jailed .py/.sh post_verify_script inside HERMES_HOME/scripts/."
+        )
+
+    raw_script = job.get("post_verify_script")
+    if raw_script is None or (isinstance(raw_script, str) and not raw_script.strip()):
+        return None
+    if not isinstance(raw_script, str):
+        return (
+            f"POST_VERIFY_FAILED (invalid): post_verify_script must be a filename string, "
+            f"got {type(raw_script).__name__}."
+        )
+    post_verify_script = raw_script.strip()
+
+    if _is_cron_silence_response(final_response or "") and not bool(job.get("post_verify_on_silent", False)):
+        return None
+
+    if sym_err := _post_verify_symlink_violation(post_verify_script):
+        return f"POST_VERIFY_FAILED (blocked): {_bound_post_verify_detail(sym_err)}"
+
+    resolved, resolve_err = _resolve_script_path(post_verify_script)
+    if resolved is None:
+        return f"POST_VERIFY_FAILED (blocked): {_bound_post_verify_detail(resolve_err or 'invalid script path')}"
+
+    if resolved.suffix.lower() not in {".py", ".sh", ".bash"}:
+        return (
+            f"POST_VERIFY_FAILED (blocked): post_verify_script {resolved.name!r} has unsupported "
+            f"extension {resolved.suffix!r} (only .py, .sh, and .bash are allowed)."
+        )
+
+    timeout_sec = _clamp_post_verify_timeout(job.get("post_verify_timeout_sec"))
+    effective_exec_id = str(execution_id or job.get("execution_id") or "")
+    ok, script_out = _run_job_script_with_claim_heartbeat(
+        job,
+        post_verify_script,
+        workdir=workdir or _resolve_job_workdir(job, job_id),
+        cancel_event=cancel_event,
+        timeout_override=timeout_sec,
+        extra_env={
+            "HERMES_CRON_JOB_ID": str(job_id or ""),
+            "HERMES_CRON_EXECUTION_ID": effective_exec_id,
+            "HERMES_CRON_POST_VERIFY": "1",
+        },
+    )
+    if ok:
+        return None
+
+    match = _SCRIPT_EXIT_CODE_RE.match(script_out or "")
+    if match is not None:
+        code = match.group(1)
+        detail = _bound_post_verify_detail(
+            match.group(2) or f"post_verify_script {post_verify_script!r} exited with code {code}"
+        )
+        return f"POST_VERIFY_FAILED (exit {code}): {detail}"
+    if "timed out" in (script_out or "").lower():
+        return f"POST_VERIFY_FAILED (timeout): {_bound_post_verify_detail(script_out)}"
+    return f"POST_VERIFY_FAILED: {_bound_post_verify_detail(script_out)}"
+
+
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
@@ -2514,6 +2653,18 @@ def run_job(
                             prompt_stamp=f"{_PROMPT_FRAME}{len(framed_prompt)}\n")
             + f"{_RESPONSE_FRAME}{len(logged_response)}\n{_RESPONSE_HEADING}{logged_response}{_RESPONSE_TERMINATOR}"
         )
+        post_err = _run_post_verify_gate(
+            job, job_id, execution_id, final_response, cancel_event,
+            workdir=scope.workdir if scope is not None else None,
+        )
+        if post_err is not None:
+            logger.warning("Job '%s' (ID: %s) failed post_verify_script: %s", job_name, job_id, post_err)
+            _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), post_err)
+            output_with_post_verify = (
+                _run_doc_header(job, f"{job_name} (FAILED)", job_id, framed_prompt)
+                + f"{_RESPONSE_HEADING}{logged_response}\n\n## Post-Verify Failure\n\n{post_err}\n"
+            )
+            return False, output_with_post_verify, final_response, post_err
         logger.info("Job '%s' completed successfully", job_name)
         _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
         return True, output, final_response, None
@@ -4265,12 +4416,13 @@ from cron.scheduler_delivery import (
     _resolve_delivery_target, _resolve_delivery_targets,
 )
 from cron.scheduler_script import (
-    _get_session_db_timeout, _run_job_script_with_claim_heartbeat, _start_heartbeat_thread,
+    _get_session_db_timeout, _resolve_script_path, _run_job_script_with_claim_heartbeat,
+    _start_heartbeat_thread,
 )
 from cron.scheduler_prompt import (
     _PROMPT_FRAME, _PROMPT_HEADING, _PROMPT_SEPARATOR, _RESPONSE_FRAME, _RESPONSE_HEADING,
     _RESPONSE_TERMINATOR, _block_and_pause_job, _build_job_prompt, _guard_job_credential_exfil,
-    _job_doc_header, _parse_wake_gate,
+    _job_doc_header, _parse_pregate_failure, _parse_wake_gate,
 )
 from cron.scheduler_preflight import (
     BLOCKED_CONFIG_MARKER, BLOCKED_CONFIG_SILENT_MARKER, _cron_preflight_enabled,

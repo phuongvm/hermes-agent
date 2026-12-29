@@ -6,11 +6,40 @@ import threading
 
 _lock = threading.Lock()
 
+MUTATING_APPROVAL_TOOLS = frozenset({"terminal", "write_file", "patch"})
+_MAX_MUTATING_APPROVAL_REFUSALS = 5
+_APPROVAL_DENY_SUBSTRINGS = (
+    "approvals.tools",
+    "approvals.deny",
+    "user-defined deny rule",
+    "cron_mode",
+    "this cron session denies it",
+    "cron jobs run without a user present to approve",
+    "unattended_mode",
+    "single_query_mode",
+    "requires approval",
+    "needs the user's approval",
+    "approval required",
+    "approval prompt",
+    "waiting for approval",
+    "was not approved",
+    "user denied",
+    "command denied:",
+    "flagged as dangerous",
+    "protected agent-instruction file",
+)
+
 
 def reset(agent):
     with _lock:
-        agent._turn_tool_tally = {"attempted": 0, "refused": 0, "refused_names": [], "not_started": 0,
-                                  "unsaved_after_run": False}
+        agent._turn_tool_tally = {
+            "attempted": 0,
+            "refused": 0,
+            "refused_names": [],
+            "not_started": 0,
+            "unsaved_after_run": False,
+            "mutating_approval_refusals": [],
+        }
 
 
 def _tally(agent):
@@ -55,8 +84,27 @@ def export(agent, result):
         if isinstance(result, dict) and tally is not None:
             result.update(tool_calls_attempted=tally["attempted"], tool_calls_refused=tally["refused"],
                           tool_calls_refused_names=list(tally["refused_names"]))
+            if tally.get("mutating_approval_refusals"):
+                result["tool_calls_mutating_approval_refusals"] = [
+                    {
+                        "tool": str(entry["tool"]),
+                        "reason_category": "approval_deny",
+                        "unrecovered": bool(entry["unrecovered"]),
+                    }
+                    for entry in tally["mutating_approval_refusals"][:_MAX_MUTATING_APPROVAL_REFUSALS]
+                ]
             # Preserve an explicit persistence-failure verdict (unsaved_after_run) when already stamped.
             result.setdefault("tools_may_have_run", _may_have_run(tally))
+
+
+def _parse_json_dict(raw):
+    if not isinstance(raw, str) or len(raw) >= 65536 or not raw.lstrip().startswith("{"):
+        return None
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
 
 
 def _guard_refused(name, result):
@@ -83,6 +131,53 @@ def count_attempt(agent):
         return tally
 
 
+def _is_mutating_approval_denial(name: str, state) -> bool:
+    """True iff a mutating tool call was denied by approval policy (zero raw args/secrets stored)."""
+    if name not in MUTATING_APPROVAL_TOOLS:
+        return False
+    if getattr(state, "block_error_type", None) == "tool_policy_block":
+        return True
+    raw_result = getattr(state, "result", None)
+    body = _parse_json_dict(raw_result)
+    if (
+        name == "terminal"
+        and body is not None
+        and body.get("output") == ""
+        and body.get("exit_code") == -1
+        and "error" in body
+        and (body.get("status") in ("blocked", "pending_approval") or body.get("approval_pending") is True)
+    ):
+        err_text = str(body.get("error") or "").lower()
+        if "working directory" not in err_text:
+            return True
+    err_msg = ""
+    if body is not None and isinstance(body.get("error"), str):
+        err_msg = body["error"]
+    elif getattr(state, "blocked", False) and isinstance(raw_result, str):
+        err_msg = raw_result
+    err_lower = err_msg.strip().lower()
+    if not err_lower:
+        return False
+    if not (getattr(state, "blocked", False) or err_lower.startswith("blocked:")):
+        return False
+    return any(marker in err_lower for marker in _APPROVAL_DENY_SUBSTRINGS)
+
+
+def _is_successful_mutating_call(name: str, state, *, refused: bool) -> bool:
+    """True when a mutating tool call ran and succeeded without error or refusal."""
+    if refused or name not in MUTATING_APPROVAL_TOOLS or getattr(state, "blocked", False):
+        return False
+    raw_result = getattr(state, "result", None)
+    body = _parse_json_dict(raw_result)
+    if name == "terminal":
+        if body is not None:
+            return body.get("exit_code") == 0 and not body.get("error")
+        return isinstance(raw_result, str) and bool(raw_result.strip())
+    if body is not None:
+        return not body.get("error") and body.get("status") != "error"
+    return raw_result is not None
+
+
 def track_attempt(run):
     """Exceptions, unfinished calls and middleware short-circuits are attempts, never positive
     refusals: execution middleware may replace a call with a real result (cache, Relay handoff)."""
@@ -90,11 +185,33 @@ def track_attempt(run):
     def tracked(agent, **kwargs):
         tally = count_attempt(agent)
         state = run(agent, **kwargs)
-        if tally is not None and (state.blocked or _guard_refused(kwargs["function_name"], state.result)):
+        if tally is not None:
+            name = kwargs["function_name"]
+            approval_denied = _is_mutating_approval_denial(name, state)
+            refused = bool(state.blocked or _guard_refused(name, state.result) or approval_denied)
             with _lock:
-                tally["refused"] += 1
-                name = kwargs["function_name"]
-                if name not in tally["refused_names"] and len(tally["refused_names"]) < 5:
-                    tally["refused_names"].append(name)
+                if refused:
+                    tally["refused"] += 1
+                    if name not in tally["refused_names"] and len(tally["refused_names"]) < 5:
+                        tally["refused_names"].append(name)
+                mutating_refusals = tally.get("mutating_approval_refusals")
+                if isinstance(mutating_refusals, list):
+                    if approval_denied:
+                        if len(mutating_refusals) >= _MAX_MUTATING_APPROVAL_REFUSALS:
+                            for idx, existing in enumerate(mutating_refusals):
+                                if not existing.get("unrecovered", True):
+                                    mutating_refusals.pop(idx)
+                                    break
+                        if len(mutating_refusals) < _MAX_MUTATING_APPROVAL_REFUSALS:
+                            mutating_refusals.append(
+                                {
+                                    "tool": str(name),
+                                    "reason_category": "approval_deny",
+                                    "unrecovered": True,
+                                }
+                            )
+                    elif mutating_refusals and _is_successful_mutating_call(name, state, refused=refused):
+                        for existing in mutating_refusals:
+                            existing["unrecovered"] = False
         return state
     return tracked

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import inspect
 import logging
 import os
 import shutil
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from cron.env_settings import cron_env_setting
 from cron.jobs import _ensure_cron_dir
 from pathlib import Path
@@ -425,7 +427,13 @@ def _script_argv(
     else the job's ``interpreter`` when set, else a Python chosen by ``_posix_cron_script_argv``
     / ``_windows_cron_python_invocation``. Interpreter selection reads PM's install records and
     may raise; callers run this inside their ``try``."""
-    if path.suffix.lower() in {".sh", ".bash"}:
+    suffix = path.suffix.lower()
+    if suffix not in {".py", ".sh", ".bash"}:
+        return None, {}, (
+            f"Blocked: cron script {path.name!r} has unsupported extension {path.suffix!r} "
+            "(only .py, .sh, and .bash scripts inside HERMES_HOME/scripts/ are allowed)."
+        )
+    if suffix in {".sh", ".bash"}:
         # which() finds Git Bash on Windows; None there → clear error instead of a "[WinError 2]".
         _bash = shutil.which("bash") or ("/bin/bash" if os.path.isfile("/bin/bash") else None)
         if _bash is None:
@@ -452,6 +460,9 @@ def _script_argv(
 def _run_job_script(
     script_path: str, workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, interpreter: Optional[str] = None,
+    *,
+    extra_env: Optional[Mapping[str, str]] = None,
+    timeout_override: Optional[float] = None,
 ) -> tuple[bool, str]:
     """Execute a cron job's script and return ``(success, output)``; on failure *output* is the
     error message for the LLM to report. Env goes through ``build_subprocess_env`` (SECURITY.md
@@ -470,7 +481,14 @@ def _run_job_script(
     path, err = _resolve_script_path(script_path)
     if path is None:
         return False, err or "invalid script path"
-    script_timeout = _get_script_timeout()
+    if (
+        timeout_override is not None
+        and not isinstance(timeout_override, bool)
+        and float(timeout_override) > 0
+    ):
+        script_timeout: float = float(timeout_override)
+    else:
+        script_timeout = _get_script_timeout()
     try:
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
@@ -504,6 +522,10 @@ def _run_job_script(
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
+        if extra_env:
+            for key, val in extra_env.items():
+                if isinstance(key, str) and key and val is not None:
+                    env[key] = str(val)
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
@@ -530,7 +552,8 @@ def _run_job_script(
                 # / #59549). agent.deadline.kill_process_tree snapshots the descendant set via psutil BEFORE
                 # signalling, so own-session grandchildren are reached too — the unified deadline layer's
                 # tree-kill (#85147, d6a5cb9725).
-                return False, f"Script timed out after {script_timeout}s: {path}"
+                timeout_label = int(script_timeout) if float(script_timeout).is_integer() else script_timeout
+                return False, f"Script timed out after {timeout_label}s: {path}"
             try:
                 stdout_raw, stderr_raw = proc.communicate(timeout=min(0.1, remaining))
                 break
@@ -574,17 +597,62 @@ def _start_heartbeat_thread(loop_fn, name: str, fail_log) -> Optional[threading.
     return thread
 
 
+_DEFAULT_RUN_JOB_SCRIPT = _run_job_script
+
+
+def _forward_script_runner_kwargs(
+    runner: Callable[..., Any],
+    *,
+    extra_env: Mapping[str, str],
+    timeout_override: Optional[float],
+) -> dict[str, Any]:
+    """Forward ``extra_env`` and ``timeout_override`` while tolerating legacy 4-arg test stubs."""
+    if runner is _DEFAULT_RUN_JOB_SCRIPT:
+        return {"extra_env": extra_env, "timeout_override": timeout_override}
+    try:
+        params = inspect.signature(runner).parameters
+    except (TypeError, ValueError):
+        return {"extra_env": extra_env, "timeout_override": timeout_override}
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    forwarded: dict[str, Any] = {}
+    if has_var_kw or "extra_env" in params:
+        forwarded["extra_env"] = extra_env
+    if timeout_override is not None and (has_var_kw or "timeout_override" in params):
+        forwarded["timeout_override"] = timeout_override
+    return forwarded
+
+
 def _run_job_script_with_claim_heartbeat(
     job: dict, script_path: str, workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None,
+    *,
+    extra_env: Optional[Mapping[str, str]] = None,
+    timeout_override: Optional[float] = None,
 ) -> tuple[bool, str]:
     """Run a cron script while heartbeating its owned one-shot claim. A long script can outlive
     the stale-claim TTL; without a heartbeat another scheduler would re-dispatch the one-shot.
     Recurring/unclaimed runs have no durable claim → no thread. The owner is captured from the
     dispatched job, never re-read, so a stale runner cannot extend a replacement owner's claim."""
+    merged_env: dict[str, str] = {
+        "HERMES_CRON_JOB_ID": str(job.get("id") or ""),
+        "HERMES_CRON_EXECUTION_ID": str(job.get("execution_id") or ""),
+    }
+    if extra_env:
+        for key, val in extra_env.items():
+            if isinstance(key, str) and key and val is not None:
+                merged_env[key] = str(val)
+
     def run() -> tuple[bool, str]:
-        return _run_job_script(script_path, workdir=workdir, cancel_event=cancel_event,
-                               interpreter=job.get("interpreter"))
+        extra_kwargs = _forward_script_runner_kwargs(
+            _run_job_script, extra_env=merged_env, timeout_override=timeout_override
+        )
+        return _run_job_script(
+            script_path,
+            workdir=workdir,
+            cancel_event=cancel_event,
+            interpreter=job.get("interpreter"),
+            **extra_kwargs,
+        )
 
     schedule = job.get("schedule")
     claim = job.get("run_claim")
