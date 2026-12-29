@@ -1036,3 +1036,70 @@ def test_cross_origin_credential_stripping_preserved_across_dns_timeout_retry(
         "x-opener-secret",
     ):
         assert secret_header not in headers
+
+
+@pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
+@pytest.mark.parametrize("followup_via_parent", [True, False])
+def test_accepted_post_never_replays_when_response_processor_follow_up_hits_dns_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    opener_fn,
+    followup_via_parent: bool,
+) -> None:
+    """Codex v4 A2-B1: Once transport returns an HTTP response (e.g. 202 Accepted on POST /push), a same-host DNS timeout inside a response processor MUST NOT replay the accepted POST."""
+    import email.message
+    import io
+    import urllib.response
+
+    from hermes_cli import urllib_security
+
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    seen_requests: list[tuple[str, str]] = []
+
+    class _PushTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            seen_requests.append((req.get_method(), req.full_url))
+            if req.full_url.endswith("/push"):
+                resp = urllib.response.addinfourl(
+                    io.BytesIO(b'{"accepted":true}'), email.message.Message(), req.full_url, code=202
+                )
+                resp.msg = "Accepted"
+                return resp
+            raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
+
+    class _FollowUpStatusProcessor(urllib.request.BaseHandler):
+        # Run ahead of default response processors to prove ordering independence.
+        handler_order = 100
+
+        def https_response(self, req, response):
+            if req.full_url.endswith("/push") and response.code == 202:
+                if followup_via_parent:
+                    status_req = urllib.request.Request("https://relay.example.test/status", method="GET")
+                    return self.parent.open(status_req, timeout=req.timeout)
+                raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
+            return response
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _PushTransport(),
+            _FollowUpStatusProcessor(),
+        ),
+    )
+
+    post_req = urllib.request.Request(
+        "https://relay.example.test/push",
+        data=b'{"notification":"once-only"}',
+        headers={"Authorization": "Bearer secret"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.URLError):
+        opener_fn(post_req, timeout=15.0)
+
+    assert slept == []
+    push_posts = [m for m, u in seen_requests if u.endswith("/push")]
+    assert push_posts == ["POST"]

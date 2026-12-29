@@ -131,6 +131,34 @@ class _TlsOrLoopbackRedirectHandler(SafeCredentialRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class _AttemptBoundaryTracker(urllib.request.BaseHandler):
+    """Track whether an opener attempt received any HTTP response or began nested requests."""
+
+    # -inf placed first in handlers runs before every installed request/response processor.
+    handler_order: ClassVar[Any] = float("-inf")
+
+    def __init__(self) -> None:
+        self._requests_started = 0
+        self._response_received = False
+
+    def reset_for_retry(self) -> None:
+        self._requests_started = 0
+        self._response_received = False
+
+    def _on_request(self, request: urllib.request.Request):
+        self._requests_started += 1
+        return request
+
+    def _on_response(self, _request: urllib.request.Request, response):
+        self._response_received = True
+        return response
+
+    http_request = _on_request
+    https_request = _on_request
+    http_response = _on_response
+    https_response = _on_response
+
+
 class _CrossOriginRequestSanitizer(urllib.request.BaseHandler):
     """Strip headers after installed request processors have run."""
 
@@ -200,12 +228,13 @@ def _secure_opener_from_installed_policy(original_url: str, *, ssl_context=None,
 
     _https_handler_cls = getattr(urllib.request, "HTTPSHandler", None)
     replace_https = ssl_context is not None and _https_handler_cls is not None
-    handlers = [
+    handlers: list[Any] = [_AttemptBoundaryTracker()]
+    handlers.extend(
         _with_loopback_bypass(handler)
         for handler in getattr(installed, "handlers", ())
         if not isinstance(handler, urllib.request.HTTPRedirectHandler)
         and not (replace_https and isinstance(handler, _https_handler_cls))
-    ]
+    )
     if not any(isinstance(handler, urllib.request.ProxyHandler) for handler in handlers):
         handlers.append(_with_loopback_bypass(urllib.request.ProxyHandler()))
     if replace_https:
@@ -269,6 +298,22 @@ def _on_running_event_loop() -> bool:
 
 def _opener_saw_redirect(opener: Any) -> bool:
     return any(getattr(handler, "_redirect_seen", False) for handler in getattr(opener, "handlers", ()))
+
+
+def _opener_passed_preconnect_boundary(opener: Any) -> bool:
+    for handler in getattr(opener, "handlers", ()):
+        if getattr(handler, "_redirect_seen", False) or getattr(handler, "_response_received", False):
+            return True
+        if getattr(handler, "_requests_started", 0) > 1:
+            return True
+    return False
+
+
+def _reset_opener_attempt_trackers(opener: Any) -> None:
+    for handler in getattr(opener, "handlers", ()):
+        reset_fn = getattr(handler, "reset_for_retry", None)
+        if callable(reset_fn):
+            reset_fn()
 
 
 def _normalize_dns_host(host: Any) -> str:
@@ -340,7 +385,7 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 or is_bool_timeout
                 or (is_numeric_timeout and not has_numeric_timeout)
                 or _on_running_event_loop()
-                or _opener_saw_redirect(opener)
+                or _opener_passed_preconnect_boundary(opener)
                 or not _is_pre_connect_dns_timeout_for_host(exc, expected_host)
                 or not _is_replayable_request(request)
             ):
@@ -362,6 +407,7 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 expected_host,
                 retry_timeout if has_numeric_timeout else -1.0,
             )
+            _reset_opener_attempt_trackers(opener)
             attempt += 1
             current_timeout = retry_timeout
 

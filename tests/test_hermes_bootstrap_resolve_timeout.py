@@ -229,18 +229,21 @@ def test_stale_on_timeout_expires_past_1800s_and_tags_dns_timeout_error(
     assert hb._resolve_addrinfos_bounded("Relay.Example.", 443, timeout=2.0) == good_addr
 
     now[0] += 1800.1
+    started = threading.Event()
     hang_gate = threading.Event()
     calls = {"n": 0}
 
     def _hung_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
         calls["n"] += 1
-        hang_gate.wait(timeout=2.0)
+        started.set()
+        hang_gate.wait(timeout=3.0)
         return list(good_addr)
 
     monkeypatch.setattr(socket, "getaddrinfo", _hung_getaddrinfo)
     try:
         with pytest.raises(TimeoutError) as exc_first:
             hb._resolve_addrinfos_bounded("Relay.Example.", 443, timeout=0.05)
+        assert started.wait(timeout=3.0)
         assert getattr(exc_first.value, "_hermes_dns_timeout", False) is True
         assert getattr(exc_first.value, "_hermes_dns_host", None) == "relay.example"
         assert calls["n"] == 1
@@ -383,7 +386,7 @@ def test_late_completion_warms_cache_overwriting_negative_timeout_and_updating_l
     try:
         with pytest.raises(TimeoutError):
             hb._resolve_addrinfos_bounded("late.example", 443, timeout=0.05)
-        assert started.is_set()
+        assert started.wait(timeout=3.0)
         assert calls["n"] == 1
 
         # Let the worker finish late at t + 0.5s (inside the 3.0s negative TTL window).
@@ -434,7 +437,7 @@ def test_invalidate_dns_cache_generation_fences_in_flight_late_worker(
     try:
         with pytest.raises(TimeoutError):
             hb._resolve_addrinfos_bounded("fenced.example", 443, timeout=0.05)
-        assert started.is_set()
+        assert started.wait(timeout=3.0)
 
         # Invalidate while worker is still running -> increments _DNS_CACHE_GEN.
         hb.invalidate_dns_cache()
@@ -545,7 +548,7 @@ def test_permanently_stuck_dns_flight_retires_on_timeout_allowing_retry_recovery
     try:
         with pytest.raises(TimeoutError):
             hb._resolve_addrinfos_bounded("stuck.example", 443, timeout=0.05)
-        assert stuck_started.is_set()
+        assert stuck_started.wait(timeout=3.0)
         assert calls["n"] == 1
 
         # Simulate urllib_security retry after 0.25s clearing host negative timeout cache while call 1 stays hung.
@@ -601,18 +604,20 @@ def test_cache_and_inflight_checked_under_single_lock_without_redundant_lookup(
         finally:
             t1_finished.set()
 
+    main_thread = threading.current_thread()
+    orig_warn = hb._maybe_warn_event_loop_sync_dns
+
+    def _complete_t1_during_t2_warn(host, port) -> None:
+        orig_warn(host, port)
+        if threading.current_thread() is main_thread:
+            release_t1.set()
+            assert t1_finished.wait(timeout=3.0)
+
+    # Install before starting T1 and restrict synchronization to main_thread (T2) so T1 can never self-wait.
+    monkeypatch.setattr(hb, "_maybe_warn_event_loop_sync_dns", _complete_t1_during_t2_warn)
     t1 = threading.Thread(target=_run_t1)
     t1.start()
     assert t1_in_resolver.wait(timeout=3.0)
-
-    orig_warn = hb._maybe_warn_event_loop_sync_dns
-
-    def _complete_t1_during_warn(host, port) -> None:
-        orig_warn(host, port)
-        release_t1.set()
-        assert t1_finished.wait(timeout=3.0)
-
-    monkeypatch.setattr(hb, "_maybe_warn_event_loop_sync_dns", _complete_t1_during_warn)
     try:
         t2_out = hb._resolve_addrinfos_bounded("boundary.example", 443, timeout=5.0)
         t1.join(timeout=3.0)
@@ -736,3 +741,175 @@ def test_stale_warn_last_is_lru_capped_at_256_entries(monkeypatch: pytest.Monkey
         assert ("warn-cap-0.example", 0, socket.SOCK_STREAM) not in hb._DNS_STALE_WARN_LAST
         assert (f"warn-cap-{total_hosts - 1}.example", 0, socket.SOCK_STREAM) in hb._DNS_STALE_WARN_LAST
     hb.invalidate_dns_cache()
+
+
+def test_repeated_stale_timeouts_on_one_blocked_host_cap_workers_and_preserve_healthy_host_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex v4 A2-B2: Repeated stale refreshes on one blocked hostname cap unfinished workers at <=2 and never starve healthy hosts."""
+    hb.invalidate_dns_cache()
+    now = [8_000.0]
+    monkeypatch.setattr(hb, "_DNS_CACHE_TEST_ENABLED", True, raising=False)
+    monkeypatch.setattr(hb, "_dns_clock", lambda: now[0], raising=False)
+
+    blocked_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.0.79", 443))]
+    healthy_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.42", 443))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, p, family=0, type=0, proto=0, flags=0: list(blocked_addr))
+    assert hb._resolve_addrinfos_bounded("blocked.example", 443, timeout=2.0) == blocked_addr
+
+    now[0] += 60.0
+    unblock_gate = threading.Event()
+    stats_lock = threading.Lock()
+    stats = {"blocked_active": 0, "max_blocked_active": 0, "healthy_calls": 0}
+
+    def _selective_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if host == "blocked.example":
+            with stats_lock:
+                stats["blocked_active"] += 1
+                stats["max_blocked_active"] = max(stats["max_blocked_active"], stats["blocked_active"])
+            try:
+                unblock_gate.wait(timeout=5.0)
+                return list(blocked_addr)
+            finally:
+                with stats_lock:
+                    stats["blocked_active"] -= 1
+        with stats_lock:
+            stats["healthy_calls"] += 1
+        return list(healthy_addr)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _selective_getaddrinfo)
+    try:
+        for _ in range(10):
+            now[0] += 0.05
+            assert hb._resolve_addrinfos_bounded("blocked.example", 443, timeout=0.025) == blocked_addr
+
+        assert hb._resolve_addrinfos_bounded("healthy.example", 443, timeout=2.0) == healthy_addr
+        with stats_lock:
+            assert stats["healthy_calls"] == 1
+            assert stats["max_blocked_active"] <= 2
+    finally:
+        unblock_gate.set()
+        _wait_for_dns_pool_idle()
+        hb.invalidate_dns_cache()
+
+
+def test_retired_unsuperseded_flight_definitive_gaierror_evicts_last_good(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex v4 A2-B3: When a short waiter retires a flight for stale fallback and the coalesced long waiter receives definitive gaierror, _DNS_LAST_GOOD is evicted."""
+    hb.invalidate_dns_cache()
+    now = [8_500.0]
+    monkeypatch.setattr(hb, "_DNS_CACHE_TEST_ENABLED", True, raising=False)
+    monkeypatch.setattr(hb, "_dns_clock", lambda: now[0], raising=False)
+
+    good_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.0.79", 443))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, p, family=0, type=0, proto=0, flags=0: list(good_addr))
+    assert hb._resolve_addrinfos_bounded("coalesce-retire.example", 443, timeout=2.0) == good_addr
+
+    now[0] += 31.0
+    in_resolver = threading.Event()
+    emit_gaierror = threading.Event()
+
+    def _delayed_gaierror(host, port, family=0, type=0, proto=0, flags=0):
+        in_resolver.set()
+        emit_gaierror.wait(timeout=5.0)
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _delayed_gaierror)
+
+    long_err: list[BaseException] = []
+
+    def _long_waiter() -> None:
+        try:
+            hb._resolve_addrinfos_bounded("coalesce-retire.example", 443, timeout=3.0)
+        except BaseException as exc:
+            long_err.append(exc)
+
+    t_long = threading.Thread(target=_long_waiter)
+    t_long.start()
+    try:
+        assert in_resolver.wait(timeout=3.0)
+        # Short waiter coalesces onto the flight, times out, retires the flight, and receives stale fallback.
+        assert hb._resolve_addrinfos_bounded("coalesce-retire.example", 443, timeout=0.03) == good_addr
+
+        # Now the unsuperseded flight finishes with authoritative EAI_NONAME.
+        emit_gaierror.set()
+        t_long.join(timeout=3.0)
+        _wait_for_dns_pool_idle()
+
+        assert len(long_err) == 1 and isinstance(long_err[0], socket.gaierror)
+        with hb._DNS_CACHE_LOCK:
+            assert (("coalesce-retire.example", 443), 0, socket.SOCK_STREAM) not in hb._DNS_LAST_GOOD
+
+        # t=35: past 3.0s negative TTL, direct TimeoutError MUST NOT resurrect the deleted t=0 address.
+        now[0] += 4.0
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda h, p, family=0, type=0, proto=0, flags=0: (_ for _ in ()).throw(TimeoutError("timeout")),
+        )
+        with pytest.raises(TimeoutError):
+            hb._resolve_addrinfos_bounded("coalesce-retire.example", 443, timeout=2.0)
+    finally:
+        emit_gaierror.set()
+        t_long.join(timeout=3.0)
+        _wait_for_dns_pool_idle()
+        hb.invalidate_dns_cache()
+
+
+@pytest.mark.parametrize("worker_locks_first", [True, False])
+def test_post_timeout_recheck_preserves_definitive_gaierror_across_both_lock_orders(
+    monkeypatch: pytest.MonkeyPatch,
+    worker_locks_first: bool,
+) -> None:
+    """Codex v4 A2-B4: Definitive socket.gaierror is preserved in _DNS_CACHE across both post-timeout lock acquisition orders (Worker->Waiter and Waiter->Worker)."""
+    hb.invalidate_dns_cache()
+    now = [9_000.0]
+    monkeypatch.setattr(hb, "_DNS_CACHE_TEST_ENABLED", True, raising=False)
+    monkeypatch.setattr(hb, "_dns_clock", lambda: now[0], raising=False)
+
+    in_resolver = threading.Event()
+    raise_gai = threading.Event()
+    calls = {"n": 0}
+
+    def _controlled_gaierror(host, port, family=0, type=0, proto=0, flags=0):
+        calls["n"] += 1
+        in_resolver.set()
+        raise_gai.wait(timeout=5.0)
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _controlled_gaierror)
+
+    if worker_locks_first:
+        orig_handle_timeout = hb._handle_dns_timeout
+
+        def _worker_first_handle_timeout(*args, **kwargs):
+            assert in_resolver.wait(timeout=3.0)
+            raise_gai.set()
+            _wait_for_dns_pool_idle()
+            return orig_handle_timeout(*args, **kwargs)
+
+        monkeypatch.setattr(hb, "_handle_dns_timeout", _worker_first_handle_timeout)
+
+    try:
+        if worker_locks_first:
+            # Order 1 (Worker -> Waiter): Waiter sees fresh gaierror in post-timeout recheck and raises gaierror directly.
+            with pytest.raises(socket.gaierror):
+                hb._resolve_addrinfos_bounded("race-gai.example", 443, timeout=0.03)
+        else:
+            # Order 2 (Waiter -> Worker): Waiter acquires lock first and raises TimeoutError, then Worker publishes gaierror over it.
+            with pytest.raises(TimeoutError):
+                hb._resolve_addrinfos_bounded("race-gai.example", 443, timeout=0.03)
+            assert in_resolver.wait(timeout=3.0)
+            raise_gai.set()
+            _wait_for_dns_pool_idle()
+
+        # In BOTH orders, _DNS_CACHE now holds definitive socket.gaierror (0 extra OS lookups within 3.0s).
+        now[0] += 0.5
+        with pytest.raises(socket.gaierror):
+            hb._resolve_addrinfos_bounded("race-gai.example", 443, timeout=2.0)
+        assert calls["n"] == 1
+    finally:
+        raise_gai.set()
+        _wait_for_dns_pool_idle()
+        hb.invalidate_dns_cache()
