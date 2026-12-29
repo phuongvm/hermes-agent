@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import email.message
+import http.client
+import importlib
+import io
 import json
+import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
 import ssl
 from threading import Thread
+from typing import Any
 import urllib.error
 import urllib.request
+import urllib.response
 
 import pytest
 
+from hermes_cli import urllib_security
 from hermes_cli.urllib_security import (
     NoRedirectHandler,
     SafeCredentialRedirectHandler,
@@ -616,6 +626,11 @@ def test_dials_loopback_accepts_only_localhost_with_at_most_one_trailing_dot_or_
     assert dials_loopback(url) is direct
 
 
+def _live_bootstrap():
+    # test_hermes_bootstrap._fresh_import() replaces sys.modules["hermes_bootstrap"] in multi-file runs.
+    return importlib.import_module("hermes_bootstrap")
+
+
 def _make_tagged_dns_timeout(host: str, message_host: str | None = None) -> TimeoutError:
     err = TimeoutError(f"DNS resolution timed out for {message_host or host}")
     err._hermes_dns_timeout = True  # type: ignore[attr-defined]
@@ -627,12 +642,7 @@ def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Task 3.1(a): Off-loop non-redirected POST with bytes retries once after 0.25s backoff, clears only target host negative DNS timeout cache, passes remaining budget, and redacts [URLLIB_DNS_RETRY]."""
-    import logging
-    import socket
-
-    import hermes_bootstrap as hb
-    from hermes_cli import urllib_security
-
+    hb = _live_bootstrap()
     hb.invalidate_dns_cache()
     dns_now = [500.0]
     monkeypatch.setattr(hb, "_DNS_CACHE_TEST_ENABLED", True, raising=False)
@@ -666,10 +676,6 @@ def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_
     attempts: list[tuple[str, bytes | None, Any]] = []
 
     def _http_response(url: str, code: int = 200, body: bytes = b"", headers: dict[str, str] | None = None):
-        import email.message
-        import io
-        import urllib.response
-
         hdrs = email.message.Message()
         for k, v in (headers or {}).items():
             hdrs[k] = v
@@ -686,8 +692,6 @@ def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_
                 clock[0] += 3.0
                 raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example", "Relay.Example."))
             return _http_response(req.full_url, 200, b'{"delivered":true}')
-
-    from typing import Any
 
     monkeypatch.setattr(
         urllib.request,
@@ -752,10 +756,6 @@ def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_
 
 def test_running_event_loop_performs_zero_dns_timeout_retries(monkeypatch: pytest.MonkeyPatch) -> None:
     """Task 3.1(b): Zero retry and zero backoff sleep when called on a running asyncio event loop."""
-    import asyncio
-
-    from hermes_cli import urllib_security
-
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     calls = {"n": 0}
@@ -800,12 +800,6 @@ def test_redirect_hop_dns_timeout_performs_zero_retries(
     timeout_host: str,
 ) -> None:
     """Task 3.1(c) + A1-V2-NB-1: Zero retry when Attempt 1 saw a 302/307 redirect (cross-host or same-host) before hitting a DNS TimeoutError."""
-    import email.message
-    import io
-    import urllib.response
-
-    from hermes_cli import urllib_security
-
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     calls: list[str] = []
@@ -848,8 +842,6 @@ def test_redirect_hop_dns_timeout_performs_zero_retries(
 
 def test_mismatched_timed_out_host_performs_zero_retries(monkeypatch: pytest.MonkeyPatch) -> None:
     """Task 3.1(c): Zero retry when _hermes_dns_host does not match url_origin(request.full_url)[1]."""
-    from hermes_cli import urllib_security
-
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     calls = {"n": 0}
@@ -878,13 +870,6 @@ def test_non_dns_timeout_errors_perform_zero_retries(
     monkeypatch: pytest.MonkeyPatch, failure_kind: str
 ) -> None:
     """Task 3.1(d): Zero retry on HTTPError, socket.gaierror, TCP TimeoutError('timed out'), and redirect refusal URLError."""
-    import email.message
-    import io
-    import socket
-    import urllib.response
-
-    from hermes_cli import urllib_security
-
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     calls = {"n": 0}
@@ -925,10 +910,6 @@ def test_tight_timeout_budget_and_streaming_body_perform_zero_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Task 3.1(e): Zero retry when remaining numeric timeout budget < 1.25s or request.data is a non-bytes streaming object."""
-    import io
-
-    from hermes_cli import urllib_security
-
     clock = [200.0]
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_clock", lambda: clock[0], raising=False)
@@ -987,8 +968,6 @@ def test_cross_origin_credential_stripping_preserved_across_dns_timeout_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Task 3.1(f): When Attempt 1 hits pre-connect DNS TimeoutError and Attempt 2 receives a cross-origin 302 redirect, all secrets remain stripped on the redirected hop."""
-    from hermes_cli import urllib_security
-
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
 
@@ -1046,12 +1025,6 @@ def test_accepted_post_never_replays_when_response_processor_follow_up_hits_dns_
     followup_via_parent: bool,
 ) -> None:
     """Codex v4 A2-B1: Once transport returns an HTTP response (e.g. 202 Accepted on POST /push), a same-host DNS timeout inside a response processor MUST NOT replay the accepted POST."""
-    import email.message
-    import io
-    import urllib.response
-
-    from hermes_cli import urllib_security
-
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     seen_requests: list[tuple[str, str]] = []
@@ -1103,3 +1076,129 @@ def test_accepted_post_never_replays_when_response_processor_follow_up_hits_dns_
     assert slept == []
     push_posts = [m for m, u in seen_requests if u.endswith("/push")]
     assert push_posts == ["POST"]
+
+
+@pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
+def test_accepted_post_never_replays_when_transport_uses_separate_urlopen(
+    monkeypatch: pytest.MonkeyPatch,
+    opener_fn,
+) -> None:
+    """Codex v6 A2-B1: Installed transport that handles POST 202 Accepted and calls separate urllib.request.urlopen() before returning MUST NOT replay the accepted POST."""
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    seen_requests: list[tuple[str, str]] = []
+
+    class _NestedUrlopenTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            seen_requests.append((req.get_method(), req.full_url))
+            if req.full_url.endswith("/push"):
+                # Simulate accepted POST followed by separate urllib.request.urlopen() status check.
+                status_req = urllib.request.Request("https://relay.example.test/status", method="GET")
+                urllib.request.urlopen(status_req, timeout=req.timeout)
+                resp = urllib.response.addinfourl(
+                    io.BytesIO(b'{"accepted":true}'), email.message.Message(), req.full_url, code=202
+                )
+                resp.msg = "Accepted"
+                return resp
+            raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _NestedUrlopenTransport()),
+    )
+
+    post_req = urllib.request.Request(
+        "https://relay.example.test/push",
+        data=b'{"notification":"once-only"}',
+        headers={"Authorization": "Bearer secret"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.URLError):
+        opener_fn(post_req, timeout=15.0)
+
+    assert slept == []
+    assert [m for m, u in seen_requests if u.endswith("/push")] == ["POST"]
+
+
+def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_real_wire_preconnect_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex v6 A2-B1 + A1-H4: Transmitting bytes over HTTPConnection.send blocks replay, foreign handler attributes never crash retry, and real stdlib HTTPHandler pre-connect DNS timeout retries cleanly."""
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+
+    server = _server()
+    _RecordingHandler.requests = []
+    try:
+        # Part 1: Custom transport transmits POST bytes via HTTPConnection to server, then raises tagged DNS timeout -> 0 retries.
+        class _SendThenFailTransport(urllib.request.BaseHandler):
+            handler_order = 490
+
+            def http_open(self, req):
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5.0)
+                try:
+                    conn.request("POST", "/sink", body=req.data or b"{}", headers={"Content-Length": "2"})
+                    conn.getresponse().read()
+                finally:
+                    conn.close()
+                raise urllib.error.URLError(_make_tagged_dns_timeout("127.0.0.1"))
+
+        monkeypatch.setattr(
+            urllib.request,
+            "_opener",
+            urllib.request.build_opener(_SendThenFailTransport()),
+        )
+        req_sent = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/sink",
+            data=b"{}",
+            method="POST",
+        )
+        with pytest.raises(urllib.error.URLError):
+            open_tls_or_loopback_url(req_sent, timeout=10.0)
+        assert slept == []
+        assert len(_RecordingHandler.requests) == 1
+
+        # Part 2 (A1-H4 + Real HTTPHandler pre-connect DNS timeout E2E):
+        # Foreign handler carries conflicting _requests_started=[] and incompatible reset_for_retry(req) signature.
+        class _ForeignAttrHandler(urllib.request.BaseHandler):
+            _requests_started = ["foreign-list"]
+            _redirect_seen = "foreign-truthy"
+            _response_received = "foreign-truthy"
+
+            def reset_for_retry(self, required_arg):
+                raise AssertionError(f"must not call foreign reset_for_retry({required_arg})")
+
+        hb = _live_bootstrap()
+        hb.invalidate_dns_cache()
+        _RecordingHandler.requests = []
+        dns_calls = {"n": 0}
+
+        def _first_dns_timeout_then_loopback(host, port, family=0, type=0, proto=0, flags=0):
+            dns_calls["n"] += 1
+            if dns_calls["n"] == 1:
+                raise _make_tagged_dns_timeout("localhost")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _first_dns_timeout_then_loopback)
+        monkeypatch.setattr(
+            urllib.request,
+            "_opener",
+            urllib.request.build_opener(urllib.request.HTTPHandler(), _ForeignAttrHandler()),
+        )
+        req_real = urllib.request.Request(
+            f"http://localhost:{server.server_port}/sink",
+            data=b"{}",
+            headers={"Authorization": "Bearer secret"},
+            method="POST",
+        )
+        with open_tls_or_loopback_url(req_real, timeout=10.0) as resp:
+            assert resp.status == 200
+        assert slept == [0.25]
+        assert dns_calls["n"] == 2
+        assert len(_RecordingHandler.requests) == 1
+    finally:
+        server.shutdown()
+        hb.invalidate_dns_cache()

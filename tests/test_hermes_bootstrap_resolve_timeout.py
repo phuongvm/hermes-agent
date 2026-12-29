@@ -913,3 +913,150 @@ def test_post_timeout_recheck_preserves_definitive_gaierror_across_both_lock_ord
         raise_gai.set()
         _wait_for_dns_pool_idle()
         hb.invalidate_dns_cache()
+
+
+@pytest.mark.parametrize("late_outcome", ["gaierror", "positive"])
+def test_retired_flight_completion_ownership_survives_256_unrelated_evictions(
+    monkeypatch: pytest.MonkeyPatch,
+    late_outcome: str,
+) -> None:
+    """Codex v6 A2-B3: Unsuperseded retired flight preserves completion ownership even after >256 unrelated lookups overflow all 256-cap LRUs."""
+    hb.invalidate_dns_cache()
+    now = [10_000.0]
+    monkeypatch.setattr(hb, "_DNS_CACHE_TEST_ENABLED", True, raising=False)
+    monkeypatch.setattr(hb, "_dns_clock", lambda: now[0], raising=False)
+
+    initial_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.0.79", 443))]
+    updated_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.1.79", 443))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, p, family=0, type=0, proto=0, flags=0: list(initial_addr))
+    assert hb._resolve_addrinfos_bounded("pinned-retire.example", 443, timeout=2.0) == initial_addr
+
+    now[0] += 31.0
+    in_resolver = threading.Event()
+    finish_retired = threading.Event()
+
+    def _router_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if host == "pinned-retire.example":
+            in_resolver.set()
+            finish_retired.wait(timeout=5.0)
+            if late_outcome == "gaierror":
+                raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+            return list(updated_addr)
+        if str(host).startswith("unrelated-neg-"):
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return list(initial_addr)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _router_getaddrinfo)
+    try:
+        # Retire the blocked refresh via a short timeout and serve stale initial_addr.
+        assert hb._resolve_addrinfos_bounded("pinned-retire.example", 443, timeout=0.03) == initial_addr
+        assert in_resolver.wait(timeout=3.0)
+
+        # Overflow _DNS_KEY_SEQ (256 cap) with 256 unrelated EAI_NONAME lookups (which do not touch _DNS_LAST_GOOD).
+        for idx in range(hb._DNS_CACHE_MAX_ENTRIES):
+            with pytest.raises(socket.gaierror):
+                hb._resolve_addrinfos_bounded(f"unrelated-neg-{idx}.example", 443, timeout=2.0)
+
+        # Release the original unsuperseded worker.
+        finish_retired.set()
+        _wait_for_dns_pool_idle()
+
+        key = (("pinned-retire.example", 443), 0, socket.SOCK_STREAM)
+        if late_outcome == "gaierror":
+            with hb._DNS_CACHE_LOCK:
+                assert key not in hb._DNS_LAST_GOOD
+            now[0] += 4.0
+            monkeypatch.setattr(
+                socket,
+                "getaddrinfo",
+                lambda h, p, family=0, type=0, proto=0, flags=0: (_ for _ in ()).throw(TimeoutError("timeout")),
+            )
+            with pytest.raises(TimeoutError):
+                hb._resolve_addrinfos_bounded("pinned-retire.example", 443, timeout=2.0)
+        else:
+            # Must hit late-warmed _DNS_CACHE and _DNS_LAST_GOOD directly with zero additional getaddrinfo calls.
+            with hb._DNS_CACHE_LOCK:
+                assert key in hb._DNS_CACHE and hb._DNS_CACHE[key][1] is True
+                assert hb._DNS_LAST_GOOD[key][1] == tuple(updated_addr)
+            monkeypatch.setattr(
+                socket,
+                "getaddrinfo",
+                lambda h, p, family=0, type=0, proto=0, flags=0: (_ for _ in ()).throw(
+                    AssertionError("expected late-warmed positive cache hit")
+                ),
+            )
+            assert hb._resolve_addrinfos_bounded("pinned-retire.example", 443, timeout=2.0) == updated_addr
+    finally:
+        finish_retired.set()
+        _wait_for_dns_pool_idle()
+        hb.invalidate_dns_cache()
+
+
+def test_cold_retry_preserves_usable_late_success_from_first_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex v6 A2-B5: Submitting a cold retry lookup F2 does not discard F1's late success when F2 has published no answer yet."""
+    hb.invalidate_dns_cache()
+    now = [11_000.0]
+    monkeypatch.setattr(hb, "_DNS_CACHE_TEST_ENABLED", True, raising=False)
+    monkeypatch.setattr(hb, "_dns_clock", lambda: now[0], raising=False)
+
+    f1_started = threading.Event()
+    f1_release = threading.Event()
+    f2_started = threading.Event()
+    f2_release = threading.Event()
+    count_lock = threading.Lock()
+    calls = {"n": 0}
+    good_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.0.79", 443))]
+
+    def _f1_late_success_after_f2_starts(host, port, family=0, type=0, proto=0, flags=0):
+        with count_lock:
+            calls["n"] += 1
+            call_no = calls["n"]
+        if call_no == 1:
+            f1_started.set()
+            f1_release.wait(timeout=5.0)
+            return list(good_addr)
+        f2_started.set()
+        f2_release.wait(timeout=5.0)
+        raise TimeoutError("f2 slow retransmit")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _f1_late_success_after_f2_starts)
+    try:
+        # 1. Cold lookup F1 times out.
+        with pytest.raises(TimeoutError):
+            hb._resolve_addrinfos_bounded("cold-retry.example", 443, timeout=0.04)
+        assert f1_started.wait(timeout=3.0)
+
+        # 2. Retry clears negative timeout entry and launches F2.
+        now[0] += 0.25
+        assert hb.clear_dns_timeout_negative_cache("cold-retry.example") == 1
+
+        retry_result: list[list[tuple]] = []
+        retry_err: list[BaseException] = []
+
+        def _run_retry() -> None:
+            try:
+                retry_result.append(hb._resolve_addrinfos_bounded("cold-retry.example", 443, timeout=0.08))
+            except BaseException as exc:
+                retry_err.append(exc)
+
+        t_retry = threading.Thread(target=_run_retry)
+        t_retry.start()
+        assert f2_started.wait(timeout=3.0)
+
+        # 3. F1 completes positively AFTER F2 started (while F2 has produced no answer).
+        f1_release.set()
+        t_retry.join(timeout=3.0)
+
+        assert retry_err == []
+        assert retry_result == [good_addr]
+        key = (("cold-retry.example", 443), 0, socket.SOCK_STREAM)
+        with hb._DNS_CACHE_LOCK:
+            assert key in hb._DNS_CACHE and hb._DNS_CACHE[key][1] is True
+            assert key in hb._DNS_LAST_GOOD and hb._DNS_LAST_GOOD[key][1] == tuple(good_addr)
+    finally:
+        f1_release.set()
+        f2_release.set()
+        _wait_for_dns_pool_idle()
+        hb.invalidate_dns_cache()

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
+import http.client
 import logging
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -27,6 +30,8 @@ _DNS_TIMEOUT_RETRY_MIN_REMAINING_S = 1.0
 _DNS_TIMEOUT_MSG_PREFIX = "DNS resolution timed out for "
 _urllib_clock = time.monotonic
 _urllib_sleep = time.sleep
+_ATTEMPT_PROVENANCE_LOCAL = threading.local()
+_ATTEMPT_HOOK_LOCK = threading.Lock()
 
 
 def url_origin(url: str) -> tuple[str, str, int | None]:
@@ -288,6 +293,79 @@ def open_tls_or_loopback_url(request: urllib.request.Request, *, timeout: float)
     return _open_with(_secure_opener_from_installed_policy(request.full_url, redirect_handler=redirects), request, timeout)
 
 
+class _AttemptProvenanceFrame:
+    """Thread-local per-attempt provenance guard watching nested opens and socket sends."""
+
+    __slots__ = ("bytes_sent", "nested_open_seen", "opener", "root_open_seen")
+
+    def __init__(self, opener: Any) -> None:
+        self.opener = opener
+        self.root_open_seen = False
+        self.nested_open_seen = False
+        self.bytes_sent = False
+
+
+def _ensure_attempt_provenance_hooks() -> None:
+    if getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False) and getattr(
+        http.client.HTTPConnection.send, "_hermes_attempt_hook", False
+    ):
+        return
+    with _ATTEMPT_HOOK_LOCK:
+        if not getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False):
+            orig_open = urllib.request.OpenerDirector.open
+
+            @functools.wraps(orig_open)
+            def _tracked_opener_open(self, *args, **kwargs):
+                stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
+                if stack:
+                    frame = stack[-1]
+                    if self is frame.opener and not frame.root_open_seen:
+                        frame.root_open_seen = True
+                    else:
+                        frame.nested_open_seen = True
+                return orig_open(self, *args, **kwargs)
+
+            _tracked_opener_open._hermes_attempt_hook = True  # type: ignore[attr-defined]
+            urllib.request.OpenerDirector.open = _tracked_opener_open  # type: ignore[method-assign]
+
+        if not getattr(http.client.HTTPConnection.send, "_hermes_attempt_hook", False):
+            orig_send = http.client.HTTPConnection.send
+
+            @functools.wraps(orig_send)
+            def _tracked_http_send(self, data):
+                stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
+                frame = stack[-1] if stack else None
+                if frame is not None and getattr(self, "sock", None) is not None:
+                    frame.bytes_sent = True
+                try:
+                    return orig_send(self, data)
+                finally:
+                    if frame is not None and getattr(self, "sock", None) is not None:
+                        frame.bytes_sent = True
+
+            _tracked_http_send._hermes_attempt_hook = True  # type: ignore[attr-defined]
+            http.client.HTTPConnection.send = _tracked_http_send  # type: ignore[method-assign]
+
+
+def _run_tracked_open_attempt(
+    opener: Any,
+    request: urllib.request.Request,
+    timeout: Any,
+    frame: _AttemptProvenanceFrame,
+):
+    _ensure_attempt_provenance_hooks()
+    stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _ATTEMPT_PROVENANCE_LOCAL.stack = stack
+    stack.append(frame)
+    try:
+        return opener.open(request, timeout=timeout)
+    finally:
+        if stack and stack[-1] is frame:
+            stack.pop()
+
+
 def _on_running_event_loop() -> bool:
     try:
         asyncio.get_running_loop()
@@ -296,24 +374,22 @@ def _on_running_event_loop() -> bool:
     return True
 
 
-def _opener_saw_redirect(opener: Any) -> bool:
-    return any(getattr(handler, "_redirect_seen", False) for handler in getattr(opener, "handlers", ()))
-
-
-def _opener_passed_preconnect_boundary(opener: Any) -> bool:
+def _opener_passed_preconnect_boundary(opener: Any, frame: _AttemptProvenanceFrame) -> bool:
+    if frame.nested_open_seen or frame.bytes_sent:
+        return True
     for handler in getattr(opener, "handlers", ()):
-        if getattr(handler, "_redirect_seen", False) or getattr(handler, "_response_received", False):
+        if isinstance(handler, SafeCredentialRedirectHandler) and handler._redirect_seen:
             return True
-        if getattr(handler, "_requests_started", 0) > 1:
-            return True
+        if isinstance(handler, _AttemptBoundaryTracker):
+            if handler._response_received or handler._requests_started > 1:
+                return True
     return False
 
 
 def _reset_opener_attempt_trackers(opener: Any) -> None:
     for handler in getattr(opener, "handlers", ()):
-        reset_fn = getattr(handler, "reset_for_retry", None)
-        if callable(reset_fn):
-            reset_fn()
+        if isinstance(handler, _AttemptBoundaryTracker):
+            handler.reset_for_retry()
 
 
 def _normalize_dns_host(host: Any) -> str:
@@ -375,8 +451,9 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
     attempt = 0
     current_timeout = timeout
     while True:
+        frame = _AttemptProvenanceFrame(opener)
         try:
-            return opener.open(request, timeout=current_timeout)
+            return _run_tracked_open_attempt(opener, request, current_timeout, frame)
         except urllib.error.HTTPError:
             raise
         except urllib.error.URLError as exc:
@@ -385,7 +462,7 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 or is_bool_timeout
                 or (is_numeric_timeout and not has_numeric_timeout)
                 or _on_running_event_loop()
-                or _opener_passed_preconnect_boundary(opener)
+                or _opener_passed_preconnect_boundary(opener, frame)
                 or not _is_pre_connect_dns_timeout_for_host(exc, expected_host)
                 or not _is_replayable_request(request)
             ):
