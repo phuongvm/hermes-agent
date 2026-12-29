@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +21,12 @@ logger = logging.getLogger(__name__)
 # custom provider headers routinely carry credentials under arbitrary names.
 _CROSS_ORIGIN_SAFE_HEADERS = frozenset({"accept", "user-agent"})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_DNS_TIMEOUT_RETRY_MAX_ATTEMPTS = 1
+_DNS_TIMEOUT_RETRY_BACKOFF_S = 0.25
+_DNS_TIMEOUT_RETRY_MIN_REMAINING_S = 1.0
+_DNS_TIMEOUT_MSG_PREFIX = "DNS resolution timed out for "
+_urllib_clock = time.monotonic
+_urllib_sleep = time.sleep
 
 
 def url_origin(url: str) -> tuple[str, str, int | None]:
@@ -86,8 +94,10 @@ class SafeCredentialRedirectHandler(urllib.request.HTTPRedirectHandler):
     ) -> None:
         self._original_scope = _credential_scope(original_url)
         self._cross_origin_safe_headers = frozenset(str(name).lower() for name in cross_origin_safe_headers)
+        self._redirect_seen = False
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._redirect_seen = True
         # Let urllib enforce status/method semantics first (notably 307/308).
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected is None:
@@ -108,6 +118,7 @@ class _TlsOrLoopbackRedirectHandler(SafeCredentialRedirectHandler):
     the request to."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._redirect_seen = True
         target = urllib.parse.urljoin(req.full_url, newurl)
         try:
             require_tls_or_loopback(target)
@@ -248,12 +259,111 @@ def open_tls_or_loopback_url(request: urllib.request.Request, *, timeout: float)
     return _open_with(_secure_opener_from_installed_policy(request.full_url, redirect_handler=redirects), request, timeout)
 
 
+def _on_running_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _opener_saw_redirect(opener: Any) -> bool:
+    return any(getattr(handler, "_redirect_seen", False) for handler in getattr(opener, "handlers", ()))
+
+
+def _normalize_dns_host(host: Any) -> str:
+    if not isinstance(host, str):
+        return ""
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return cleaned.lower().rstrip(".")
+
+
+def _is_pre_connect_dns_timeout_for_host(exc: urllib.error.URLError, expected_host: str) -> bool:
+    if not expected_host:
+        return False
+    reason = getattr(exc, "reason", None)
+    if not isinstance(reason, TimeoutError):
+        return False
+    tagged_host = getattr(reason, "_hermes_dns_host", None)
+    if tagged_host is not None:
+        timed_out_host = _normalize_dns_host(tagged_host)
+    else:
+        msg = str(reason)
+        if not msg.startswith(_DNS_TIMEOUT_MSG_PREFIX):
+            return False
+        timed_out_host = _normalize_dns_host(msg[len(_DNS_TIMEOUT_MSG_PREFIX):])
+    return bool(timed_out_host) and timed_out_host == expected_host
+
+
+def _is_replayable_request(request: urllib.request.Request) -> bool:
+    data = request.data
+    return data is None or isinstance(data, (bytes, bytearray, memoryview))
+
+
+def _clear_host_dns_timeout_negative_cache(host: str) -> None:
+    try:
+        import hermes_bootstrap
+    except ImportError:
+        return
+    clear_fn = getattr(hermes_bootstrap, "clear_dns_timeout_negative_cache", None)
+    if callable(clear_fn):
+        clear_fn(host)
+
+
 def _open_with(opener, request: urllib.request.Request, timeout: float):
     """Open ``request`` with a cloned opener, carrying its ``addheaders`` on the first hop only."""
     for name, value in getattr(opener, "_hermes_initial_addheaders", ()):
         if not request.has_header(name):
             request.add_header(name, value)
-    return opener.open(request, timeout=timeout)
+
+    is_bool_timeout = isinstance(timeout, bool)
+    is_numeric_timeout = isinstance(timeout, (int, float)) and not is_bool_timeout
+    has_numeric_timeout = is_numeric_timeout and timeout > 0
+    deadline = (_urllib_clock() + float(timeout)) if has_numeric_timeout else None
+    try:
+        expected_host = url_origin(request.full_url)[1]
+    except ValueError:
+        expected_host = ""
+
+    attempt = 0
+    current_timeout = timeout
+    while True:
+        try:
+            return opener.open(request, timeout=current_timeout)
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError as exc:
+            if (
+                attempt >= _DNS_TIMEOUT_RETRY_MAX_ATTEMPTS
+                or is_bool_timeout
+                or (is_numeric_timeout and not has_numeric_timeout)
+                or _on_running_event_loop()
+                or _opener_saw_redirect(opener)
+                or not _is_pre_connect_dns_timeout_for_host(exc, expected_host)
+                or not _is_replayable_request(request)
+            ):
+                raise
+            if deadline is not None:
+                remaining = deadline - _urllib_clock()
+                if remaining < (_DNS_TIMEOUT_RETRY_BACKOFF_S + _DNS_TIMEOUT_RETRY_MIN_REMAINING_S):
+                    raise
+            _urllib_sleep(_DNS_TIMEOUT_RETRY_BACKOFF_S)
+            if deadline is not None:
+                retry_timeout = deadline - _urllib_clock()
+                if retry_timeout < _DNS_TIMEOUT_RETRY_MIN_REMAINING_S:
+                    raise
+            else:
+                retry_timeout = timeout
+            _clear_host_dns_timeout_negative_cache(expected_host)
+            logger.warning(
+                "[URLLIB_DNS_RETRY] host=%s remaining_s=%.2f",
+                expected_host,
+                retry_timeout if has_numeric_timeout else -1.0,
+            )
+            attempt += 1
+            current_timeout = retry_timeout
 
 
 __all__ = [

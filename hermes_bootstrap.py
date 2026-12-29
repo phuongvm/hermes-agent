@@ -42,8 +42,11 @@ _DNS_RESOLVER_TIMEOUT_S = 3.0
 _DNS_RESOLVER_MAX_WORKERS = 8
 _DNS_CACHE_POSITIVE_TTL_S = 30.0
 _DNS_CACHE_NEGATIVE_TTL_S = 3.0
+_DNS_CACHE_STALE_MAX_AGE_S = 1800.0
 _DNS_CACHE_MAX_ENTRIES = 256
 _DNS_SYNC_LOOP_WARN_INTERVAL_S = 60.0
+_DNS_STALE_WARN_INTERVAL_S = 60.0
+_DNS_TIMEOUT_MSG_PREFIX = "DNS resolution timed out for "
 _DNS_CACHE_TEST_ENABLED = False
 _dns_clock = time.monotonic
 _BOOTSTRAP_FILE_NORM = os.path.normcase(os.path.abspath(__file__))
@@ -97,7 +100,11 @@ class _DaemonDnsResolverPool:
 _DNS_RESOLVER_POOL = _DaemonDnsResolverPool(_DNS_RESOLVER_MAX_WORKERS)
 _DNS_CACHE_LOCK = threading.Lock()
 _DNS_CACHE: OrderedDict[tuple[Any, int, int], tuple[float, bool, Any]] = OrderedDict()
+_DNS_LAST_GOOD: OrderedDict[tuple[Any, int, int], tuple[float, tuple]] = OrderedDict()
+_DNS_IN_FLIGHT: dict[tuple[Any, int, int], tuple[int, concurrent.futures.Future[Any]]] = {}
+_DNS_CACHE_GEN: int = 0
 _DNS_WARN_LAST: dict[tuple[str, str], float] = {}
+_DNS_STALE_WARN_LAST: dict[tuple[str, int, int], float] = {}
 
 
 def _dns_cache_enabled() -> bool:
@@ -106,11 +113,48 @@ def _dns_cache_enabled() -> bool:
     return os.environ.get("PYTEST_CURRENT_TEST") is None
 
 
+def _normalize_dns_host(host: Any) -> str:
+    return str(host).strip().lower().rstrip(".")
+
+
+def _tag_dns_timeout_error(err: TimeoutError, host: Any) -> TimeoutError:
+    err._hermes_dns_timeout = True  # type: ignore[attr-defined]
+    err._hermes_dns_host = _normalize_dns_host(host)  # type: ignore[attr-defined]
+    return err
+
+
 def invalidate_dns_cache() -> None:
-    """Clear cached Happy-Eyeballs DNS lookups and sync-DNS warning rate-limit windows."""
+    """Clear cached Happy-Eyeballs DNS lookups, stale fallback, in-flight map, and warning rate-limit windows."""
+    global _DNS_CACHE_GEN
     with _DNS_CACHE_LOCK:
+        _DNS_CACHE_GEN += 1
         _DNS_CACHE.clear()
+        _DNS_LAST_GOOD.clear()
+        _DNS_IN_FLIGHT.clear()
         _DNS_WARN_LAST.clear()
+        _DNS_STALE_WARN_LAST.clear()
+
+
+def clear_dns_timeout_negative_cache(host: Any) -> int:
+    """Remove only negative TimeoutError DNS cache entries for normalized ``host``."""
+    if not isinstance(host, str):
+        return 0
+    norm_host = host.strip().lower().rstrip(".")
+    if not norm_host:
+        return 0
+    removed = 0
+    with _DNS_CACHE_LOCK:
+        for key, (_exp, ok, payload) in list(_DNS_CACHE.items()):
+            if ok:
+                continue
+            key_host = key[0][0] if (isinstance(key, tuple) and key and isinstance(key[0], tuple) and key[0]) else None
+            if not isinstance(key_host, str) or key_host.strip().lower().rstrip(".") != norm_host:
+                continue
+            exc_cls = payload[0] if (isinstance(payload, tuple) and payload) else None
+            if isinstance(exc_cls, type) and issubclass(exc_cls, TimeoutError):
+                _DNS_CACHE.pop(key, None)
+                removed += 1
+    return removed
 
 
 def _dns_cache_put_locked(key: tuple[Any, int, int], expires_at: float, ok: bool, payload: Any) -> None:
@@ -118,6 +162,13 @@ def _dns_cache_put_locked(key: tuple[Any, int, int], expires_at: float, ok: bool
     while len(_DNS_CACHE) >= _DNS_CACHE_MAX_ENTRIES:
         _DNS_CACHE.popitem(last=False)
     _DNS_CACHE[key] = (expires_at, ok, payload)
+
+
+def _dns_last_good_put_locked(key: tuple[Any, int, int], stored_at: float, payload: tuple) -> None:
+    _DNS_LAST_GOOD.pop(key, None)
+    while len(_DNS_LAST_GOOD) >= _DNS_CACHE_MAX_ENTRIES:
+        _DNS_LAST_GOOD.popitem(last=False)
+    _DNS_LAST_GOOD[key] = (stored_at, payload)
 
 
 def _find_dns_caller_frame() -> tuple[str, str]:
@@ -179,7 +230,10 @@ def _resolve_addrinfos_bounded(
                     if ok:
                         return list(payload)
                     exc_cls, exc_args = payload
-                    raise exc_cls(*exc_args)
+                    err = exc_cls(*exc_args)
+                    if isinstance(exc_cls, type) and issubclass(exc_cls, TimeoutError):
+                        _tag_dns_timeout_error(err, host)
+                    raise err
                 _DNS_CACHE.pop(cache_key, None)
 
     _maybe_warn_event_loop_sync_dns(host, port)
@@ -188,26 +242,112 @@ def _resolve_addrinfos_bounded(
         if (timeout is not None and timeout > 0)
         else _DNS_RESOLVER_TIMEOUT_S
     )
-    fut = _DNS_RESOLVER_POOL.submit(lambda: socket.getaddrinfo(host, port, family=family, type=socktype))
+    if not cache_on:
+        lookup_gen = -1
+        fut = _DNS_RESOLVER_POOL.submit(lambda: socket.getaddrinfo(host, port, family=family, type=socktype))
+    else:
+        with _DNS_CACHE_LOCK:
+            lookup_gen = _DNS_CACHE_GEN
+            existing = _DNS_IN_FLIGHT.get(cache_key)
+            if existing is not None:
+                in_flight_gen, existing_fut = existing
+                if in_flight_gen == lookup_gen and not existing_fut.done():
+                    fut = existing_fut
+                else:
+                    _DNS_IN_FLIGHT.pop(cache_key, None)
+                    existing = None
+            if existing is None:
+                submitted_fut: concurrent.futures.Future[Any] | None = None
+
+                def _run_lookup() -> list[tuple]:
+                    res: list[tuple] | None = None
+                    os_err: OSError | None = None
+                    try:
+                        res = socket.getaddrinfo(host, port, family=family, type=socktype)
+                        return res
+                    except OSError as exc:
+                        os_err = exc
+                        raise
+                    finally:
+                        with _DNS_CACHE_LOCK:
+                            if _DNS_CACHE_GEN == lookup_gen and _dns_cache_enabled():
+                                done_now = _dns_clock()
+                                if os_err is not None:
+                                    _dns_cache_put_locked(
+                                        cache_key,
+                                        done_now + _DNS_CACHE_NEGATIVE_TTL_S,
+                                        False,
+                                        (type(os_err), os_err.args),
+                                    )
+                                elif res is not None:
+                                    infos_tuple = tuple(res)
+                                    _dns_cache_put_locked(
+                                        cache_key,
+                                        done_now + _DNS_CACHE_POSITIVE_TTL_S,
+                                        True,
+                                        infos_tuple,
+                                    )
+                                    _dns_last_good_put_locked(cache_key, done_now, infos_tuple)
+                            cur = _DNS_IN_FLIGHT.get(cache_key)
+                            if cur is not None and cur[0] == lookup_gen and cur[1] is submitted_fut:
+                                _DNS_IN_FLIGHT.pop(cache_key, None)
+                        os_err = None
+
+                submitted_fut = _DNS_RESOLVER_POOL.submit(_run_lookup)
+                _DNS_IN_FLIGHT[cache_key] = (lookup_gen, submitted_fut)
+                fut = submitted_fut
+
     try:
         infos = fut.result(timeout=eff_timeout)
     except concurrent.futures.TimeoutError:
-        msg = f"DNS resolution timed out for {host}"
+        msg = f"{_DNS_TIMEOUT_MSG_PREFIX}{host}"
+        stale_to_return: list[tuple] | None = None
+        stale_age_s = 0.0
+        emit_stale_warn = False
         if cache_on:
             with _DNS_CACHE_LOCK:
-                _dns_cache_put_locked(cache_key, _dns_clock() + _DNS_CACHE_NEGATIVE_TTL_S, False, (TimeoutError, (msg,)))
-        raise TimeoutError(msg) from None
-    except OSError as exc:
-        if cache_on:
-            with _DNS_CACHE_LOCK:
-                _dns_cache_put_locked(
-                    cache_key, _dns_clock() + _DNS_CACHE_NEGATIVE_TTL_S, False, (type(exc), exc.args)
+                timeout_now = _dns_clock()
+                if _DNS_CACHE_GEN == lookup_gen:
+                    cached_item = _DNS_CACHE.get(cache_key)
+                    if cached_item is not None:
+                        c_exp, c_ok, c_payload = cached_item
+                        if c_ok and timeout_now < c_exp:
+                            _DNS_CACHE.move_to_end(cache_key)
+                            return list(c_payload)
+                    last_good = _DNS_LAST_GOOD.get(cache_key)
+                    if last_good is not None:
+                        stored_at, stale_infos = last_good
+                        age = timeout_now - stored_at
+                        if 0.0 <= age <= _DNS_CACHE_STALE_MAX_AGE_S:
+                            _DNS_LAST_GOOD.move_to_end(cache_key)
+                            stale_to_return = list(stale_infos)
+                            stale_age_s = age
+                            stale_warn_key = (str(host), int(family), int(socktype))
+                            last_warn = _DNS_STALE_WARN_LAST.get(stale_warn_key)
+                            if last_warn is None or (timeout_now - last_warn) >= _DNS_STALE_WARN_INTERVAL_S:
+                                _DNS_STALE_WARN_LAST[stale_warn_key] = timeout_now
+                                emit_stale_warn = True
+                        elif age > _DNS_CACHE_STALE_MAX_AGE_S:
+                            _DNS_LAST_GOOD.pop(cache_key, None)
+                    if stale_to_return is None:
+                        _dns_cache_put_locked(
+                            cache_key,
+                            timeout_now + _DNS_CACHE_NEGATIVE_TTL_S,
+                            False,
+                            (TimeoutError, (msg,)),
+                        )
+        if stale_to_return is not None:
+            if emit_stale_warn:
+                logging.getLogger("hermes_bootstrap").warning(
+                    "[DNS_STALE_FALLBACK] host=%s port=%s stale_age_s=%.1f timeout_s=%.2f",
+                    host,
+                    port,
+                    stale_age_s,
+                    eff_timeout,
                 )
-        raise
+            return stale_to_return
+        raise _tag_dns_timeout_error(TimeoutError(msg), host) from None
 
-    if cache_on:
-        with _DNS_CACHE_LOCK:
-            _dns_cache_put_locked(cache_key, _dns_clock() + _DNS_CACHE_POSITIVE_TTL_S, True, tuple(infos))
     return list(infos)
 
 

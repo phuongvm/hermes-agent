@@ -614,3 +614,425 @@ def test_loopback_redirect_keeps_remote_https_proxy(monkeypatch):
 def test_dials_loopback_accepts_only_localhost_with_at_most_one_trailing_dot_or_an_exact_literal(url, direct):
     # The resolver sees the name unchanged; only these spellings are dialled on this machine directly.
     assert dials_loopback(url) is direct
+
+
+def _make_tagged_dns_timeout(host: str, message_host: str | None = None) -> TimeoutError:
+    err = TimeoutError(f"DNS resolution timed out for {message_host or host}")
+    err._hermes_dns_timeout = True  # type: ignore[attr-defined]
+    err._hermes_dns_host = host  # type: ignore[attr-defined]
+    return err
+
+
+def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_cache_and_redacts_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Task 3.1(a): Off-loop non-redirected POST with bytes retries once after 0.25s backoff, clears only target host negative DNS timeout cache, passes remaining budget, and redacts [URLLIB_DNS_RETRY]."""
+    import logging
+    import socket
+
+    import hermes_bootstrap as hb
+    from hermes_cli import urllib_security
+
+    hb.invalidate_dns_cache()
+    dns_now = [500.0]
+    monkeypatch.setattr(hb, "_DNS_CACHE_TEST_ENABLED", True, raising=False)
+    monkeypatch.setattr(hb, "_dns_clock", lambda: dns_now[0], raising=False)
+
+    # Seed negative TimeoutError entries for target host and an unrelated host in hermes_bootstrap.
+    with hb._DNS_CACHE_LOCK:
+        hb._dns_cache_put_locked(
+            (("Relay.Example.", 443), 0, socket.SOCK_STREAM),
+            dns_now[0] + 3.0,
+            False,
+            (TimeoutError, ("DNS resolution timed out for Relay.Example.",)),
+        )
+        hb._dns_cache_put_locked(
+            (("other.example", 443), 0, socket.SOCK_STREAM),
+            dns_now[0] + 3.0,
+            False,
+            (TimeoutError, ("DNS resolution timed out for other.example",)),
+        )
+
+    clock = [100.0]
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_clock", lambda: clock[0], raising=False)
+
+    def _fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", _fake_sleep, raising=False)
+
+    attempts: list[tuple[str, bytes | None, Any]] = []
+
+    def _http_response(url: str, code: int = 200, body: bytes = b"", headers: dict[str, str] | None = None):
+        import email.message
+        import io
+        import urllib.response
+
+        hdrs = email.message.Message()
+        for k, v in (headers or {}).items():
+            hdrs[k] = v
+        resp = urllib.response.addinfourl(io.BytesIO(body), hdrs, url, code=code)
+        resp.msg = "OK" if code == 200 else "Redirect"
+        return resp
+
+    class _FlakyDnsTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            attempts.append((req.get_method(), req.data, req.timeout))
+            if len(attempts) == 1:
+                clock[0] += 3.0
+                raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example", "Relay.Example."))
+            return _http_response(req.full_url, 200, b'{"delivered":true}')
+
+    from typing import Any
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _FlakyDnsTransport()),
+    )
+
+    request = urllib.request.Request(
+        "https://Relay.Example.:443/v1/push?token=super-secret-query&device=xyz",
+        data=b'{"title":"ping"}',
+        headers={"Authorization": "Bearer super-secret-bearer", "Content-Type": "application/json"},
+        method="POST",
+    )
+    caplog.clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.urllib_security"):
+            with open_credentialed_url(request, timeout=15.0) as resp:
+                assert resp.read() == b'{"delivered":true}'
+
+        assert slept == [0.25]
+        assert len(attempts) == 2
+        assert attempts[0] == ("POST", b'{"title":"ping"}', 15.0)
+        assert attempts[1][0] == "POST"
+        assert attempts[1][1] == b'{"title":"ping"}'
+        assert attempts[1][2] == pytest.approx(11.75)
+
+        with hb._DNS_CACHE_LOCK:
+            assert (("Relay.Example.", 443), 0, socket.SOCK_STREAM) not in hb._DNS_CACHE
+            assert (("other.example", 443), 0, socket.SOCK_STREAM) in hb._DNS_CACHE
+
+        retry_logs = [r.getMessage() for r in caplog.records if "[URLLIB_DNS_RETRY]" in r.getMessage()]
+        assert len(retry_logs) == 1
+        assert "host=relay.example" in retry_logs[0]
+        assert "remaining_s=11.75" in retry_logs[0]
+        for secret_fragment in ("super-secret-query", "super-secret-bearer", "/v1/push", "token="):
+            assert secret_fragment not in retry_logs[0]
+
+        # Verify max 1 retry cap + socket._GLOBAL_DEFAULT_TIMEOUT sentinel handling on open_tls_or_loopback_url.
+        slept.clear()
+        sentinel_calls = []
+
+        class _AlwaysDnsTimeoutTransport(urllib.request.BaseHandler):
+            handler_order = 490
+
+            def https_open(self, req):
+                sentinel_calls.append(req.timeout)
+                raise urllib.error.URLError(TimeoutError("DNS resolution timed out for relay.example"))
+
+        monkeypatch.setattr(
+            urllib.request,
+            "_opener",
+            urllib.request.build_opener(urllib.request.ProxyHandler({}), _AlwaysDnsTimeoutTransport()),
+        )
+        req_sentinel = urllib.request.Request("https://relay.example/v1/register", method="GET")
+        with pytest.raises(urllib.error.URLError):
+            open_tls_or_loopback_url(req_sentinel, timeout=socket._GLOBAL_DEFAULT_TIMEOUT)  # type: ignore[arg-type]
+        assert len(sentinel_calls) == 2
+        assert slept == [0.25]
+    finally:
+        hb.invalidate_dns_cache()
+
+
+def test_running_event_loop_performs_zero_dns_timeout_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Task 3.1(b): Zero retry and zero backoff sleep when called on a running asyncio event loop."""
+    import asyncio
+
+    from hermes_cli import urllib_security
+
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    calls = {"n": 0}
+
+    class _DnsTimeoutTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            calls["n"] += 1
+            raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example"))
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _DnsTimeoutTransport()),
+    )
+
+    async def _invoke_on_loop() -> None:
+        req = urllib.request.Request("https://relay.example/v1/push", data=b"{}", method="POST")
+        with pytest.raises(urllib.error.URLError):
+            open_credentialed_url(req, timeout=15.0)
+
+    asyncio.run(_invoke_on_loop())
+    assert calls["n"] == 1
+    assert slept == []
+
+
+@pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
+@pytest.mark.parametrize(
+    ("redirect_code", "redirect_target", "timeout_host"),
+    [
+        (302, "https://hop2.example.test/sink", "hop2.example.test"),
+        (302, "https://relay.example.test/step2", "relay.example.test"),
+        (307, "https://relay.example.test/step2", "relay.example.test"),
+    ],
+)
+def test_redirect_hop_dns_timeout_performs_zero_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    opener_fn,
+    redirect_code: int,
+    redirect_target: str,
+    timeout_host: str,
+) -> None:
+    """Task 3.1(c) + A1-V2-NB-1: Zero retry when Attempt 1 saw a 302/307 redirect (cross-host or same-host) before hitting a DNS TimeoutError."""
+    import email.message
+    import io
+    import urllib.response
+
+    from hermes_cli import urllib_security
+
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    calls: list[str] = []
+
+    class _RedirectThenDnsTimeoutTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                hdrs = email.message.Message()
+                hdrs["Location"] = redirect_target
+                resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=redirect_code)
+                resp.msg = "Redirect"
+                return resp
+            raise urllib.error.URLError(_make_tagged_dns_timeout(timeout_host))
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _RedirectThenDnsTimeoutTransport()),
+    )
+    req = urllib.request.Request("https://relay.example.test/step1", method="GET")
+    with pytest.raises(urllib.error.URLError):
+        opener_fn(req, timeout=15.0)
+
+    # Hop 1 redirected (302/307) + hop 2 failed DNS timeout -> _redirect_seen blocks retry (2 hops, 0 retries).
+    assert slept == []
+    assert len(calls) == 2
+
+    # A1-V2-NB-1: _TlsOrLoopbackRedirectHandler sets _redirect_seen=True even when refusing a redirect before super().
+    tls_handler = urllib_security._TlsOrLoopbackRedirectHandler("https://relay.example.test/step1")
+    assert tls_handler._redirect_seen is False
+    with pytest.raises(urllib.error.URLError, match="redirect refused"):
+        tls_handler.redirect_request(
+            req, io.BytesIO(b""), 302, "Found", {}, "http://evil.example.test/cleartext"
+        )
+    assert tls_handler._redirect_seen is True
+
+
+def test_mismatched_timed_out_host_performs_zero_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Task 3.1(c): Zero retry when _hermes_dns_host does not match url_origin(request.full_url)[1]."""
+    from hermes_cli import urllib_security
+
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    calls = {"n": 0}
+
+    class _MismatchedHostDnsTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            calls["n"] += 1
+            raise urllib.error.URLError(_make_tagged_dns_timeout("proxy.other.test", "relay.example.test"))
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _MismatchedHostDnsTransport()),
+    )
+    req = urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST")
+    with pytest.raises(urllib.error.URLError):
+        open_credentialed_url(req, timeout=15.0)
+    assert calls["n"] == 1
+    assert slept == []
+
+
+@pytest.mark.parametrize("failure_kind", ["http_503", "gaierror", "tcp_timeout", "redirect_refusal"])
+def test_non_dns_timeout_errors_perform_zero_retries(
+    monkeypatch: pytest.MonkeyPatch, failure_kind: str
+) -> None:
+    """Task 3.1(d): Zero retry on HTTPError, socket.gaierror, TCP TimeoutError('timed out'), and redirect refusal URLError."""
+    import email.message
+    import io
+    import socket
+    import urllib.response
+
+    from hermes_cli import urllib_security
+
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    calls = {"n": 0}
+
+    class _FailingTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            calls["n"] += 1
+            if failure_kind == "http_503":
+                raise urllib.error.HTTPError(
+                    req.full_url, 503, "Service Unavailable", email.message.Message(), io.BytesIO(b"")
+                )
+            if failure_kind == "gaierror":
+                raise urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "nxdomain"))
+            if failure_kind == "tcp_timeout":
+                raise urllib.error.URLError(TimeoutError("timed out"))
+            hdrs = email.message.Message()
+            hdrs["Location"] = "http://evil.example.test/cleartext"
+            resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=302)
+            resp.msg = "Found"
+            return resp
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _FailingTransport()),
+    )
+    req = urllib.request.Request("https://relay.example.test/v1/push")
+    expected_exc = urllib.error.HTTPError if failure_kind == "http_503" else urllib.error.URLError
+    with pytest.raises(expected_exc):
+        open_tls_or_loopback_url(req, timeout=15.0)
+    assert calls["n"] == 1
+    assert slept == []
+
+
+def test_tight_timeout_budget_and_streaming_body_perform_zero_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3.1(e): Zero retry when remaining numeric timeout budget < 1.25s or request.data is a non-bytes streaming object."""
+    import io
+
+    from hermes_cli import urllib_security
+
+    clock = [200.0]
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_clock", lambda: clock[0], raising=False)
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+
+    calls = {"n": 0, "elapsed": 0.0}
+
+    class _DnsTimeoutTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            calls["n"] += 1
+            clock[0] += calls["elapsed"]
+            raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _DnsTimeoutTransport()),
+    )
+
+    # 1. Remaining budget after Attempt 1 is 4.0 - 2.80 = 1.20s (< 1.25s required).
+    calls["n"] = 0
+    calls["elapsed"] = 2.80
+    req1 = urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST")
+    with pytest.raises(urllib.error.URLError):
+        open_credentialed_url(req1, timeout=4.0)
+    assert calls["n"] == 1
+    assert slept == []
+
+    # 2. Upfront budget 1.0s < 1.25s.
+    calls["n"] = 0
+    calls["elapsed"] = 0.0
+    req2 = urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST")
+    with pytest.raises(urllib.error.URLError):
+        open_credentialed_url(req2, timeout=1.0)
+    assert calls["n"] == 1
+    assert slept == []
+
+    # 3. Non-bytes streaming body (io.BytesIO) with ample timeout=15.0 -> fail closed (0 retries).
+    calls["n"] = 0
+    calls["elapsed"] = 1.0
+    req3 = urllib.request.Request(
+        "https://relay.example.test/v1/push",
+        data=io.BytesIO(b"stream-payload"),
+        headers={"Content-Length": "14"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.URLError):
+        open_credentialed_url(req3, timeout=15.0)
+    assert calls["n"] == 1
+    assert slept == []
+
+
+def test_cross_origin_credential_stripping_preserved_across_dns_timeout_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3.1(f): When Attempt 1 hits pre-connect DNS TimeoutError and Attempt 2 receives a cross-origin 302 redirect, all secrets remain stripped on the redirected hop."""
+    from hermes_cli import urllib_security
+
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+
+    source = _server()
+    sink = _server()
+    _RecordingHandler.requests = []
+    _RecordingHandler.redirect_status = 302
+    _RecordingHandler.redirect_to = f"http://localhost:{sink.server_port}/sink"
+
+    real_http_handler = urllib.request.HTTPHandler()
+    attempts = {"n": 0}
+
+    class _FirstAttemptDnsTimeoutHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise urllib.error.URLError(_make_tagged_dns_timeout("127.0.0.1"))
+            return real_http_handler.http_open(req)
+
+    installed = urllib.request.build_opener(_FirstAttemptDnsTimeoutHTTPHandler())
+    installed.addheaders = [("X-Opener-Secret", "must-not-cross-on-retry")]
+    monkeypatch.setattr(urllib.request, "_opener", installed)
+    try:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{source.server_port}/redirect",
+            headers=_credential_headers(),
+        )
+        with open_credentialed_url(request, timeout=10.0) as response:
+            response.read()
+    finally:
+        source.shutdown()
+        sink.shutdown()
+
+    assert slept == [0.25]
+    assert attempts["n"] == 3  # Attempt 1 (DNS timeout) + Attempt 2 (source 302) + Redirect hop (sink 200)
+    method, headers = _RecordingHandler.requests[-1]
+    assert method == "GET"
+    assert headers["accept"] == "application/json"
+    assert headers["user-agent"] == "hermes-test"
+    for secret_header in (
+        "authorization",
+        "cookie",
+        "cf-access-client-secret",
+        "x-custom-auth",
+        "x-opener-secret",
+    ):
+        assert secret_header not in headers
