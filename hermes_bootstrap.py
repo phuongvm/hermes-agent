@@ -97,14 +97,29 @@ class _DaemonDnsResolverPool:
         return fut
 
 
+class _DnsFlight:
+    """In-flight singleflight DNS lookup handle with retirement and sequence fencing."""
+
+    __slots__ = ("future", "gen", "retired", "seq", "started_at")
+
+    def __init__(self, gen: int, seq: int, started_at: float) -> None:
+        self.gen = gen
+        self.seq = seq
+        self.started_at = started_at
+        self.retired = False
+        self.future: concurrent.futures.Future[Any] | None = None
+
+
 _DNS_RESOLVER_POOL = _DaemonDnsResolverPool(_DNS_RESOLVER_MAX_WORKERS)
 _DNS_CACHE_LOCK = threading.Lock()
 _DNS_CACHE: OrderedDict[tuple[Any, int, int], tuple[float, bool, Any]] = OrderedDict()
 _DNS_LAST_GOOD: OrderedDict[tuple[Any, int, int], tuple[float, tuple]] = OrderedDict()
-_DNS_IN_FLIGHT: dict[tuple[Any, int, int], tuple[int, concurrent.futures.Future[Any]]] = {}
+_DNS_IN_FLIGHT: dict[tuple[Any, int, int], _DnsFlight] = {}
+_DNS_KEY_SEQ: OrderedDict[tuple[Any, int, int], int] = OrderedDict()
 _DNS_CACHE_GEN: int = 0
+_DNS_FLIGHT_SEQ: int = 0
 _DNS_WARN_LAST: dict[tuple[str, str], float] = {}
-_DNS_STALE_WARN_LAST: dict[tuple[str, int, int], float] = {}
+_DNS_STALE_WARN_LAST: OrderedDict[tuple[str, int, int], float] = OrderedDict()
 
 
 def _dns_cache_enabled() -> bool:
@@ -131,6 +146,7 @@ def invalidate_dns_cache() -> None:
         _DNS_CACHE.clear()
         _DNS_LAST_GOOD.clear()
         _DNS_IN_FLIGHT.clear()
+        _DNS_KEY_SEQ.clear()
         _DNS_WARN_LAST.clear()
         _DNS_STALE_WARN_LAST.clear()
 
@@ -171,6 +187,25 @@ def _dns_last_good_put_locked(key: tuple[Any, int, int], stored_at: float, paylo
     _DNS_LAST_GOOD[key] = (stored_at, payload)
 
 
+def _dns_key_seq_put_locked(key: tuple[Any, int, int], seq: int) -> None:
+    _DNS_KEY_SEQ.pop(key, None)
+    while len(_DNS_KEY_SEQ) >= _DNS_CACHE_MAX_ENTRIES:
+        _DNS_KEY_SEQ.popitem(last=False)
+    _DNS_KEY_SEQ[key] = seq
+
+
+def _should_emit_stale_warn_locked(warn_key: tuple[str, int, int], now: float) -> bool:
+    last_warn = _DNS_STALE_WARN_LAST.get(warn_key)
+    if last_warn is not None and (now - last_warn) < _DNS_STALE_WARN_INTERVAL_S:
+        _DNS_STALE_WARN_LAST.move_to_end(warn_key)
+        return False
+    _DNS_STALE_WARN_LAST.pop(warn_key, None)
+    while len(_DNS_STALE_WARN_LAST) >= _DNS_CACHE_MAX_ENTRIES:
+        _DNS_STALE_WARN_LAST.popitem(last=False)
+    _DNS_STALE_WARN_LAST[warn_key] = now
+    return True
+
+
 def _find_dns_caller_frame() -> tuple[str, str]:
     cur: types.FrameType | None = sys._getframe(1)
     fallback = ("<unknown>:0:<unknown>", "<unknown>:<unknown>")
@@ -209,6 +244,188 @@ def _maybe_warn_event_loop_sync_dns(host: Any, port: Any) -> None:
     )
 
 
+def _dns_cache_get_locked(cache_key: tuple[Any, int, int], host: Any, now: float) -> list[tuple] | None:
+    item = _DNS_CACHE.get(cache_key)
+    if item is None:
+        return None
+    exp, ok, payload = item
+    if now >= exp:
+        _DNS_CACHE.pop(cache_key, None)
+        return None
+    _DNS_CACHE.move_to_end(cache_key)
+    if ok:
+        return list(payload)
+    exc_cls, exc_args = payload
+    err = exc_cls(*exc_args)
+    if isinstance(exc_cls, type) and issubclass(exc_cls, TimeoutError):
+        _tag_dns_timeout_error(err, host)
+    raise err
+
+
+def _finish_dns_flight(
+    cache_key: tuple[Any, int, int],
+    flight: _DnsFlight,
+    res: list[tuple] | None,
+    os_err: OSError | None,
+) -> None:
+    with _DNS_CACHE_LOCK:
+        is_active_slot = _DNS_IN_FLIGHT.get(cache_key) is flight
+        if is_active_slot:
+            _DNS_IN_FLIGHT.pop(cache_key, None)
+        if _DNS_CACHE_GEN != flight.gen or not _dns_cache_enabled():
+            return
+        if not (is_active_slot or _DNS_KEY_SEQ.get(cache_key) == flight.seq):
+            return
+        done_now = _dns_clock()
+        if os_err is not None and not flight.retired:
+            _dns_cache_put_locked(
+                cache_key,
+                done_now + _DNS_CACHE_NEGATIVE_TTL_S,
+                False,
+                (type(os_err), os_err.args),
+            )
+            _DNS_LAST_GOOD.pop(cache_key, None)
+        elif res is not None:
+            infos_tuple = tuple(res)
+            _dns_cache_put_locked(cache_key, done_now + _DNS_CACHE_POSITIVE_TTL_S, True, infos_tuple)
+            _dns_last_good_put_locked(cache_key, done_now, infos_tuple)
+
+
+def _acquire_dns_flight_locked(
+    cache_key: tuple[Any, int, int],
+    host: Any,
+    port: Any,
+    family: int,
+    socktype: int,
+    now: float,
+) -> tuple[_DnsFlight, concurrent.futures.Future[Any]]:
+    global _DNS_FLIGHT_SEQ
+    existing = _DNS_IN_FLIGHT.get(cache_key)
+    if existing is not None:
+        if (
+            existing.gen == _DNS_CACHE_GEN
+            and not existing.retired
+            and existing.future is not None
+            and not existing.future.done()
+            and (now - existing.started_at) < _DNS_RESOLVER_TIMEOUT_S
+        ):
+            return existing, existing.future
+        existing.retired = True
+        _DNS_IN_FLIGHT.pop(cache_key, None)
+
+    _DNS_FLIGHT_SEQ += 1
+    flight = _DnsFlight(_DNS_CACHE_GEN, _DNS_FLIGHT_SEQ, now)
+    _dns_key_seq_put_locked(cache_key, flight.seq)
+
+    def _run_lookup() -> list[tuple]:
+        res: list[tuple] | None = None
+        os_err: OSError | None = None
+        try:
+            res = socket.getaddrinfo(host, port, family=family, type=socktype)
+            return res
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            os_err = exc
+            raise
+        finally:
+            _finish_dns_flight(cache_key, flight, res, os_err)
+
+    fut = _DNS_RESOLVER_POOL.submit(_run_lookup)
+    flight.future = fut
+    _DNS_IN_FLIGHT[cache_key] = flight
+    return flight, fut
+
+
+def _consume_stale_fallback_locked(
+    cache_key: tuple[Any, int, int],
+    host: Any,
+    family: int,
+    socktype: int,
+    now: float,
+) -> tuple[list[tuple] | None, float, bool]:
+    last_good = _DNS_LAST_GOOD.get(cache_key)
+    if last_good is None:
+        return (None, 0.0, False)
+    stored_at, stale_infos = last_good
+    age = now - stored_at
+    if 0.0 <= age <= _DNS_CACHE_STALE_MAX_AGE_S:
+        _DNS_LAST_GOOD.move_to_end(cache_key)
+        cached = _DNS_CACHE.get(cache_key)
+        if cached is not None and not cached[1]:
+            exc_cls = cached[2][0] if (isinstance(cached[2], tuple) and cached[2]) else None
+            if isinstance(exc_cls, type) and issubclass(exc_cls, TimeoutError):
+                _DNS_CACHE.pop(cache_key, None)
+        warn_key = (str(host), int(family), int(socktype))
+        return (list(stale_infos), age, _should_emit_stale_warn_locked(warn_key, now))
+    if age > _DNS_CACHE_STALE_MAX_AGE_S:
+        _DNS_LAST_GOOD.pop(cache_key, None)
+    return (None, 0.0, False)
+
+
+def _resolve_timeout_outcome_locked(
+    cache_key: tuple[Any, int, int],
+    host: Any,
+    family: int,
+    socktype: int,
+    msg: str,
+    flight: _DnsFlight,
+) -> tuple[list[tuple] | None, float, bool]:
+    flight.retired = True
+    if _DNS_IN_FLIGHT.get(cache_key) is flight:
+        _DNS_IN_FLIGHT.pop(cache_key, None)
+    if _DNS_CACHE_GEN != flight.gen:
+        return (None, 0.0, False)
+    timeout_now = _dns_clock()
+    cached_item = _DNS_CACHE.get(cache_key)
+    if cached_item is not None and cached_item[1] and timeout_now < cached_item[0]:
+        _DNS_CACHE.move_to_end(cache_key)
+        return (list(cached_item[2]), 0.0, False)
+    stale_infos, stale_age_s, emit_warn = _consume_stale_fallback_locked(
+        cache_key, host, family, socktype, timeout_now
+    )
+    if stale_infos is None and _DNS_KEY_SEQ.get(cache_key) == flight.seq:
+        _dns_cache_put_locked(
+            cache_key,
+            timeout_now + _DNS_CACHE_NEGATIVE_TTL_S,
+            False,
+            (TimeoutError, (msg,)),
+        )
+    return (stale_infos, stale_age_s, emit_warn)
+
+
+def _handle_dns_timeout(
+    cache_key: tuple[Any, int, int],
+    host: Any,
+    port: Any,
+    family: int,
+    socktype: int,
+    eff_timeout: float,
+    cache_on: bool,
+    flight: _DnsFlight | None,
+) -> list[tuple]:
+    msg = f"{_DNS_TIMEOUT_MSG_PREFIX}{host}"
+    recovered: list[tuple] | None = None
+    stale_age_s = 0.0
+    emit_warn = False
+    if cache_on and flight is not None:
+        with _DNS_CACHE_LOCK:
+            recovered, stale_age_s, emit_warn = _resolve_timeout_outcome_locked(
+                cache_key, host, family, socktype, msg, flight
+            )
+    if recovered is not None:
+        if emit_warn:
+            logging.getLogger("hermes_bootstrap").warning(
+                "[DNS_STALE_FALLBACK] host=%s port=%s stale_age_s=%.1f timeout_s=%.2f",
+                host,
+                port,
+                stale_age_s,
+                eff_timeout,
+            )
+        return recovered
+    raise _tag_dns_timeout_error(TimeoutError(msg), host) from None
+
+
 def _resolve_addrinfos_bounded(
     host: Any,
     port: Any,
@@ -219,135 +436,28 @@ def _resolve_addrinfos_bounded(
 ) -> list[tuple]:
     cache_on = _dns_cache_enabled()
     cache_key = ((host, port), int(family), int(socktype))
+    flight: _DnsFlight | None = None
     if cache_on:
-        now = _dns_clock()
         with _DNS_CACHE_LOCK:
-            item = _DNS_CACHE.get(cache_key)
-            if item is not None:
-                exp, ok, payload = item
-                if now < exp:
-                    _DNS_CACHE.move_to_end(cache_key)
-                    if ok:
-                        return list(payload)
-                    exc_cls, exc_args = payload
-                    err = exc_cls(*exc_args)
-                    if isinstance(exc_cls, type) and issubclass(exc_cls, TimeoutError):
-                        _tag_dns_timeout_error(err, host)
-                    raise err
-                _DNS_CACHE.pop(cache_key, None)
+            now = _dns_clock()
+            cached = _dns_cache_get_locked(cache_key, host, now)
+            if cached is not None:
+                return cached
+            flight, fut = _acquire_dns_flight_locked(cache_key, host, port, family, socktype, now)
+        _maybe_warn_event_loop_sync_dns(host, port)
+    else:
+        _maybe_warn_event_loop_sync_dns(host, port)
+        fut = _DNS_RESOLVER_POOL.submit(lambda: socket.getaddrinfo(host, port, family=family, type=socktype))
 
-    _maybe_warn_event_loop_sync_dns(host, port)
     eff_timeout = (
         min(float(timeout), _DNS_RESOLVER_TIMEOUT_S)
         if (timeout is not None and timeout > 0)
         else _DNS_RESOLVER_TIMEOUT_S
     )
-    if not cache_on:
-        lookup_gen = -1
-        fut = _DNS_RESOLVER_POOL.submit(lambda: socket.getaddrinfo(host, port, family=family, type=socktype))
-    else:
-        with _DNS_CACHE_LOCK:
-            lookup_gen = _DNS_CACHE_GEN
-            existing = _DNS_IN_FLIGHT.get(cache_key)
-            if existing is not None:
-                in_flight_gen, existing_fut = existing
-                if in_flight_gen == lookup_gen and not existing_fut.done():
-                    fut = existing_fut
-                else:
-                    _DNS_IN_FLIGHT.pop(cache_key, None)
-                    existing = None
-            if existing is None:
-                submitted_fut: concurrent.futures.Future[Any] | None = None
-
-                def _run_lookup() -> list[tuple]:
-                    res: list[tuple] | None = None
-                    os_err: OSError | None = None
-                    try:
-                        res = socket.getaddrinfo(host, port, family=family, type=socktype)
-                        return res
-                    except OSError as exc:
-                        os_err = exc
-                        raise
-                    finally:
-                        with _DNS_CACHE_LOCK:
-                            if _DNS_CACHE_GEN == lookup_gen and _dns_cache_enabled():
-                                done_now = _dns_clock()
-                                if os_err is not None:
-                                    _dns_cache_put_locked(
-                                        cache_key,
-                                        done_now + _DNS_CACHE_NEGATIVE_TTL_S,
-                                        False,
-                                        (type(os_err), os_err.args),
-                                    )
-                                elif res is not None:
-                                    infos_tuple = tuple(res)
-                                    _dns_cache_put_locked(
-                                        cache_key,
-                                        done_now + _DNS_CACHE_POSITIVE_TTL_S,
-                                        True,
-                                        infos_tuple,
-                                    )
-                                    _dns_last_good_put_locked(cache_key, done_now, infos_tuple)
-                            cur = _DNS_IN_FLIGHT.get(cache_key)
-                            if cur is not None and cur[0] == lookup_gen and cur[1] is submitted_fut:
-                                _DNS_IN_FLIGHT.pop(cache_key, None)
-                        os_err = None
-
-                submitted_fut = _DNS_RESOLVER_POOL.submit(_run_lookup)
-                _DNS_IN_FLIGHT[cache_key] = (lookup_gen, submitted_fut)
-                fut = submitted_fut
-
     try:
         infos = fut.result(timeout=eff_timeout)
-    except concurrent.futures.TimeoutError:
-        msg = f"{_DNS_TIMEOUT_MSG_PREFIX}{host}"
-        stale_to_return: list[tuple] | None = None
-        stale_age_s = 0.0
-        emit_stale_warn = False
-        if cache_on:
-            with _DNS_CACHE_LOCK:
-                timeout_now = _dns_clock()
-                if _DNS_CACHE_GEN == lookup_gen:
-                    cached_item = _DNS_CACHE.get(cache_key)
-                    if cached_item is not None:
-                        c_exp, c_ok, c_payload = cached_item
-                        if c_ok and timeout_now < c_exp:
-                            _DNS_CACHE.move_to_end(cache_key)
-                            return list(c_payload)
-                    last_good = _DNS_LAST_GOOD.get(cache_key)
-                    if last_good is not None:
-                        stored_at, stale_infos = last_good
-                        age = timeout_now - stored_at
-                        if 0.0 <= age <= _DNS_CACHE_STALE_MAX_AGE_S:
-                            _DNS_LAST_GOOD.move_to_end(cache_key)
-                            stale_to_return = list(stale_infos)
-                            stale_age_s = age
-                            stale_warn_key = (str(host), int(family), int(socktype))
-                            last_warn = _DNS_STALE_WARN_LAST.get(stale_warn_key)
-                            if last_warn is None or (timeout_now - last_warn) >= _DNS_STALE_WARN_INTERVAL_S:
-                                _DNS_STALE_WARN_LAST[stale_warn_key] = timeout_now
-                                emit_stale_warn = True
-                        elif age > _DNS_CACHE_STALE_MAX_AGE_S:
-                            _DNS_LAST_GOOD.pop(cache_key, None)
-                    if stale_to_return is None:
-                        _dns_cache_put_locked(
-                            cache_key,
-                            timeout_now + _DNS_CACHE_NEGATIVE_TTL_S,
-                            False,
-                            (TimeoutError, (msg,)),
-                        )
-        if stale_to_return is not None:
-            if emit_stale_warn:
-                logging.getLogger("hermes_bootstrap").warning(
-                    "[DNS_STALE_FALLBACK] host=%s port=%s stale_age_s=%.1f timeout_s=%.2f",
-                    host,
-                    port,
-                    stale_age_s,
-                    eff_timeout,
-                )
-            return stale_to_return
-        raise _tag_dns_timeout_error(TimeoutError(msg), host) from None
-
+    except (concurrent.futures.TimeoutError, TimeoutError):
+        return _handle_dns_timeout(cache_key, host, port, family, socktype, eff_timeout, cache_on, flight)
     return list(infos)
 
 
