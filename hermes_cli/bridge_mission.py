@@ -21,10 +21,12 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 SCHEMA_VERSION = 1
-MACHINE_ORIGIN_MARKERS_VERSION = 1
+MACHINE_ORIGIN_MARKERS_VERSION = 2
 MACHINE_ORIGIN_MARKERS: tuple[str, ...] = (
     "[HERMES <-> ANTIGRAVITY SESSION BRIDGE HANDOFF]",
     "[HERMES <-> HERMES OPERATOR SESSION HANDOFF]",
+    "[HERMES <-> CODEX SESSION HANDOFF]",
+    "[CODEX <-> ANTIGRAVITY SESSION BRIDGE HANDOFF]",
     "[Continuing toward your standing goal",
     "[Continuing toward this kanban task",
     "[The work looks complete, but the task is still open]",

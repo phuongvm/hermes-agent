@@ -75,14 +75,24 @@ def admission_fingerprint(*, canonical_target: str, payload: Any) -> str:
 REPLY_SURFACES = frozenset({"desktop", "cli", "tui"})
 
 
+LEGACY_HANDOFF_SURFACES = frozenset({"antigravity", "hermes"})
+
+
 def retry_input(payload: Any) -> Any:
     """An upgrade between send and retry can change both the owner's client stamp and the
     negotiated reply format. Keep the first admission's values but omit both from its digest.
     HUD and live voice carry distinct user intent and still participate in the comparison."""
-    surface = payload.get("surface_v1") if isinstance(payload, dict) else None
-    if not isinstance(surface, dict) or not surface:
+    if not isinstance(payload, dict):
         return payload
+    out = payload
+    hp = out.get("handoff_provenance_v1")
+    if isinstance(hp, dict) and "sender_surface" in hp and hp.get("sender_surface") in LEGACY_HANDOFF_SURFACES:
+        clean_hp = {k: v for k, v in hp.items() if k != "sender_surface"}
+        out = {k: v for k, v in out.items() if k != "handoff_provenance_v1"} | {"handoff_provenance_v1": clean_hp}
+    surface = out.get("surface_v1")
+    if not isinstance(surface, dict) or not surface:
+        return out
     rest = {key: value for key, value in surface.items() if key != "client"}
     if rest.get("surface") in REPLY_SURFACES:
         del rest["surface"]
-    return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})
+    return {key: value for key, value in out.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})

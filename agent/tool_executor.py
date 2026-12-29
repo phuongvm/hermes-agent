@@ -8,18 +8,9 @@ observe → commit → project pipeline so the tool-result wire shape is produce
 
 from __future__ import annotations
 
-import concurrent.futures
-import contextlib
-import copy
-import importlib
-import json
-from pathlib import Path
-import logging
-import os
-import random
-import threading
-import time
+import concurrent.futures, contextlib, copy, importlib, json, logging, os, random, threading, time
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
@@ -61,14 +52,11 @@ from tools.arg_coercion import coerce_tool_args
 from tools.connectors.dispatch_facts import DispatchFacts, collect_dispatch_facts
 from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforcing
 from tools.context import bound_call_abandoned, bound_tool_progress, hosted_tool_refusal, propagate_context_to_thread
-from gateway.session_operator import codex_peer_readonly_tool_refusal
+from gateway.codex_readonly_guard import codex_peer_readonly_tool_refusal
 from tools.results import (
-    result_environment,
-    maybe_persist_tool_result,
-    enforce_turn_budget,
-    extract_persisted_path,
+    BudgetConfig, DEFAULT_BUDGET, budget_for_context_window, enforce_turn_budget,
+    extract_persisted_path, maybe_persist_tool_result, result_environment,
 )
-from tools.results import BudgetConfig, DEFAULT_BUDGET, budget_for_context_window
 from hermes_cli.observability.shared_metrics_efficiency import note_tool_result, record_tool_batch
 
 
@@ -650,10 +638,7 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
         from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
 
         block_msg, modified_args = _dispatch_pre_tool_call_hooks(
-            ref.name,
-            ref.args,
-            **tool_hook_ids(agent, ref.task_id, ref.call_id),
-            middleware_trace=list(ref.trace),
+            ref.name, ref.args, **tool_hook_ids(agent, ref.task_id, ref.call_id), middleware_trace=list(ref.trace),
         )
         return block_msg, (ref.args if modified_args is None else modified_args)
     except Exception:
@@ -685,9 +670,8 @@ def _dispatch_authorized_once(
     # sequential, concurrent and batched call reaches its executor (inline, memory provider, context
     # engine, registry) only through here.
     block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
-    if block_message is None:
-        if codex_refusal := codex_peer_readonly_tool_refusal(ref.name, ref.args):
-            block_message, block_error_type = codex_refusal, "codex_peer_readonly_refused"
+    if block_message is None and (codex_refusal := codex_peer_readonly_tool_refusal(ref.name, ref.args)):
+        block_message, block_error_type = codex_refusal, "codex_peer_readonly_refused"
     if block_message is None:
         block_message, block_error_type = scope_block, "tool_scope_block"
     _sid = getattr(agent, "session_id", None)

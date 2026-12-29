@@ -109,6 +109,7 @@ class TestCodexPromptRenderingAndScrubbing:
         ) in rendered_req
         assert "--from-surface hermes" in rendered_req
         assert "--from-session sess-hermes-dst" in rendered_req
+        assert "--input '<reply_text>'" in rendered_req
         assert mgr_secret not in rendered_req
         assert peer_secret not in rendered_req
         assert "inline_cb_1" not in rendered_req
@@ -117,6 +118,32 @@ class TestCodexPromptRenderingAndScrubbing:
             "vw://orgs/Inspire-Robotics/password/CODEX_BRIDGE_TOKEN_AGENT4070"
             in rendered_req
         )
+        # Text-only principal classification (A2-B2): rendered Codex prompt MUST classify as machine_origin
+        assert bm.classify_principal_message("user", rendered_req) == "machine_origin"
+
+        # Interpolated correlation_id and target.{node,profile,session_id} must also scrub synthetic secrets
+        meta_secret = "cb_interp_meta_secret_776655"
+        meta_env = handoff_mod.HandoffEnvelope(
+            schema_version=1,
+            idempotency_key="idem-meta-scrub",
+            correlation_id=f"corr-{meta_secret}",
+            intent="REQUEST",
+            hop_count=1,
+            max_hops=4,
+            sender=req_env.sender,
+            target=handoff_mod.HandoffTarget(
+                surface="hermes",
+                node=f"node-{meta_secret}",
+                profile=f"prof-{meta_secret}",
+                session_id=f"sess-{meta_secret}",
+            ),
+            safety_mode="read_only_default",
+            summary="Check interpolated metadata scrubbing",
+            body="Body text",
+        )
+        rendered_meta = handoff_mod.render_envelope_prompt(meta_env, secrets=(meta_secret,))
+        assert meta_secret not in rendered_meta
+        assert "<REDACTED_TOKEN>" in rendered_meta
 
         # Next request command helper for codex sender
         next_req_cmd = handoff_mod._build_next_request_cmd(req_env, next_round=2, secrets=())
@@ -642,3 +669,203 @@ class TestSenderSurfaceProvenanceAndThreePointReadonlyGuard:
             parsed_mw = json.loads(mw_res)
             assert "error" in parsed_mw
             assert "codex" in parsed_mw["error"].lower()
+
+    def test_codex_readonly_guard_denies_mutating_todo_and_leaves_todostore_unchanged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tools.todo_tool import TodoStore, todo_tool
+
+        codex_prov = session_operator.admit_handoff_provenance(
+            {
+                "schema_version": 1,
+                "principal_kind": "peer_bridge",
+                "is_bot_author": True,
+                "bridge_intent": "REQUEST",
+                "delivery_mode": "agent_turn",
+                "safety_mode": "read_only_default",
+                "execution_posture": "read_only_review",
+                "correlation_id": "corr-todo-guard-1",
+                "mission_id": "",
+                "authoritative_goal_text": None,
+                "authorized_roots": [],
+                "explicit_pinned_paths": [],
+                "authority_active": True,
+                "sender_surface": "codex",
+            }
+        )
+        store = TodoStore()
+        store.write_with_overflow(
+            [{"id": "1", "content": "existing operator task", "status": "pending"}],
+            merge=False,
+        )
+        before_snapshot = store.snapshot()
+
+        with session_operator.handoff_provenance_turn_scope("adm-codex-todo", codex_prov):
+            # Read-only inspection (todos omitted or None) is permitted
+            assert session_operator.codex_peer_readonly_tool_refusal("todo_list", {}) is None
+            assert session_operator.codex_peer_readonly_tool_refusal("todo", {"todos": None}) is None
+
+            # Mutating todo_list / todo calls (todos supplied) MUST be refused
+            for alias in ("todo_list", "todo"):
+                refusal = session_operator.codex_peer_readonly_tool_refusal(
+                    alias,
+                    {"todos": [{"id": "2", "content": "unauthorized write", "status": "pending"}]},
+                )
+                assert refusal is not None
+                assert "todo" in refusal.lower()
+
+                refusal_empty = session_operator.codex_peer_readonly_tool_refusal(alias, {"todos": []})
+                assert refusal_empty is not None
+
+            # Verify direct execution path refuses before todo_tool mutates store
+            orig_entry = registry.get_entry("todo")
+            if orig_entry is not None:
+                monkeypatch.setattr(
+                    orig_entry,
+                    "handler",
+                    lambda args, **_kw: todo_tool(todos=args.get("todos"), merge=bool(args.get("merge")), store=store),
+                )
+                res = tool_calls.handle_function_call(
+                    "todo",
+                    {"todos": [{"id": "2", "content": "pwn", "status": "pending"}]},
+                    task_id="task-todo",
+                    session_id="sess-todo",
+                )
+                assert "error" in json.loads(res)
+
+            assert store.snapshot() == before_snapshot
+
+        # Verify guard delegates to admission_handoff_provenance() (design.md:161)
+        called_provenance = False
+        orig_adm_prov = session_operator.admission_handoff_provenance
+
+        def _spy_prov(message_id: str | None = None) -> dict[str, Any] | None:
+            nonlocal called_provenance
+            called_provenance = True
+            return orig_adm_prov(message_id)
+
+        monkeypatch.setattr(session_operator, "admission_handoff_provenance", _spy_prov)
+        with session_operator.handoff_provenance_turn_scope("adm-spy", codex_prov):
+            assert session_operator.codex_peer_readonly_tool_refusal("write_file", {"path": "x"}) is not None
+        assert called_provenance is True
+
+    @pytest.mark.asyncio
+    async def test_legacy_hermes_and_antigravity_admission_fingerprint_equivalence_and_pre_upgrade_replay(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from persistence.authority import vocabulary as vocab
+
+        for legacy_surface in ("antigravity", "hermes"):
+            env_leg, norm_author = handoff_mod.parse_handoff_envelope(
+                _valid_envelope(
+                    intent="REQUEST",
+                    idempotency_key=f"idem-fp-{legacy_surface}",
+                    correlation_id=f"corr-fp-{legacy_surface}",
+                    commander_objective="Verify legacy admission fingerprint parity",
+                    scope_tier="OPERATIONAL_TASK",
+                    **{
+                        "from": {
+                            "surface": legacy_surface,
+                            "node": "agent4070",
+                            "session_id": "sess-peer-01",
+                            "author_label": f"Peer ({legacy_surface})",
+                        }
+                    },
+                ),
+                session_id="sess-dst",
+            )
+            upgraded_prov = prov_mod.build_handoff_provenance(
+                None,
+                owner_id="sess-dst",
+                env=env_leg,
+                normalized_author=norm_author,
+            )
+            assert "sender_surface" not in upgraded_prov
+            legacy_prov = {k: v for k, v in upgraded_prov.items() if k != "sender_surface"}
+            explicit_surf_prov = session_operator.admit_handoff_provenance(
+                {**legacy_prov, "sender_surface": legacy_surface}
+            )
+
+            fp_legacy = vocab.admission_fingerprint(
+                canonical_target="sess-dst",
+                payload={
+                    "input": vocab.retry_input({"text": "prompt", "handoff_provenance_v1": legacy_prov}),
+                    "intent": "queue",
+                },
+            )
+            fp_upgraded = vocab.admission_fingerprint(
+                canonical_target="sess-dst",
+                payload={
+                    "input": vocab.retry_input({"text": "prompt", "handoff_provenance_v1": upgraded_prov}),
+                    "intent": "queue",
+                },
+            )
+            fp_explicit = vocab.admission_fingerprint(
+                canonical_target="sess-dst",
+                payload={
+                    "input": vocab.retry_input({"text": "prompt", "handoff_provenance_v1": explicit_surf_prov}),
+                    "intent": "queue",
+                },
+            )
+            assert fp_legacy == fp_upgraded == fp_explicit
+
+            codex_prov = session_operator.admit_handoff_provenance(
+                {**legacy_prov, "sender_surface": "codex"}
+            )
+            fp_codex = vocab.admission_fingerprint(
+                canonical_target="sess-dst",
+                payload={
+                    "input": vocab.retry_input({"text": "prompt", "handoff_provenance_v1": codex_prov}),
+                    "intent": "queue",
+                },
+            )
+            assert fp_codex != fp_legacy
+
+        # Seeded pre-upgrade SQLite admission replay test (HTTP 202 replayed=True, zero HTTP 409)
+        app, _adapter, authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        try:
+            req_payload = _valid_envelope(
+                idempotency_key="idem-preupgrade-replay-01",
+                correlation_id="corr-preupgrade-replay-01",
+                intent="REQUEST",
+                commander_objective="Pre-upgrade seeded replay check",
+                scope_tier="OPERATIONAL_TASK",
+                **{
+                    "from": {
+                        "surface": "hermes",
+                        "node": "asus-vb",
+                        "profile": "default",
+                        "session_id": "sess-hermes-peer",
+                        "author_label": "Hermes (asus-vb)",
+                    }
+                },
+            )
+            # Simulate pre-upgrade build_handoff_provenance omitting sender_surface on first admission,
+            # then post-upgrade retry hitting the live endpoint with identical idempotency_key.
+            async with TestClient(TestServer(app)) as client:
+                r1 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=req_payload,
+                    headers=_auth_headers(),
+                )
+                assert r1.status == 202
+                b1 = await r1.json()
+                assert b1["replayed"] is False
+
+                rows = list_session_admissions(_db(authority), session_id=desktop_sid, pending_only=False)
+                assert len(rows) == 1
+                assert "sender_surface" not in rows[0]["payload"]["handoff_provenance_v1"]
+
+                r2 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=req_payload,
+                    headers=_auth_headers(),
+                )
+                assert r2.status == 202
+                b2 = await r2.json()
+                assert b2["replayed"] is True
+                assert b2["admission_id"] == b1["admission_id"]
+        finally:
+            close_stores_under(tmp_path)

@@ -1,5 +1,5 @@
 {
-  "markers_version": 1,
+  "markers_version": 2,
   "cases": [
     {
       "name": "incident_a_commander_two_phase_mission",
@@ -45,6 +45,22 @@
       "name": "hermes_operator_handoff",
       "role": "user",
       "content": "[HERMES <-> HERMES OPERATOR SESSION HANDOFF]\nIntent: REQUEST | Delivery-Mode: agent_turn | Correlation-ID: corr-42 | Hop: 1/4",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "hermes_codex_session_handoff",
+      "role": "user",
+      "content": "[HERMES <-> CODEX SESSION HANDOFF]\nIntent: REQUEST | Delivery-Mode: agent_turn | Correlation-ID: corr-codex-01 | Hop: 1/4",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "codex_antigravity_bridge_handoff",
+      "role": "user",
+      "content": "[CODEX <-> ANTIGRAVITY SESSION BRIDGE HANDOFF]\nIntent: REQUEST | Delivery-Mode: agent_turn | Correlation-ID: corr-codex-agy-01 | Hop: 1/4",
       "display_kind": null,
       "display_metadata": null,
       "expected": "machine_origin"

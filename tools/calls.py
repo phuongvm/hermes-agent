@@ -272,6 +272,22 @@ def _apply_request_middleware(
         return function_args, dict(function_args), trace
 
 
+def _guard_codex_readonly(
+    function_name: str,
+    args: dict[str, Any],
+    *,
+    policy_blocks: Optional[list[str]] = None,
+) -> Optional[str]:
+    try:
+        refusal = codex_peer_readonly_tool_refusal(function_name, args)
+    except (RuntimeError, TypeError, ValueError, KeyError, AttributeError) as err:
+        logger.debug("Codex peer read-only guard error: %s", err)
+        refusal = "Codex peer consultation turn is strictly read-only (guard evaluation failed)."
+    if refusal is not None and policy_blocks is not None:
+        policy_blocks.append(refusal)
+    return refusal
+
+
 def _pre_dispatch_guards(function_name: str, function_args: dict[str, Any], skip_pre_tool_call_hook: bool,
                          ids: CallIds, middleware_trace: list[dict[str, Any]],
                          ) -> tuple[dict[str, Any], Optional[tuple[Any, str, Optional[str]]]]:
@@ -283,12 +299,7 @@ def _pre_dispatch_guards(function_name: str, function_args: dict[str, Any], skip
     # A resumed child never re-submits a call that may already have run (agent/subagents/effect_fence.py).
     if receipt := fenced_refusal(ids.session_id, function_name, function_args):
         return function_args, (receipt, "effect_fence", "fenced uncertain side effect")
-    try:
-        codex_refusal = codex_peer_readonly_tool_refusal(function_name, function_args)
-    except Exception as _codex_guard_err:
-        logger.debug("Codex peer read-only guard error: %s", _codex_guard_err)
-        codex_refusal = "Codex peer consultation turn is strictly read-only (guard evaluation failed)."
-    if codex_refusal is not None:
+    if (codex_refusal := _guard_codex_readonly(function_name, function_args)) is not None:
         return function_args, (tool_error(codex_refusal), "codex_peer_readonly_refused", codex_refusal)
     # pre_tool_call fires exactly once per execution: one invoke_hook pass yields
     # both the block message and modified args. skip=True: caller already fired it.
@@ -308,12 +319,7 @@ def _pre_dispatch_guards(function_name: str, function_args: dict[str, Any], skip
             # hook's instruction to the agent.
             block_message = elide(block_message, DEFAULT_RESULT_SIZE_CHARS)
             return function_args, (json.dumps({"error": block_message}, ensure_ascii=False), "plugin_block", block_message)
-        try:
-            post_hook_codex_refusal = codex_peer_readonly_tool_refusal(function_name, function_args)
-        except Exception as _codex_post_err:
-            logger.debug("Codex peer read-only post-hook guard error: %s", _codex_post_err)
-            post_hook_codex_refusal = "Codex peer consultation turn is strictly read-only (guard evaluation failed)."
-        if post_hook_codex_refusal is not None:
+        if (post_hook_codex_refusal := _guard_codex_readonly(function_name, function_args)) is not None:
             return function_args, (tool_error(post_hook_codex_refusal), "codex_peer_readonly_refused", post_hook_codex_refusal)
 
     # ACP/Zed edit approval before any file mutation. The requester is bound
@@ -467,16 +473,8 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
         return None
 
     def _codex_readonly_refusal(args: dict[str, Any]) -> Optional[str]:
-        try:
-            codex_msg = codex_peer_readonly_tool_refusal(function_name, args)
-        except Exception as _codex_dispatch_err:
-            logger.debug("Codex peer read-only dispatch guard error: %s", _codex_dispatch_err)
-            codex_msg = "Codex peer consultation turn is strictly read-only (guard evaluation failed)."
-        if codex_msg is not None:
-            if policy_blocks is not None:
-                policy_blocks.append(codex_msg)
-            return tool_error(codex_msg)
-        return None
+        codex_msg = _guard_codex_readonly(function_name, args, policy_blocks=policy_blocks)
+        return tool_error(codex_msg) if codex_msg is not None else None
 
     def _dispatch(next_args: dict[str, Any]) -> Any:
         if tool_policy_checked:

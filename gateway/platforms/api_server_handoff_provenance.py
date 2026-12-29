@@ -13,8 +13,6 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from gateway.session_operator import codex_peer_readonly_tool_refusal
-
 WORKTREE_WRITE_SAFETY_MODES: frozenset[str] = frozenset({"worktree_write", "worktree_auto_iterate"})
 
 
@@ -154,6 +152,6 @@ def build_handoff_provenance(
         "authority_active": True,
     }
     raw_sender_surface = str(getattr(getattr(env, "sender", None), "surface", "") or "").strip()
-    if raw_sender_surface:
-        prov["sender_surface"] = raw_sender_surface
+    if raw_sender_surface == "codex":
+        prov["sender_surface"] = "codex"
     return prov
