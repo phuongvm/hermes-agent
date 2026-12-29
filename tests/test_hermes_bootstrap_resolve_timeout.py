@@ -995,7 +995,7 @@ def test_retired_flight_completion_ownership_survives_256_unrelated_evictions(
 def test_cold_retry_preserves_usable_late_success_from_first_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Codex v6 A2-B5: Submitting a cold retry lookup F2 does not discard F1's late success when F2 has published no answer yet."""
+    """Codex v6 A2-B5 + v8 A1-H7: Submitting a cold retry lookup F2 does not discard F1's late success when F2 has published no answer yet."""
     hb.invalidate_dns_cache()
     now = [11_000.0]
     monkeypatch.setattr(hb, "_DNS_CACHE_TEST_ENABLED", True, raising=False)
@@ -1003,11 +1003,20 @@ def test_cold_retry_preserves_usable_late_success_from_first_lookup(
 
     f1_started = threading.Event()
     f1_release = threading.Event()
+    f1_published = threading.Event()
     f2_started = threading.Event()
-    f2_release = threading.Event()
     count_lock = threading.Lock()
     calls = {"n": 0}
     good_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.0.79", 443))]
+
+    orig_finish = hb._finish_dns_flight
+
+    def _signaling_finish(cache_key, flight, res, os_err) -> None:
+        orig_finish(cache_key, flight, res, os_err)
+        if res is not None:
+            f1_published.set()
+
+    monkeypatch.setattr(hb, "_finish_dns_flight", _signaling_finish)
 
     def _f1_late_success_after_f2_starts(host, port, family=0, type=0, proto=0, flags=0):
         with count_lock:
@@ -1018,7 +1027,7 @@ def test_cold_retry_preserves_usable_late_success_from_first_lookup(
             f1_release.wait(timeout=5.0)
             return list(good_addr)
         f2_started.set()
-        f2_release.wait(timeout=5.0)
+        assert f1_published.wait(timeout=5.0)
         raise TimeoutError("f2 slow retransmit")
 
     monkeypatch.setattr(socket, "getaddrinfo", _f1_late_success_after_f2_starts)
@@ -1037,7 +1046,7 @@ def test_cold_retry_preserves_usable_late_success_from_first_lookup(
 
         def _run_retry() -> None:
             try:
-                retry_result.append(hb._resolve_addrinfos_bounded("cold-retry.example", 443, timeout=0.08))
+                retry_result.append(hb._resolve_addrinfos_bounded("cold-retry.example", 443, timeout=3.0))
             except BaseException as exc:
                 retry_err.append(exc)
 
@@ -1045,7 +1054,7 @@ def test_cold_retry_preserves_usable_late_success_from_first_lookup(
         t_retry.start()
         assert f2_started.wait(timeout=3.0)
 
-        # 3. F1 completes positively AFTER F2 started (while F2 has produced no answer).
+        # 3. F1 completes positively AFTER F2 started; F2 deterministically waits for f1_published before timing out.
         f1_release.set()
         t_retry.join(timeout=3.0)
 
@@ -1057,6 +1066,6 @@ def test_cold_retry_preserves_usable_late_success_from_first_lookup(
             assert key in hb._DNS_LAST_GOOD and hb._DNS_LAST_GOOD[key][1] == tuple(good_addr)
     finally:
         f1_release.set()
-        f2_release.set()
+        f1_published.set()
         _wait_for_dns_pool_idle()
         hb.invalidate_dns_cache()

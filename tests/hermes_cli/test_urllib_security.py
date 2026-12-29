@@ -1126,7 +1126,9 @@ def test_accepted_post_never_replays_when_transport_uses_separate_urlopen(
 def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_real_wire_preconnect_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Codex v6 A2-B1 + A1-H4: Transmitting bytes over HTTPConnection.send blocks replay, foreign handler attributes never crash retry, and real stdlib HTTPHandler pre-connect DNS timeout retries cleanly."""
+    """Codex v6 A2-B1 + A1-H4 + A1-H6: Transmitting bytes over HTTPConnection.send blocks replay, registered foreign handler attributes never crash retry, and real stdlib HTTPHandler pre-connect DNS timeout retries cleanly."""
+    hb = _live_bootstrap()
+    hb.invalidate_dns_cache()
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
 
@@ -1161,17 +1163,25 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
         assert slept == []
         assert len(_RecordingHandler.requests) == 1
 
-        # Part 2 (A1-H4 + Real HTTPHandler pre-connect DNS timeout E2E):
-        # Foreign handler carries conflicting _requests_started=[] and incompatible reset_for_retry(req) signature.
+        # Part 2 (A1-H4 + A1-H6 + Real HTTPHandler pre-connect DNS timeout E2E):
+        # Foreign handler implements recognized http_request/https_request callbacks so OpenerDirector registers it,
+        # while carrying conflicting _requests_started=[] and incompatible reset_for_retry(req) signature.
+        foreign_callbacks: list[str] = []
+
         class _ForeignAttrHandler(urllib.request.BaseHandler):
             _requests_started = ["foreign-list"]
             _redirect_seen = "foreign-truthy"
             _response_received = "foreign-truthy"
 
+            def http_request(self, req):
+                foreign_callbacks.append(req.full_url)
+                return req
+
+            https_request = http_request
+
             def reset_for_retry(self, required_arg):
                 raise AssertionError(f"must not call foreign reset_for_retry({required_arg})")
 
-        hb = _live_bootstrap()
         hb.invalidate_dns_cache()
         _RecordingHandler.requests = []
         dns_calls = {"n": 0}
@@ -1198,7 +1208,137 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
             assert resp.status == 200
         assert slept == [0.25]
         assert dns_calls["n"] == 2
+        assert len(foreign_callbacks) == 2
         assert len(_RecordingHandler.requests) == 1
     finally:
         server.shutdown()
         hb.invalidate_dns_cache()
+
+
+@pytest.mark.parametrize("parent_opener", [open_credentialed_url, open_tls_or_loopback_url])
+@pytest.mark.parametrize("child_opener", [open_credentialed_url, open_tls_or_loopback_url])
+def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preserving_child_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    parent_opener,
+    child_opener,
+) -> None:
+    """Codex v8 A2-B1: Parent transport delegating POST 202 + follow-up GET through nested Hermes openers MUST NEVER replay the accepted POST (1 POST, 1 wire body, 0 parent retries), while child openers retain independent pre-connect DNS retry eligibility."""
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+
+    wire_bodies: list[bytes] = []
+    post_count = {"n": 0}
+    status_attempts = {"n": 0}
+    status_recovers_on_child_retry = {"enabled": False}
+
+    class _FakeAcceptedSocket:
+        def __init__(self) -> None:
+            self._reply = io.BytesIO(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 17\r\nConnection: close\r\n\r\n"
+                b'{"accepted":true}'
+            )
+
+        def sendall(self, data: bytes) -> None:
+            wire_bodies.append(bytes(data))
+
+        def makefile(self, mode: str = "rb", *_args, **_kwargs):
+            return self._reply
+
+        def close(self) -> None:
+            pass
+
+    class _InMemoryAcceptedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = _FakeAcceptedSocket()  # type: ignore[assignment]
+
+    def _run_case() -> None:
+        wire_bodies.clear()
+        slept.clear()
+        post_count["n"] = 0
+        status_attempts["n"] = 0
+
+        class _InnerLeafTransport(urllib.request.BaseHandler):
+            handler_order = 490
+
+            def https_open(self, req):
+                if req.full_url.endswith("/push-inner"):
+                    post_count["n"] += 1
+                    conn = _InMemoryAcceptedHTTPConnection("relay.example.test", 443, timeout=req.timeout)
+                    try:
+                        conn.request("POST", "/push-inner", body=req.data or b"")
+                        raw = conn.getresponse()
+                        body = raw.read()
+                    finally:
+                        conn.close()
+                    resp = urllib.response.addinfourl(
+                        io.BytesIO(body), email.message.Message(), req.full_url, code=202
+                    )
+                    resp.msg = "Accepted"
+                    return resp
+                status_attempts["n"] += 1
+                if status_recovers_on_child_retry["enabled"] and status_attempts["n"] >= 2:
+                    resp = urllib.response.addinfourl(
+                        io.BytesIO(b'{"status":"ok"}'), email.message.Message(), req.full_url, code=200
+                    )
+                    resp.msg = "OK"
+                    return resp
+                raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
+
+        class _OuterForwardingTransport(urllib.request.BaseHandler):
+            handler_order = 490
+
+            def https_open(self, req):
+                if req.full_url.endswith("/push"):
+                    monkeypatch.setattr(
+                        urllib.request,
+                        "_opener",
+                        urllib.request.build_opener(urllib.request.ProxyHandler({}), _InnerLeafTransport()),
+                    )
+                    inner_post = urllib.request.Request(
+                        "https://relay.example.test/push-inner",
+                        data=req.data,
+                        headers={"Authorization": "Bearer secret"},
+                        method="POST",
+                    )
+                    with child_opener(inner_post, timeout=req.timeout) as post_resp:
+                        post_resp.read()
+                    status_req = urllib.request.Request("https://relay.example.test/status", method="GET")
+                    return child_opener(status_req, timeout=req.timeout)
+                return _InnerLeafTransport().https_open(req)
+
+        monkeypatch.setattr(
+            urllib.request,
+            "_opener",
+            urllib.request.build_opener(urllib.request.ProxyHandler({}), _OuterForwardingTransport()),
+        )
+        parent_req = urllib.request.Request(
+            "https://relay.example.test/push",
+            data=b'{"notification":"nested-once"}',
+            headers={"Authorization": "Bearer secret"},
+            method="POST",
+        )
+        if not status_recovers_on_child_retry["enabled"]:
+            with pytest.raises(urllib.error.URLError):
+                parent_opener(parent_req, timeout=15.0)
+            # Child status lookup retried once on its own (1 backoff), parent performed ZERO retries:
+            assert post_count["n"] == 1
+            joined_wire = b"".join(wire_bodies)
+            assert joined_wire.count(b'{"notification":"nested-once"}') == 1
+            assert status_attempts["n"] == 2
+            assert slept == [0.25]
+        else:
+            with parent_opener(parent_req, timeout=15.0) as ok_resp:
+                assert ok_resp.read() == b'{"status":"ok"}'
+            assert post_count["n"] == 1
+            joined_wire = b"".join(wire_bodies)
+            assert joined_wire.count(b'{"notification":"nested-once"}') == 1
+            assert status_attempts["n"] == 2
+            assert slept == [0.25]
+
+    # Subcase A: Child status lookup fails permanently -> 1 accepted POST, 1 wire body, 0 parent retries.
+    status_recovers_on_child_retry["enabled"] = False
+    _run_case()
+
+    # Subcase B: Child status lookup recovers on child's own pre-connect DNS retry -> succeeds with 1 POST.
+    status_recovers_on_child_retry["enabled"] = True
+    _run_case()

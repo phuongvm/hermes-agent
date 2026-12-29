@@ -305,6 +305,27 @@ class _AttemptProvenanceFrame:
         self.bytes_sent = False
 
 
+def _record_opener_open_on_stack(opener_instance: Any) -> None:
+    stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
+    if not stack:
+        return
+    for ancestor in stack[:-1]:
+        ancestor.nested_open_seen = True
+    frame = stack[-1]
+    if opener_instance is frame.opener and not frame.root_open_seen:
+        frame.root_open_seen = True
+    else:
+        frame.nested_open_seen = True
+
+
+def _mark_stack_bytes_sent() -> None:
+    stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
+    if not stack:
+        return
+    for active_frame in stack:
+        active_frame.bytes_sent = True
+
+
 def _ensure_attempt_provenance_hooks() -> None:
     if getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False) and getattr(
         http.client.HTTPConnection.send, "_hermes_attempt_hook", False
@@ -316,13 +337,7 @@ def _ensure_attempt_provenance_hooks() -> None:
 
             @functools.wraps(orig_open)
             def _tracked_opener_open(self, *args, **kwargs):
-                stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
-                if stack:
-                    frame = stack[-1]
-                    if self is frame.opener and not frame.root_open_seen:
-                        frame.root_open_seen = True
-                    else:
-                        frame.nested_open_seen = True
+                _record_opener_open_on_stack(self)
                 return orig_open(self, *args, **kwargs)
 
             _tracked_opener_open._hermes_attempt_hook = True  # type: ignore[attr-defined]
@@ -333,15 +348,13 @@ def _ensure_attempt_provenance_hooks() -> None:
 
             @functools.wraps(orig_send)
             def _tracked_http_send(self, data):
-                stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
-                frame = stack[-1] if stack else None
-                if frame is not None and getattr(self, "sock", None) is not None:
-                    frame.bytes_sent = True
+                if getattr(self, "sock", None) is not None:
+                    _mark_stack_bytes_sent()
                 try:
                     return orig_send(self, data)
                 finally:
-                    if frame is not None and getattr(self, "sock", None) is not None:
-                        frame.bytes_sent = True
+                    if getattr(self, "sock", None) is not None:
+                        _mark_stack_bytes_sent()
 
             _tracked_http_send._hermes_attempt_hook = True  # type: ignore[attr-defined]
             http.client.HTTPConnection.send = _tracked_http_send  # type: ignore[method-assign]
@@ -358,12 +371,16 @@ def _run_tracked_open_attempt(
     if stack is None:
         stack = []
         _ATTEMPT_PROVENANCE_LOCAL.stack = stack
+    for ancestor in stack:
+        ancestor.nested_open_seen = True
     stack.append(frame)
     try:
         return opener.open(request, timeout=timeout)
     finally:
         if stack and stack[-1] is frame:
             stack.pop()
+        elif frame in stack:
+            stack.remove(frame)
 
 
 def _on_running_event_loop() -> bool:
