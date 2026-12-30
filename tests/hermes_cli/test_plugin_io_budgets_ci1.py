@@ -185,6 +185,207 @@ def lint_plugin_api_ast(source_code: str, *, filename: str = "plugin_api.py") ->
     return violations
 
 
+_URLLIB_SECURITY_SYNC_OPEN_FNS = frozenset(
+    {
+        "open_credentialed_url",
+        "open_tls_or_loopback_url",
+        "open_credentialed_bytes",
+    }
+)
+
+
+def lint_async_event_loop_purity_ast(
+    source_code: str, *, filename: str = "<module>"
+) -> list[str]:
+    """Return CI-1 repo-wide async event-loop purity violations in *source_code*.
+
+    Inspects every ``async def`` (skipping nested ``def``/``async def``/``class`` bodies,
+    which are visited separately with their own lexical import aliases) and flags direct
+    synchronous ``ast.Call`` invocations of ``urllib.request.urlopen``, ``socket.getaddrinfo``
+    / ``_socket.getaddrinfo``, ``httpx.Client``, ``sqlite3.connect`` / ``_sqlite3.connect``,
+    and ``hermes_cli.urllib_security``'s ``open_credentialed_url``,
+    ``open_tls_or_loopback_url``, and ``open_credentialed_bytes``.
+    """
+    tree = ast.parse(source_code, filename=filename)
+    violations: list[str] = []
+
+    base_env: dict[str, set[str]] = {
+        "urllib_pkgs": {"urllib"},
+        "urllib_req_mods": set(),
+        "urlopen_fns": set(),
+        "socket_mods": {"socket", "_socket"},
+        "getaddrinfo_fns": set(),
+        "httpx_mods": {"httpx"},
+        "httpx_client_fns": set(),
+        "sqlite_mods": {"sqlite3", "_sqlite3"},
+        "sqlite_connect_fns": set(),
+        "hermes_cli_pkgs": {"hermes_cli"},
+        "urllib_sec_mods": {"urllib_security"},
+        "urllib_sec_fns": set(_URLLIB_SECURITY_SYNC_OPEN_FNS),
+    }
+
+    def _clone_env(env: dict[str, set[str]]) -> dict[str, set[str]]:
+        return {k: set(v) for k, v in env.items()}
+
+    def _discard_bound(env: dict[str, set[str]], bound: str) -> None:
+        for group in env.values():
+            group.discard(bound)
+
+    def _iter_scope_nodes(stmts: list[ast.stmt]):
+        # Preserve lexical order so imports executed before calls update aliases cleanly.
+        queue = list(reversed(stmts))
+        while queue:
+            current = queue.pop()
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                yield ("nested_def", current)
+                continue
+            yield ("node", current)
+            children = list(ast.iter_child_nodes(current))
+            queue.extend(reversed(children))
+
+    def _apply_import(node: ast.Import | ast.ImportFrom, env: dict[str, set[str]]) -> None:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                raw_name = alias.name
+                if raw_name == "urllib":
+                    bound = alias.asname or "urllib"
+                    _discard_bound(env, bound)
+                    env["urllib_pkgs"].add(bound)
+                elif raw_name == "urllib.request":
+                    if alias.asname:
+                        _discard_bound(env, alias.asname)
+                        env["urllib_req_mods"].add(alias.asname)
+                    else:
+                        env["urllib_pkgs"].add("urllib")
+                elif raw_name in ("socket", "_socket"):
+                    bound = alias.asname or raw_name
+                    _discard_bound(env, bound)
+                    env["socket_mods"].add(bound)
+                elif raw_name == "httpx":
+                    bound = alias.asname or "httpx"
+                    _discard_bound(env, bound)
+                    env["httpx_mods"].add(bound)
+                elif raw_name in ("sqlite3", "_sqlite3"):
+                    bound = alias.asname or raw_name
+                    _discard_bound(env, bound)
+                    env["sqlite_mods"].add(bound)
+                elif raw_name == "hermes_cli":
+                    bound = alias.asname or "hermes_cli"
+                    _discard_bound(env, bound)
+                    env["hermes_cli_pkgs"].add(bound)
+                elif raw_name == "hermes_cli.urllib_security":
+                    if alias.asname:
+                        _discard_bound(env, alias.asname)
+                        env["urllib_sec_mods"].add(alias.asname)
+                    else:
+                        env["hermes_cli_pkgs"].add("hermes_cli")
+                else:
+                    bound = alias.asname or raw_name.split(".", 1)[0]
+                    _discard_bound(env, bound)
+            return
+
+        mod = node.module or ""
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            bound = alias.asname or alias.name
+            _discard_bound(env, bound)
+            if mod == "urllib" and alias.name == "request":
+                env["urllib_req_mods"].add(bound)
+            elif mod == "urllib.request" and alias.name == "urlopen":
+                env["urlopen_fns"].add(bound)
+            elif mod in ("socket", "_socket") and alias.name == "getaddrinfo":
+                env["getaddrinfo_fns"].add(bound)
+            elif mod == "httpx" and alias.name == "Client":
+                env["httpx_client_fns"].add(bound)
+            elif mod in ("sqlite3", "_sqlite3") and alias.name == "connect":
+                env["sqlite_connect_fns"].add(bound)
+            elif (
+                mod == "hermes_cli" or (node.level > 0 and mod in ("", "hermes_cli"))
+            ) and alias.name == "urllib_security":
+                env["urllib_sec_mods"].add(bound)
+            elif (
+                mod in ("hermes_cli.urllib_security", "urllib_security")
+                or mod.endswith(".urllib_security")
+            ) and alias.name in _URLLIB_SECURITY_SYNC_OPEN_FNS:
+                env["urllib_sec_fns"].add(bound)
+
+    def _banned_call_label(call: ast.Call, env: dict[str, set[str]]) -> str | None:
+        fn = call.func
+        if isinstance(fn, ast.Name):
+            name = fn.id
+            if name in env["urlopen_fns"]:
+                return f"urllib.request.{name}()"
+            if name in env["getaddrinfo_fns"]:
+                return f"socket.{name}()"
+            if name in env["httpx_client_fns"]:
+                return f"httpx.{name}()"
+            if name in env["sqlite_connect_fns"]:
+                return f"sqlite3.{name}()"
+            if name in env["urllib_sec_fns"]:
+                return f"{name}()"
+            return None
+
+        if isinstance(fn, ast.Attribute):
+            attr = fn.attr
+            val = fn.value
+            if attr == "urlopen":
+                if isinstance(val, ast.Name) and val.id in env["urllib_req_mods"]:
+                    return f"{val.id}.urlopen()"
+                if (
+                    isinstance(val, ast.Attribute)
+                    and val.attr == "request"
+                    and isinstance(val.value, ast.Name)
+                    and val.value.id in env["urllib_pkgs"]
+                ):
+                    return f"{val.value.id}.request.urlopen()"
+            elif attr == "getaddrinfo" and isinstance(val, ast.Name) and val.id in env["socket_mods"]:
+                return f"{val.id}.getaddrinfo()"
+            elif attr == "Client" and isinstance(val, ast.Name) and val.id in env["httpx_mods"]:
+                return f"{val.id}.Client()"
+            elif attr == "connect" and isinstance(val, ast.Name) and val.id in env["sqlite_mods"]:
+                return f"{val.id}.connect()"
+            elif attr in _URLLIB_SECURITY_SYNC_OPEN_FNS:
+                if isinstance(val, ast.Name) and val.id in env["urllib_sec_mods"]:
+                    return f"{val.id}.{attr}()"
+                if (
+                    isinstance(val, ast.Attribute)
+                    and val.attr == "urllib_security"
+                    and isinstance(val.value, ast.Name)
+                    and val.value.value.id in env["hermes_cli_pkgs"]
+                ):
+                    return f"{val.value.id}.urllib_security.{attr}()"
+        return None
+
+    def _visit_scope(
+        stmts: list[ast.stmt],
+        parent_env: dict[str, set[str]],
+        *,
+        async_fn_name: str | None,
+    ) -> None:
+        env = _clone_env(parent_env)
+        nested_defs: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
+        for kind, current in _iter_scope_nodes(stmts):
+            if kind == "nested_def":
+                nested_defs.append(current)  # type: ignore[arg-type]
+                continue
+            if isinstance(current, (ast.Import, ast.ImportFrom)):
+                _apply_import(current, env)
+            elif async_fn_name is not None and isinstance(current, ast.Call):
+                bad = _banned_call_label(current, env)
+                if bad is not None:
+                    violations.append(
+                        f"{filename}:{current.lineno} async def {async_fn_name}() calls synchronous {bad}"
+                    )
+
+        for nested in nested_defs:
+            next_async_name = nested.name if isinstance(nested, ast.AsyncFunctionDef) else None
+            _visit_scope(nested.body, env, async_fn_name=next_async_name)
+
+    _visit_scope(tree.body, base_env, async_fn_name=None)
+    return violations
+
+
 # ---------------------------------------------------------------------------
 # External plugin worktree resolution with hermetic fixture fallback
 # ---------------------------------------------------------------------------
@@ -1334,3 +1535,132 @@ def test_cold_warm_1500ms_budget_and_hosted_proxy_wait_telemetry(caplog):
     hit_warns = [m for m in caplog.messages if "[PLUGIN_BUDGET_EXCEEDED]" in m]
     assert len(hit_warns) == 1
     assert "outcome_class=slow_cache_hit" in hit_warns[0]
+
+
+def test_ci1_repo_wide_async_def_network_and_sqlite_purity():
+    """Cluster 3 CI-1 Gate: All production async def functions across gateway/, hermes_cli/,
+    tui_gateway/, and plugins/ MUST have 0 direct synchronous urllib/DNS/httpx.Client/sqlite3 calls."""
+    negative_fixtures = {
+        "urlopen_attr": (
+            "import urllib.request\n"
+            "async def bad_urlopen(url: str):\n"
+            "    return urllib.request.urlopen(url, timeout=5)\n",
+            "urlopen",
+        ),
+        "urlopen_alias": (
+            "from urllib.request import urlopen as uopen\n"
+            "async def bad_urlopen_alias(url: str):\n"
+            "    return uopen(url)\n",
+            "uopen",
+        ),
+        "getaddrinfo_attr": (
+            "import socket\n"
+            "async def bad_dns(host: str):\n"
+            "    return socket.getaddrinfo(host, 443)\n",
+            "getaddrinfo",
+        ),
+        "getaddrinfo_c_mod": (
+            "from _socket import getaddrinfo as raw_gai\n"
+            "async def bad_raw_dns(host: str):\n"
+            "    return raw_gai(host, 443)\n",
+            "raw_gai",
+        ),
+        "httpx_client_attr": (
+            "import httpx\n"
+            "async def bad_httpx():\n"
+            "    with httpx.Client(timeout=5.0) as client:\n"
+            "        return client\n",
+            "Client",
+        ),
+        "httpx_client_from": (
+            "from httpx import Client as SyncHttpxClient\n"
+            "async def bad_httpx_from():\n"
+            "    return SyncHttpxClient()\n",
+            "SyncHttpxClient",
+        ),
+        "sqlite3_connect": (
+            "import sqlite3\n"
+            "async def bad_sqlite():\n"
+            "    return sqlite3.connect('state.db')\n",
+            "connect",
+        ),
+        "sqlite3_c_from": (
+            "from _sqlite3 import connect as raw_connect\n"
+            "async def bad_raw_sqlite():\n"
+            "    return raw_connect('state.db')\n",
+            "raw_connect",
+        ),
+        "open_credentialed_url": (
+            "from hermes_cli.urllib_security import open_credentialed_url\n"
+            "async def bad_cred_url(req):\n"
+            "    return open_credentialed_url(req, timeout=5.0)\n",
+            "open_credentialed_url",
+        ),
+        "open_tls_or_loopback_url": (
+            "from hermes_cli import urllib_security as us\n"
+            "async def bad_tls_url(req):\n"
+            "    return us.open_tls_or_loopback_url(req, timeout=5.0)\n",
+            "open_tls_or_loopback_url",
+        ),
+        "open_credentialed_bytes": (
+            "from hermes_cli.urllib_security import open_credentialed_bytes\n"
+            "async def bad_cred_bytes(url: str):\n"
+            "    return open_credentialed_bytes(url, timeout=5.0)\n",
+            "open_credentialed_bytes",
+        ),
+        "nested_async_def": (
+            "import sqlite3\n"
+            "def outer_sync():\n"
+            "    async def inner_async():\n"
+            "        return sqlite3.connect('state.db')\n"
+            "    return inner_async\n",
+            "connect",
+        ),
+    }
+
+    for case_name, (snippet, expected_token) in negative_fixtures.items():
+        found = lint_async_event_loop_purity_ast(snippet, filename=f"neg_{case_name}.py")
+        assert found, f"Expected violation for negative fixture {case_name!r}, got []"
+        assert any(expected_token in item for item in found), (
+            f"Expected {expected_token!r} in violation for {case_name!r}, got {found}"
+        )
+
+    allowed_offloaded = (
+        "import asyncio\n"
+        "import sqlite3\n"
+        "import urllib.request\n"
+        "from hermes_cli.urllib_security import open_credentialed_bytes, open_credentialed_url\n"
+        "from websockets.asyncio.client import connect\n"
+        "from some_other_sdk import Client\n\n"
+        "async def clean_async_handler(url: str, req):\n"
+        "    r1 = await asyncio.to_thread(urllib.request.urlopen, url)\n"
+        "    r2 = await asyncio.to_thread(open_credentialed_bytes, url, timeout=5.0)\n"
+        "    r3 = await asyncio.to_thread(sqlite3.connect, 'state.db')\n"
+        "    def _sync_helper():\n"
+        "        return open_credentialed_url(req, timeout=5.0)\n"
+        "    r4 = await asyncio.to_thread(_sync_helper)\n"
+        "    ws = await connect('wss://relay.example/ws')\n"
+        "    sdk = Client()\n"
+        "    return r1, r2, r3, r4, ws, sdk\n"
+    )
+    assert lint_async_event_loop_purity_ast(allowed_offloaded, filename="clean_offloaded.py") == []
+
+    scanned_files = 0
+    repo_violations: list[str] = []
+    for sub in ("gateway", "hermes_cli", "tui_gateway", "plugins"):
+        sub_root = REPO_ROOT / sub
+        for py_path in sorted(sub_root.rglob("*.py")):
+            if "tests" in py_path.parts or "__pycache__" in py_path.parts:
+                continue
+            scanned_files += 1
+            rel_path = py_path.relative_to(REPO_ROOT).as_posix()
+            source = py_path.read_text(encoding="utf-8-sig")
+            repo_violations.extend(
+                lint_async_event_loop_purity_ast(source, filename=rel_path)
+            )
+
+    assert scanned_files > 100, f"Expected >100 scanned files, got {scanned_files}"
+    assert repo_violations == [], (
+        f"CI-1 repo-wide async event-loop purity violations ({len(repo_violations)}):\n"
+        + "\n".join(repo_violations)
+    )

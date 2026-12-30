@@ -939,10 +939,18 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
 
         monkeypatch.setattr(socket, "getaddrinfo", _first_dns_timeout_then_loopback)
         monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.HTTPHandler(), _ForeignAttrHandler()))
+        req_foreign = urllib.request.Request(f"http://localhost:{server.server_port}/sink", data=b"{}", headers={"Authorization": "Bearer secret"}, method="POST")
+        with pytest.raises(urllib.error.URLError):
+            open_tls_or_loopback_url(req_foreign, timeout=10.0)
+        assert slept == [] and dns_calls["n"] == 1 and len(foreign_callbacks) == 1 and _RecordingHandler.requests == []
+
+        hb.invalidate_dns_cache()
+        _RecordingHandler.requests, dns_calls["n"], slept[:] = [], 0, []
+        monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.HTTPHandler()))
         req_real = urllib.request.Request(f"http://localhost:{server.server_port}/sink", data=b"{}", headers={"Authorization": "Bearer secret"}, method="POST")
         with open_tls_or_loopback_url(req_real, timeout=10.0) as resp:
             assert resp.status == 200
-        assert slept == [0.25] and dns_calls["n"] == 2 and len(foreign_callbacks) == 2 and len(_RecordingHandler.requests) == 1
+        assert slept == [0.25] and dns_calls["n"] == 2 and len(_RecordingHandler.requests) == 1
     finally:
         server.shutdown()
         hb.invalidate_dns_cache()
@@ -1228,40 +1236,51 @@ def test_prewarmed_executor_post_with_separate_status_handler_never_replays_acro
 
 
 def test_request_preprocessor_using_fresh_executor_preserves_preconnect_dns_retry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Codex v14 Hardening: An installed request preprocessor spawning a fresh worker thread for local header computation MUST NOT suppress legitimate pre-connect DNS retry."""
+    """Cluster 4 Fail-Closed Contract: Custom installed BaseHandler request preprocessors succeed normally on direct single-attempt requests and fail closed to zero retries on pre-connect DNS timeout."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    signer_calls = {"n": 0}
 
     class _FreshExecutorHeaderSigner(urllib.request.BaseHandler):
         handler_order = 100
 
         def https_request(self, req):
+            signer_calls["n"] += 1
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
                 req.add_unredirected_header("X-Computed-Sig", ex.submit(lambda: "computed-sig").result(timeout=5.0))
             return req
 
     attempts = {"n": 0}
+    fail_first = {"enabled": False}
     wire_sent: list[bytes] = []
 
-    def _first_dns_timeout_then_ok_https_connect(self) -> None:
+    def _https_connect(self) -> None:
         attempts["n"] += 1
-        if attempts["n"] == 1:
+        if fail_first["enabled"] and attempts["n"] == 1:
             raise _make_tagged_dns_timeout("relay.example.test")
         self.sock = _FakeRawHttpSocket(b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{"ok":true}', wire_sent)
 
-    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _first_dns_timeout_then_ok_https_connect)
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _https_connect)
     monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _FreshExecutorHeaderSigner(), urllib.request.HTTPSHandler()))
 
     for opener_fn in (open_credentialed_url, open_tls_or_loopback_url):
-        attempts["n"], slept[:], wire_sent[:] = 0, [], []
+        fail_first["enabled"] = False
+        attempts["n"], signer_calls["n"], slept[:], wire_sent[:] = 0, 0, [], []
         with opener_fn(urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST"), timeout=15.0) as resp:
-            assert resp.read() == b'{"ok":true}'
-        assert attempts["n"] == 2 and slept == [0.25] and b"X-Computed-Sig: computed-sig" in b"".join(wire_sent)
+            assert resp.status == 200 and resp.read() == b'{"ok":true}'
+        assert attempts["n"] == 1 and signer_calls["n"] == 1 and slept == [] and b"X-Computed-Sig: computed-sig" in b"".join(wire_sent)
+
+        fail_first["enabled"] = True
+        attempts["n"], signer_calls["n"], slept[:], wire_sent[:] = 0, 0, [], []
+        with pytest.raises(urllib.error.URLError) as exc_info:
+            opener_fn(urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST"), timeout=15.0)
+        assert isinstance(exc_info.value.reason, TimeoutError)
+        assert attempts["n"] == 1 and signer_calls["n"] == 1 and slept == [] and wire_sent == []
 
 
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_concurrent_stock_posts_synchronized_before_do_open_both_retry_and_succeed(monkeypatch: pytest.MonkeyPatch, opener_fn) -> None:
-    """Codex v16 A1-B5: Two concurrent stock byte-bearing POST requests synchronized between OpenerDirector.open() and do_open() MUST BOTH retry once and return 202."""
+    """Codex v16 A1-B5: Two concurrent stock byte-bearing POST requests synchronized during pre-connect MUST BOTH retry once and return 202."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
     slept_lock, port_dns_attempts_lock, barrier = Lock(), Lock(), Barrier(2)
@@ -1269,21 +1288,6 @@ def test_concurrent_stock_posts_synchronized_before_do_open_both_retry_and_succe
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: (slept_lock.acquire(), slept.append(s), slept_lock.release()), raising=False)
     port_dns_attempts: dict[int, int] = {18081: 0, 18082: 0}
     port_wire_bodies: dict[int, list[bytes]] = {18081: [], 18082: []}
-    seen_first_preprocess: set[int] = set()
-
-    class _PreDoOpenBarrierPreprocessor(urllib.request.BaseHandler):
-        handler_order = 100
-
-        def http_request(self, req):
-            port = urllib.parse.urlsplit(req.full_url).port or 80
-            should_sync = False
-            with port_dns_attempts_lock:
-                if port not in seen_first_preprocess:
-                    seen_first_preprocess.add(port)
-                    should_sync = True
-            if should_sync:
-                barrier.wait(timeout=5.0)
-            return req
 
     def _timeout_first_dns_per_port(host, port, family=0, type=0, proto=0, flags=0):
         int_port = int(port)
@@ -1291,6 +1295,7 @@ def test_concurrent_stock_posts_synchronized_before_do_open_both_retry_and_succe
             port_dns_attempts[int_port] = port_dns_attempts.get(int_port, 0) + 1
             attempt_no = port_dns_attempts[int_port]
         if attempt_no == 1:
+            barrier.wait(timeout=5.0)
             raise _make_tagged_dns_timeout("localhost")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int_port))]
 
@@ -1300,7 +1305,7 @@ def test_concurrent_stock_posts_synchronized_before_do_open_both_retry_and_succe
 
     monkeypatch.setattr(socket, "getaddrinfo", _timeout_first_dns_per_port)
     monkeypatch.setattr(http.client.HTTPConnection, "connect", _connect_via_bounded_dns_then_in_memory_202)
-    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _PreDoOpenBarrierPreprocessor(), urllib.request.HTTPHandler()))
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPHandler()))
     outcomes: dict[int, tuple[int, bytes]] = {}
     errors: list[BaseException] = []
 
@@ -1664,18 +1669,28 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
 ])
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(monkeypatch: pytest.MonkeyPatch, scheme: str, transform_kind: str, opener_fn) -> None:
-    """Codex v20..v26 A2-B7: Processors mutating req.data, setting request attrs, mutating typed/readonly memoryviews, or aliasing Request/vars(Request) MUST match direct-success wire output."""
+    """Cluster 4 Fail-Closed Contract: Custom installed BaseHandler preprocessors mutating req.data or custom Request attributes succeed on direct single-attempt requests with zero double-encoding, and fail closed to zero retries on pre-connect DNS timeout."""
     hb, slept, raw_json = _live_bootstrap(), [], b'{"ok":true}'
     hb.invalidate_dns_cache()
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     host = "localhost" if scheme == "http" else "relay.example.test"
     init_fn, apply_fn, check_body_fn = _configure_transform_case(raw_json)[transform_kind]
-    _EncodePreprocessor = type("_EncodePreprocessor", (urllib.request.BaseHandler,), {"handler_order": 100, "http_request": lambda self, req: (apply_fn(req), req)[1], "https_request": lambda self, req: (apply_fn(req), req)[1]})
+    proc_calls = {"n": 0}
+    _EncodePreprocessor = type(
+        "_EncodePreprocessor",
+        (urllib.request.BaseHandler,),
+        {
+            "handler_order": 100,
+            "http_request": lambda self, req: (proc_calls.__setitem__("n", proc_calls["n"] + 1), apply_fn(req), req)[2],
+            "https_request": lambda self, req: (proc_calls.__setitem__("n", proc_calls["n"] + 1), apply_fn(req), req)[2],
+        },
+    )
     monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _EncodePreprocessor(), urllib.request.HTTPHandler(), urllib.request.HTTPSHandler()))
 
-    def _execute(*, fail_first_dns: bool) -> bytes:
+    def _execute(*, fail_first_dns: bool) -> bytes | None:
         hb.invalidate_dns_cache()
         slept.clear()
+        proc_calls["n"] = 0
         wire_chunks, dns_attempts = [], {"n": 0}
 
         def _fake_dns(h, port, family=0, type=0, proto=0, flags=0):
@@ -1693,14 +1708,21 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(mo
         monkeypatch.setattr(http.client.HTTPSConnection, "connect", _fake_connect)
         req = urllib.request.Request(f"{scheme}://{host}/v1/push", headers={"Content-Type": "application/octet-stream"}, method="POST")
         init_fn(req)
-        with opener_fn(req, timeout=15.0) as resp:
-            assert resp.status == 202 and resp.read() == b'{"accepted":true}'
-        assert dns_attempts["n"] == (2 if fail_first_dns else 1) and slept == ([0.25] if fail_first_dns else [])
-        return b"".join(wire_chunks)
+        if not fail_first_dns:
+            with opener_fn(req, timeout=15.0) as resp:
+                assert resp.status == 202 and resp.read() == b'{"accepted":true}'
+            assert dns_attempts["n"] == 1 and proc_calls["n"] == 1 and slept == []
+            return b"".join(wire_chunks)
+        with pytest.raises(urllib.error.URLError) as exc_info:
+            opener_fn(req, timeout=15.0)
+        assert isinstance(exc_info.value.reason, TimeoutError)
+        assert dns_attempts["n"] == 1 and proc_calls["n"] == 1 and slept == [] and wire_chunks == []
+        return None
 
     try:
-        control_wire, retried_wire = _execute(fail_first_dns=False), _execute(fail_first_dns=True)
-        assert retried_wire == control_wire and check_body_fn(retried_wire.split(b"\r\n\r\n", 1)[1])
+        control_wire = _execute(fail_first_dns=False)
+        assert control_wire is not None and check_body_fn(control_wire.split(b"\r\n\r\n", 1)[1])
+        assert _execute(fail_first_dns=True) is None
     finally:
         hb.invalidate_dns_cache()
 
@@ -1890,13 +1912,18 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
     try:
         if case_kind == "prebound_builtin_dict_get_lookup":
             monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()))
-            assert urllib_security._capture_request_attempt_snapshot(_make_req(meta={}), opener=urllib.request.build_opener(SafeCredentialRedirectHandler("https://relay.example.test/v1/push"))).can_restore is True
+            stock_probe = urllib.request.Request("https://relay.example.test/v1/push", data=b"init", method="POST")
+            stock_opener = urllib_security._secure_opener_from_installed_policy(stock_probe.full_url)
+            assert urllib_security._resolve_retry_preconnect_context(stock_opener, stock_probe, 15.0) is not None
+            assert urllib_security._resolve_retry_preconnect_context(stock_opener, _make_req(meta={}), 15.0) is None
             redir = SafeCredentialRedirectHandler("https://relay.example.test/v1/push")
             redir.shared = {}  # type: ignore[attr-defined]
-            assert urllib_security._capture_request_attempt_snapshot(_make_req(meta=redir.shared), opener=urllib.request.build_opener(redir)).can_restore is False
+            tainted_opener = urllib_security._secure_opener_from_installed_policy(stock_probe.full_url, redirect_handler=redir)
+            assert urllib_security._resolve_retry_preconnect_context(tainted_opener, stock_probe, 15.0) is None
         probe_req, _ = _install_case()
         if case_kind not in attempt1_only_cases:
-            assert urllib_security._capture_request_attempt_snapshot(probe_req).can_restore is False
+            probe_opener = urllib_security._secure_opener_from_installed_policy("https://relay.example.test/v1/push")
+            assert urllib_security._resolve_retry_preconnect_context(probe_opener, probe_req, 15.0) is None
         assert case_kind != "counting_metaclass_hash_box" or _CountingHashMeta.hashes == 0
         ok_wire: list[bytes] = []
         monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED, ok_wire)))
@@ -1997,3 +2024,107 @@ def test_proxy_callback_metaclasses_and_processor_subrequests_stay_passive(monke
     with pytest.raises(urllib.error.URLError) as exc_info:
         opener_fn(urllib.request.Request("https://relay.example.test/v1/push", data=b"abc", method="POST"), timeout=15.0)
     assert exc_info.value.reason is dns_exc and connect_calls["n"] == 1 and slept == []
+
+
+def test_open_credentialed_bytes_retries_preconnect_dns_strips_cross_origin_and_rejects_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cluster 4: open_credentialed_bytes() retries once on pre-connect DNS timeout with fresh stock Request,
+    strips cross-origin credentials on redirect, and rejects streaming/non-bytes payloads with TypeError."""
+    assert "open_credentialed_bytes" in urllib_security.__all__
+    open_credentialed_bytes = urllib_security.open_credentialed_bytes
+
+    for bad_body in (io.BytesIO(b"stream"), (chunk for chunk in (b"a", b"b")), "not-bytes", 123):
+        with pytest.raises(TypeError):
+            open_credentialed_bytes("https://relay.example.test/v1/push", data=bad_body, timeout=5.0)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        open_credentialed_bytes(12345, timeout=5.0)  # type: ignore[arg-type]
+
+    hb = _live_bootstrap()
+    hb.invalidate_dns_cache()
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    connect_calls = {"n": 0}
+    wire_sent: list[bytes] = []
+
+    def _flaky_https_connect(self) -> None:
+        connect_calls["n"] += 1
+        if connect_calls["n"] == 1:
+            raise _make_tagged_dns_timeout("relay.example.test")
+        self.sock = _FakeRawHttpSocket(
+            b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{"ok":true}',
+            wire_sent,
+        )
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _flaky_https_connect)
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
+    )
+    mutable_buf = bytearray(b'{"hello":"world"}')
+    try:
+        with open_credentialed_bytes(
+            "https://relay.example.test/v1/push",
+            data=memoryview(mutable_buf),
+            headers=[("Authorization", "Bearer relay-token"), ("Content-Type", "application/json")],
+            method="POST",
+            timeout=15.0,
+        ) as resp:
+            assert resp.read() == b'{"ok":true}'
+    finally:
+        hb.invalidate_dns_cache()
+
+    assert connect_calls["n"] == 2 and slept == [0.25]
+    raw_wire = b"".join(wire_sent)
+    assert raw_wire.count(b'{"hello":"world"}') == 1
+    assert b"Authorization: Bearer relay-token" in raw_wire
+
+    # Cross-origin redirect must strip arbitrary credentials just like open_credentialed_url.
+    source = _server()
+    sink = _server()
+    _RecordingHandler.requests = []
+    _RecordingHandler.redirect_status = 302
+    _RecordingHandler.redirect_to = f"http://localhost:{sink.server_port}/sink"
+    monkeypatch.setattr(urllib.request, "_opener", None)
+    try:
+        with open_credentialed_bytes(
+            f"http://127.0.0.1:{source.server_port}/redirect",
+            headers=_credential_headers(),
+            timeout=3.0,
+        ) as response:
+            response.read()
+    finally:
+        source.shutdown()
+        sink.shutdown()
+
+    method, redirected_headers = _RecordingHandler.requests[-1]
+    assert method == "GET"
+    assert redirected_headers["accept"] == "application/json"
+    assert redirected_headers["user-agent"] == "hermes-test"
+    for secret_name in ("authorization", "cookie", "cf-access-client-secret", "x-custom-auth"):
+        assert secret_name not in redirected_headers
+
+
+def test_urllib_security_structural_no_gc_and_under_750_lines() -> None:
+    """Cluster 4 Structural Guard: hermes_cli/urllib_security.py MUST NOT import gc and MUST remain < 750 lines."""
+    import ast
+    from pathlib import Path
+
+    target = Path(urllib_security.__file__).resolve()
+    source = target.read_text(encoding="utf-8")
+    lines = source.splitlines()
+    assert len(lines) < 750, f"Expected urllib_security.py < 750 lines, got {len(lines)}"
+
+    tree = ast.parse(source, filename=str(target))
+    gc_imports: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "gc" or alias.name.startswith("gc."):
+                    gc_imports.append(f"line {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "gc" or (node.module and node.module.startswith("gc.")):
+                gc_imports.append(f"line {node.lineno}: from {node.module} import ...")
+    assert gc_imports == [], f"Forbidden gc import(s) in urllib_security.py: {gc_imports}"
