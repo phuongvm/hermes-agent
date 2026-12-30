@@ -384,6 +384,7 @@ class _StockPreconnectState:
     connected: bool = False
     bytes_sent: bool = False
     foreign_request_seen: bool = False
+    wire_request_replayable: bool = False
     preconnect_reason: BaseException | None = None
 
 
@@ -400,6 +401,8 @@ def _find_winning_stock_transport_handler(opener: Any, scheme: str) -> Any | Non
     handle_open_map = getattr(opener, "handle_open", None)
     if not isinstance(handle_open_map, dict):
         return None
+    if handle_open_map.get("default"):
+        return None
     for handler in handle_open_map.get(scheme, ()):
         if getattr(handler, "_hermes_stock_proxy", False):
             continue
@@ -410,31 +413,34 @@ def _find_winning_stock_transport_handler(opener: Any, scheme: str) -> Any | Non
 
 
 def _make_tracked_connection_class(http_class: type, state: _StockPreconnectState) -> type:
-    class _TrackedConnection(http_class):  # type: ignore[valid-type,misc]
-        def connect(self):
-            state.connect_entered += 1
-            try:
-                result = super().connect()
-            except BaseException as connect_exc:
-                if (
-                    state.connect_entered == 1
-                    and not state.connected
-                    and not state.bytes_sent
-                    and getattr(self, "sock", None) is None
-                ):
-                    state.preconnect_reason = connect_exc
-                raise
-            state.connected = True
-            return result
+    def _tracked_preconnect_connect(self):
+        state.connect_entered += 1
+        try:
+            result = super(_TrackedConnection, self).connect()
+        except BaseException as connect_exc:
+            if (
+                state.connect_entered == 1
+                and not state.connected
+                and not state.bytes_sent
+                and getattr(self, "sock", None) is None
+            ):
+                state.preconnect_reason = connect_exc
+            raise
+        state.connected = True
+        return result
 
-        def send(self, data):
+    def _tracked_preconnect_send(self, data):
+        if getattr(self, "sock", None) is not None:
+            state.bytes_sent = True
+        try:
+            return super(_TrackedConnection, self).send(data)
+        finally:
             if getattr(self, "sock", None) is not None:
                 state.bytes_sent = True
-            try:
-                return super().send(data)
-            finally:
-                if getattr(self, "sock", None) is not None:
-                    state.bytes_sent = True
+
+    class _TrackedConnection(http_class):  # type: ignore[valid-type,misc]
+        connect = _tracked_preconnect_connect
+        send = _tracked_preconnect_send
 
     return _TrackedConnection
 
@@ -459,6 +465,7 @@ def _run_tracked_open_attempt(
         ):
             state.foreign_request_seen = True
             return _ORIG_ABSTRACT_DO_OPEN(stock_handler, http_class, req, **http_conn_args)
+        state.wire_request_replayable = _is_replayable_request(req)
         tracked_cls = _make_tracked_connection_class(http_class, state)
         return _ORIG_ABSTRACT_DO_OPEN(stock_handler, tracked_cls, req, **http_conn_args)
 
@@ -548,14 +555,16 @@ def _is_eligible_for_dns_retry(
     request: urllib.request.Request,
     exc: urllib.error.URLError,
     expected_host: str,
+    *,
+    initial_replayable: bool,
 ) -> bool:
+    if not initial_replayable or not state.wire_request_replayable or not _is_replayable_request(request):
+        return False
     if _on_running_event_loop():
         return False
     if not _verified_stock_preconnect_failure(opener, tracker, state, exc):
         return False
-    if not _is_pre_connect_dns_timeout_for_host(exc, expected_host):
-        return False
-    return _is_replayable_request(request)
+    return _is_pre_connect_dns_timeout_for_host(exc, expected_host)
 
 
 def _compute_post_backoff_retry_timeout(
@@ -577,6 +586,7 @@ def _compute_post_backoff_retry_timeout(
 
 def _open_with(opener, request: urllib.request.Request, timeout: float):
     """Open ``request`` with a cloned opener, carrying its ``addheaders`` on the first hop only."""
+    initial_replayable = _is_replayable_request(request)
     for name, value in getattr(opener, "_hermes_initial_addheaders", ()):
         if not request.has_header(name):
             request.add_header(name, value)
@@ -615,7 +625,15 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                     attempt < _DNS_TIMEOUT_RETRY_MAX_ATTEMPTS
                     and not is_bool_timeout
                     and not (is_numeric_timeout and not has_numeric_timeout)
-                    and _is_eligible_for_dns_retry(opener, tracker, state, request, exc, expected_host)
+                    and _is_eligible_for_dns_retry(
+                        opener,
+                        tracker,
+                        state,
+                        request,
+                        exc,
+                        expected_host,
+                        initial_replayable=initial_replayable,
+                    )
                 )
                 state.preconnect_reason = None
                 if not eligible:

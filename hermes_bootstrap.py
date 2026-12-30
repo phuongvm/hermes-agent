@@ -51,6 +51,8 @@ _DNS_TIMEOUT_MSG_PREFIX = "DNS resolution timed out for "
 _DNS_INSTRUMENTATION_FRAMES = frozenset({
     "_run_tracked_open_attempt",
     "_tracked_do_open",
+    "_tracked_preconnect_connect",
+    "_tracked_preconnect_send",
 })
 _DNS_CACHE_TEST_ENABLED = False
 _dns_clock = time.monotonic
@@ -143,7 +145,6 @@ def _tag_dns_timeout_error(err: TimeoutError, host: Any) -> TimeoutError:
     if type(err) is TimeoutError:
         err._hermes_dns_timeout = True  # type: ignore[attr-defined]
         err._hermes_dns_host = _normalize_dns_host(host)  # type: ignore[attr-defined]
-        err._hermes_origin_thread_ident = threading.get_ident()  # type: ignore[attr-defined]
     return err
 
 
