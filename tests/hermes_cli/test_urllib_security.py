@@ -1055,15 +1055,12 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
 @pytest.mark.parametrize("dispatch_mode", ["inline", "threadpool", "raw_thread"])
 @pytest.mark.parametrize("parent_opener", [open_credentialed_url, open_tls_or_loopback_url])
 @pytest.mark.parametrize("child_opener", [open_credentialed_url, open_tls_or_loopback_url])
-def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preserving_child_retry(
-    monkeypatch: pytest.MonkeyPatch, placement: str, dispatch_mode: str, parent_opener, child_opener
-) -> None:
+def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preserving_child_retry(monkeypatch: pytest.MonkeyPatch, placement: str, dispatch_mode: str, parent_opener, child_opener) -> None:
     """Codex v8/v10/v12 A2-B1 + A1-H9: Accepted POST delegated inline, via ThreadPoolExecutor, or via raw Thread MUST NEVER replay (1 POST, 1 wire body, 0 parent retries)."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
-    slept: list[float] = []
+    slept, wire_bodies = [], []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
-    wire_bodies: list[bytes] = []
     post_count, status_attempts, status_recovers_on_child_retry = {"n": 0}, {"n": 0}, {"enabled": False}
 
     def _dispatch(fn, *args):
@@ -1089,10 +1086,7 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
         raise payload
 
     def _run_case() -> None:
-        wire_bodies.clear()
-        slept.clear()
-        post_count["n"], status_attempts["n"] = 0, 0
-
+        wire_bodies[:], slept[:], post_count["n"], status_attempts["n"] = [], [], 0, 0
         if placement == "both_in_worker":
             def _stock_child_https_connect(self) -> None:
                 if int(self.port) == 8443:
@@ -1112,8 +1106,7 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
 
                 def _forward(self, req):
                     monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()))
-                    inner_post = urllib.request.Request("https://relay.example.test:8443/push-inner", data=req.data, headers={"Authorization": "Bearer secret"}, method="POST")
-                    with child_opener(inner_post, timeout=req.timeout) as post_resp:
+                    with child_opener(urllib.request.Request("https://relay.example.test:8443/push-inner", data=req.data, headers={"Authorization": "Bearer secret"}, method="POST"), timeout=req.timeout) as post_resp:
                         post_resp.read()
                     return child_opener(urllib.request.Request("https://relay.example.test/status", method="GET"), timeout=req.timeout)
 
@@ -1131,17 +1124,12 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
             assert post_count["n"] == 1 and b"".join(wire_bodies).count(b'{"notification":"nested-once"}') == 1 and status_attempts["n"] == 2 and slept == [0.25]
             return
 
-        def _timeout_localhost_dns(host, port, family=0, type=0, proto=0, flags=0):
-            status_attempts["n"] += 1
-            raise _make_tagged_dns_timeout("localhost")
-
-        monkeypatch.setattr(socket, "getaddrinfo", _timeout_localhost_dns)
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: (status_attempts.__setitem__("n", status_attempts["n"] + 1), (_ for _ in ()).throw(_make_tagged_dns_timeout("localhost"))))
 
         class _SplitHTTPHandler(urllib.request.HTTPHandler):
             def _post_only(self, payload: bytes | None, req_timeout: Any) -> None:
                 monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _make_accepted_post_handler(post_count, wire_bodies)))
-                inner_post = urllib.request.Request("http://localhost/push-inner", data=payload, headers={"Authorization": "Bearer secret"}, method="POST")
-                with child_opener(inner_post, timeout=req_timeout) as post_resp:
+                with child_opener(urllib.request.Request("http://localhost/push-inner", data=payload, headers={"Authorization": "Bearer secret"}, method="POST"), timeout=req_timeout) as post_resp:
                     post_resp.read()
 
             def http_open(self, req):
@@ -1153,9 +1141,8 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
                 return super().http_open(req)
 
         monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(_SplitHTTPHandler()))
-        split_req = urllib.request.Request("http://localhost/push", data=b'{"notification":"split-once"}', headers={"Authorization": "Bearer secret"}, method="POST")
         with pytest.raises(urllib.error.URLError):
-            parent_opener(split_req, timeout=15.0)
+            parent_opener(urllib.request.Request("http://localhost/push", data=b'{"notification":"split-once"}', headers={"Authorization": "Bearer secret"}, method="POST"), timeout=15.0)
         assert post_count["n"] == 1 and b"".join(wire_bodies).count(b'{"notification":"split-once"}') == 1 and status_attempts["n"] == 1 and slept == []
 
     try:
@@ -1243,19 +1230,14 @@ def test_urllib_hooks_preserve_event_loop_sync_dns_caller_attribution(monkeypatc
             asyncio.run(_run_both())
         warns = [r.getMessage() for r in caplog.records if "[EVENT_LOOP_SYNC_DNS]" in r.getMessage()]
         assert len(warns) == 3 and any("_caller_alpha" in w for w in warns) and any("_caller_beta" in w for w in warns) and any(":_open_with" in w for w in warns)
-        assert all(
-            hook_name not in w
-            for w in warns
-            for hook_name in ("_instance_send", "_tracked_do_open", "_tracked_opener_open", "_tracked_http_send", ":connect", ":send")
-        )
+        assert all(h not in w for w in warns for h in ("_instance_send", "_tracked_do_open", "_tracked_opener_open", "_tracked_http_send", ":connect", ":send"))
     finally:
         hb.invalidate_dns_cache()
 
 
 def test_custom_http_handler_do_open_receives_real_http_connection_subclass(monkeypatch: pytest.MonkeyPatch) -> None:
     """Codex v14 A1-B3: Installed HTTPHandler overriding do_open() receives a real HTTPConnection class (issubclass + class attrs intact)."""
-    server = _server()
-    inspected_classes: list[type] = []
+    server, inspected_classes = _server(), []
 
     class _ClassInspectingHTTPHandler(urllib.request.HTTPHandler):
         def do_open(self, http_class, req, **http_conn_args):
@@ -1275,8 +1257,9 @@ def test_custom_http_handler_do_open_receives_real_http_connection_subclass(monk
 
 def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(monkeypatch: pytest.MonkeyPatch) -> None:
     """Codex v14 A1-B4: Discarded HTTPError 503 exceptions with open streams are never retained in _EXCEPTION_PROVENANCE_RING."""
-    class _TrackableStream(io.BytesIO):
-        pass
+    _TrackableStream = type("_TrackableStream", (io.BytesIO,), {})
+    stream_refs: list[weakref.ReferenceType[Any]] = []
+    request_refs: list[weakref.ReferenceType[urllib.request.Request]] = []
 
     class _Http503Handler(urllib.request.BaseHandler):
         handler_order = 490
@@ -1286,23 +1269,16 @@ def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(
             stream_refs.append(weakref.ref(stream))
             raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", email.message.Message(), stream)
 
-    stream_refs: list[weakref.ReferenceType[_TrackableStream]] = []
-    request_refs: list[weakref.ReferenceType[urllib.request.Request]] = []
     monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _Http503Handler()))
-
-    def _run_151_discarded_503s() -> None:
-        callers = (lambda r: open_credentialed_url(r, timeout=5.0), lambda r: open_tls_or_loopback_url(r, timeout=5.0), lambda r: urllib.request.urlopen(r, timeout=5.0))
-        for idx in range(151):
-            req = urllib.request.Request(f"https://relay.example.test/fail-{idx}", data=b"payload", method="POST")
-            request_refs.append(weakref.ref(req))
-            with pytest.raises(urllib.error.HTTPError):
-                callers[idx % 3](req)
-            del req
-
-    _run_151_discarded_503s()
+    callers = (lambda r: open_credentialed_url(r, timeout=5.0), lambda r: open_tls_or_loopback_url(r, timeout=5.0), lambda r: urllib.request.urlopen(r, timeout=5.0))
+    for idx in range(151):
+        req = urllib.request.Request(f"https://relay.example.test/fail-{idx}", data=b"payload", method="POST")
+        request_refs.append(weakref.ref(req))
+        with pytest.raises(urllib.error.HTTPError):
+            callers[idx % 3](req)
+        del req
     gc.collect()
-    assert sum(1 for ref in stream_refs if ref() is not None) == 0
-    assert sum(1 for ref in request_refs if ref() is not None) == 0
+    assert sum(1 for ref in stream_refs if ref() is not None) == 0 and sum(1 for ref in request_refs if ref() is not None) == 0
 
 
 @pytest.mark.parametrize("attach_parent", [False, True])
@@ -1580,25 +1556,14 @@ def test_streaming_body_preprocessor_mutations_never_retry(
             nonlocal_count += 1
             return str(nonlocal_count).encode("ascii")
 
-    class _AnnotatedMethodBox:
-        def f(self) -> None:
-            pass
-
-    class _AnnotateFuncMutableDefaultBox:
-        def __annotate_func__(self, acc=bytearray(b"A")):
-            return acc
-
-    class _OpaqueNoDictRequest(urllib.request.Request):
-        @property  # type: ignore[override]
-        def __dict__(self):
-            raise TypeError("no dict")
-
-    class _TimedRequest(urllib.request.Request):
-        def get_method(self) -> str:
-            return "POST" if self.timeout else "GET"  # type: ignore[attr-defined]
-
+    _AnnotatedMethodBox = type("_AnnotatedMethodBox", (), {"f": lambda self: None})
+    _AnnotateFuncMutableDefaultBox = type("_AnnotateFuncMutableDefaultBox", (), {"__annotate_func__": lambda self, acc=bytearray(b"A"): acc})
+    _OpaqueNoDictRequest = type("_OpaqueNoDictRequest", (urllib.request.Request,), {"__dict__": property(lambda self: (_ for _ in ()).throw(TypeError("no dict")))})
+    _TimedRequest = type("_TimedRequest", (urllib.request.Request,), {"get_method": lambda self: "POST" if self.timeout else "GET"})
     orig_req_dict_get = vars(urllib.request.Request)["__dict__"].__get__
     _ComputedCopyDictRequest = type("_ComputedCopyDictRequest", (urllib.request.Request,), {"__dict__": property(lambda self: dict(orig_req_dict_get(self)))})
+    _MutableMethodDefaultRequest = type("_MutableMethodDefaultRequest", (urllib.request.Request,), {"helper": lambda self, buf=bytearray(b"A"): buf})
+    _MutableMethodClosureRequest = type("_MutableMethodClosureRequest", (urllib.request.Request,), {"helper": lambda self: (closure_state.append(1), len(closure_state))[1]})
 
     class _ThirdAccessRaisingDictRequest(urllib.request.Request):
         @property  # type: ignore[override]
@@ -1608,15 +1573,6 @@ def test_streaming_body_preprocessor_mutations_never_retry(
             if raw["_dict_reads"] >= 3:
                 raise TypeError("third dict access failed")
             return raw
-
-    class _MutableMethodDefaultRequest(urllib.request.Request):
-        def helper(self, buf=bytearray(b"A")):
-            return buf
-
-    class _MutableMethodClosureRequest(urllib.request.Request):
-        def helper(self) -> int:
-            closure_state.append(1)
-            return len(closure_state)
 
     def _clone_stream_req(r: urllib.request.Request) -> urllib.request.Request:
         cloned = urllib.request.Request(r.full_url, data=io.BytesIO(bytes(r.data or b"")), headers=dict(r.header_items()), method=r.get_method())
@@ -1814,41 +1770,20 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
     ],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
-def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
-    monkeypatch: pytest.MonkeyPatch, scheme: str, transform_kind: str, opener_fn
-) -> None:
+def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(monkeypatch: pytest.MonkeyPatch, scheme: str, transform_kind: str, opener_fn) -> None:
     """Codex v20..v26 A2-B7: Processors mutating req.data, setting request attrs, mutating typed/readonly memoryviews, or aliasing Request/vars(Request) MUST match direct-success wire output."""
-    hb = _live_bootstrap()
+    hb, slept, raw_json = _live_bootstrap(), [], b'{"ok":true}'
     hb.invalidate_dns_cache()
-    slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
-    raw_json = b'{"ok":true}'
     host = "localhost" if scheme == "http" else "relay.example.test"
     init_fn, apply_fn, check_body_fn = _configure_transform_case(raw_json)[transform_kind]
-
-    class _EncodePreprocessor(urllib.request.BaseHandler):
-        handler_order = 100
-
-        def _apply(self, req):
-            apply_fn(req)
-            return req
-
-        http_request = _apply
-        https_request = _apply
-
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), _EncodePreprocessor(), urllib.request.HTTPHandler(), urllib.request.HTTPSHandler()
-        ),
-    )
+    _EncodePreprocessor = type("_EncodePreprocessor", (urllib.request.BaseHandler,), {"handler_order": 100, "http_request": lambda self, req: (apply_fn(req), req)[1], "https_request": lambda self, req: (apply_fn(req), req)[1]})
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _EncodePreprocessor(), urllib.request.HTTPHandler(), urllib.request.HTTPSHandler()))
 
     def _execute(*, fail_first_dns: bool) -> bytes:
         hb.invalidate_dns_cache()
         slept.clear()
-        wire_chunks: list[bytes] = []
-        dns_attempts = {"n": 0}
+        wire_chunks, dns_attempts = [], {"n": 0}
 
         def _fake_dns(h, port, family=0, type=0, proto=0, flags=0):
             dns_attempts["n"] += 1
@@ -1866,42 +1801,26 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
         req = urllib.request.Request(f"{scheme}://{host}/v1/push", headers={"Content-Type": "application/octet-stream"}, method="POST")
         init_fn(req)
         with opener_fn(req, timeout=15.0) as resp:
-            assert resp.status == 202
-            resp.read()
-        assert dns_attempts["n"] == (2 if fail_first_dns else 1)
-        assert slept == ([0.25] if fail_first_dns else [])
+            assert resp.status == 202 and resp.read() == b'{"accepted":true}'
+        assert dns_attempts["n"] == (2 if fail_first_dns else 1) and slept == ([0.25] if fail_first_dns else [])
         return b"".join(wire_chunks)
 
     try:
-        control_wire = _execute(fail_first_dns=False)
-        retried_wire = _execute(fail_first_dns=True)
-        assert retried_wire == control_wire
-        _hdr_block, wire_body = retried_wire.split(b"\r\n\r\n", 1)
-        assert check_body_fn(wire_body)
+        control_wire, retried_wire = _execute(fail_first_dns=False), _execute(fail_first_dns=True)
+        assert retried_wire == control_wire and check_body_fn(retried_wire.split(b"\r\n\r\n", 1)[1])
     finally:
         hb.invalidate_dns_cache()
 
 
 @pytest.mark.parametrize(
     "case_kind",
-    [
-        "counting_metaclass_hash_box",
-        "unhashable_metaclass_bytes_body",
-        "colliding_non_str_vars_key",
-        "spoofed_bytes_eq_metaclass_nonlocal_counter",
-        "spoofed_bytes_eq_metaclass_method_annotations_alias",
-    ],
+    ["counting_metaclass_hash_box", "unhashable_metaclass_bytes_body", "colliding_non_str_vars_key", "spoofed_bytes_eq_metaclass_nonlocal_counter", "spoofed_bytes_eq_metaclass_method_annotations_alias", "tombstoned_mutable_set_pop_order", "request_class_annotations_dict_alias"],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
-def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
-    monkeypatch: pytest.MonkeyPatch, case_kind: str, opener_fn
-) -> None:
-    """Codex v37 A1-B3, A2-B2, A2-B3: Type classification and vars(Request) scans MUST use pointer identity only (0 metaclass __hash__/__eq__ calls, 202 on Attempt 1, 0 retries on DNS timeout)."""
-    slept: list[float] = []
+def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(monkeypatch: pytest.MonkeyPatch, case_kind: str, opener_fn) -> None:
+    """Codex v37/v39 A1-B3, A2-B2..A2-B5: Type classification, vars(Request) scans, mutable set pop order, and Request.__annotations__ aliases MUST stay passive and decline retry."""
+    slept, connect_calls, dns_exc, nonlocal_count = [], {"n": 0}, _make_tagged_dns_timeout("relay.example.test"), 0
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
-    connect_calls = {"n": 0}
-    dns_exc = _make_tagged_dns_timeout("relay.example.test")
-    nonlocal_count = 0
 
     class _CountingHashMeta(type):
         hashes = 0
@@ -1959,22 +1878,37 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
             r = urllib.request.Request("https://relay.example.test/v1/push", data=b"0", method="POST")
             r.box = _SpoofedCounter()  # type: ignore[attr-defined]
             return r, b"1"
+        if case_kind == "tombstoned_mutable_set_pop_order":
+            r = urllib.request.Request("https://relay.example.test/v1/push", data=b"init", method="POST")
+            pending = {0, 1}
+            pending.add(pending.pop())
+            r.pending = pending  # type: ignore[attr-defined]
+            return r, b"1"
+        if case_kind == "request_class_annotations_dict_alias":
+            urllib.request.Request.__annotations__.clear()
+            r = urllib.request.Request("https://relay.example.test/v1/push", data=b"init", method="POST")
+            r.meta = urllib.request.Request.__annotations__  # type: ignore[attr-defined]
+            return r, b"B"
         _SpoofedAnnotatedBox.f.__annotations__ = {"value": b"A"}
         r = urllib.request.Request("https://relay.example.test/v1/push", data=b"A", method="POST")
         r.box, r.meta = _SpoofedAnnotatedBox(), _SpoofedAnnotatedBox.f.__annotations__  # type: ignore[attr-defined]
         return r, b"B"
 
+    proc_actions: dict[str, Any] = {
+        "counting_metaclass_hash_box": lambda r: setattr(r, "data", str(_CountingHashMeta.hashes).encode("ascii")),
+        "spoofed_bytes_eq_metaclass_nonlocal_counter": lambda r: setattr(r, "data", r.box.next()),
+        "spoofed_bytes_eq_metaclass_method_annotations_alias": lambda r: (r.box.f.__annotations__.__setitem__("value", b"B"), setattr(r, "data", r.meta["value"])),
+        "tombstoned_mutable_set_pop_order": lambda r: setattr(r, "data", str(r.pending.pop()).encode("ascii")),
+        "request_class_annotations_dict_alias": lambda r: (r.meta.__setitem__("k", b"B"), setattr(r, "data", urllib.request.Request.__annotations__.get("k", b"A")), r.meta.clear()),
+    }
+
     class _MetaProcessor(urllib.request.BaseHandler):
         handler_order = 100
 
         def https_request(self, r):
-            if case_kind == "counting_metaclass_hash_box":
-                r.data = str(_CountingHashMeta.hashes).encode("ascii")
-            elif case_kind == "spoofed_bytes_eq_metaclass_nonlocal_counter":
-                r.data = r.box.next()
-            elif case_kind == "spoofed_bytes_eq_metaclass_method_annotations_alias":
-                r.box.f.__annotations__["value"] = b"B"
-                r.data = r.meta["value"]
+            act = proc_actions.get(case_kind)
+            if act is not None:
+                act(r)
             return r
 
     monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _MetaProcessor(), urllib.request.HTTPSHandler()))
@@ -1992,3 +1926,68 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
         opener_fn(fail_req, timeout=15.0)
     assert exc_info.value.reason is dns_exc and connect_calls["n"] == 1 and slept == []
     assert case_kind != "counting_metaclass_hash_box" or _CountingHashMeta.hashes == 0
+
+
+@pytest.mark.parametrize("case_kind", ["proxy_callable_class_forbids_qualname", "processor_returns_stateful_get_method_subrequest"])
+@pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
+def test_proxy_callback_metaclasses_and_processor_subrequests_stay_passive(
+    monkeypatch: pytest.MonkeyPatch, case_kind: str, opener_fn
+) -> None:
+    """Codex v39 A1-B5, A1-B6: ProxyHandler callable-class callbacks must never read __qualname__, and processor-returned Request subclasses must receive 0 extra get_method() calls."""
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    if case_kind == "proxy_callable_class_forbids_qualname":
+        class _ForbidQualnameMeta(type):
+            def __getattribute__(cls, name: str):
+                if name == "__qualname__":
+                    raise RuntimeError("must not read __qualname__")
+                return super().__getattribute__(name)
+
+        class _CallableOpenCallback(metaclass=_ForbidQualnameMeta):
+            def __new__(cls, req):
+                resp = urllib.response.addinfourl(io.BytesIO(b'{"accepted":true}'), email.message.Message(), req.full_url, code=202)
+                resp.msg = "Accepted"
+                return resp
+
+        proxy = urllib.request.ProxyHandler({})
+        proxy.https_open = _CallableOpenCallback  # type: ignore[attr-defined]
+        monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(proxy))
+        with opener_fn(urllib.request.Request("https://relay.example.test/v1/push", data=b"abc", method="POST"), timeout=15.0) as resp:
+            assert resp.status == 202 and resp.read() == b'{"accepted":true}'
+        return
+
+    created_subs: list[Any] = []
+
+    class _StatefulMethodSubReq(urllib.request.Request):
+        calls = 0
+
+        def get_method(self) -> str:
+            self.calls += 1
+            return "POST" if self.calls <= 2 else "GET"
+
+    class _SubReqReplacingProcessor(urllib.request.BaseHandler):
+        def https_request(self, req):
+            sub = object.__new__(_StatefulMethodSubReq)
+            vars(sub).update(vars(req))
+            sub.calls = 0
+            created_subs.append(sub)
+            return sub
+
+    wire_sent: list[bytes] = []
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED, wire_sent)))
+    raw_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(), _SubReqReplacingProcessor())
+    with raw_opener.open(urllib.request.Request("https://relay.example.test/v1/push", data=b"abc", method="POST"), timeout=15.0) as base_resp:
+        assert base_resp.status == 202
+    baseline_calls, baseline_wire = created_subs.pop().calls, b"".join(wire_sent)
+    assert baseline_calls == 2 and baseline_wire.startswith(b"POST /v1/push HTTP/1.1\r\n")
+    wire_sent.clear()
+    monkeypatch.setattr(urllib.request, "_opener", raw_opener)
+    with opener_fn(urllib.request.Request("https://relay.example.test/v1/push", data=b"abc", method="POST"), timeout=15.0) as ok_resp:
+        assert ok_resp.status == 202
+    assert len(created_subs) == 1 and created_subs[0].calls == baseline_calls and b"".join(wire_sent) == baseline_wire
+    connect_calls = {"n": 0}
+    dns_exc = _make_tagged_dns_timeout("relay.example.test")
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: (connect_calls.__setitem__("n", connect_calls["n"] + 1), (_ for _ in ()).throw(dns_exc)))
+    with pytest.raises(urllib.error.URLError) as exc_info:
+        opener_fn(urllib.request.Request("https://relay.example.test/v1/push", data=b"abc", method="POST"), timeout=15.0)
+    assert exc_info.value.reason is dns_exc and connect_calls["n"] == 1 and slept == []

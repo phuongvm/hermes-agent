@@ -35,6 +35,23 @@ _HTTPS_HANDLER_CLS = getattr(urllib.request, "HTTPSHandler", None)
 _ORIG_ABSTRACT_DO_OPEN = urllib.request.AbstractHTTPHandler.do_open
 _ORIG_HTTP_HANDLER_OPEN = urllib.request.HTTPHandler.http_open
 _ORIG_HTTPS_HANDLER_OPEN = getattr(_HTTPS_HANDLER_CLS, "https_open", None) if _HTTPS_HANDLER_CLS is not None else None
+_BASE_HANDLER_RAW_DICT_DESCR = vars(urllib.request.BaseHandler)["__dict__"]
+_BASE_HANDLER_RAW_DICT_GET = _BASE_HANDLER_RAW_DICT_DESCR.__get__
+_ORIG_PROXY_HANDLER_OPEN = urllib.request.ProxyHandler.proxy_open
+_ORIG_PROXY_LAMBDA_CODE = vars(urllib.request.ProxyHandler({"http": "http://127.0.0.1"}))["http_open"].__code__
+_TRANSPORT_HANDLER_FORBIDDEN_ATTRS = frozenset(
+    {
+        "http_open",
+        "https_open",
+        "default_open",
+        "do_open",
+        "do_request_",
+        "http_request",
+        "https_request",
+        "http_response",
+        "https_response",
+    }
+)
 _STOCK_HTTP_CONNECTION_CLASSES: tuple[type, ...] = tuple(
     cls
     for cls in (http.client.HTTPConnection, getattr(http.client, "HTTPSConnection", None))
@@ -173,26 +190,23 @@ class _AttemptBoundaryTracker(urllib.request.BaseHandler):
     def record_sanitized_wire_request(self, request: urllib.request.Request) -> None:
         if not self._armed:
             return
-        if (
-            self._requests_started == 1
-            and not self._response_received
-            and self._bound_request is not None
-            and request.full_url == self._expected_url
-            and request.get_method() == self._expected_method
-        ):
-            self._active_wire_request = request
-        else:
-            self._active_wire_request = None
+        if self._requests_started == 1 and not self._response_received and self._bound_request is not None:
+            sig = _extract_passive_replayable_signature(request)
+            if sig is not None and sig == (self._expected_url, self._expected_method):
+                self._active_wire_request = request
+                return
+        self._active_wire_request = None
 
     def matches_active_wire_request(self, request: urllib.request.Request) -> bool:
-        return (
-            self._armed
-            and self._requests_started == 1
-            and not self._response_received
-            and request is self._active_wire_request
-            and request.full_url == self._expected_url
-            and request.get_method() == self._expected_method
-        )
+        if (
+            not self._armed
+            or self._requests_started != 1
+            or self._response_received
+            or request is not self._active_wire_request
+        ):
+            return False
+        sig = _extract_passive_replayable_signature(request)
+        return sig is not None and sig == (self._expected_url, self._expected_method)
 
     def clear_attempt_references(self) -> None:
         self._armed = False
@@ -207,11 +221,12 @@ class _AttemptBoundaryTracker(urllib.request.BaseHandler):
             return request
         self._requests_started += 1
         if self._requests_started == 1 and request is self._bound_request:
-            self._expected_url = request.full_url
-            self._expected_method = request.get_method()
-            self._active_wire_request = request
-        else:
-            self._active_wire_request = None
+            sig = _extract_passive_replayable_signature(request)
+            if sig is not None:
+                self._expected_url, self._expected_method = sig
+                self._active_wire_request = request
+                return request
+        self._active_wire_request = None
         return request
 
     def _on_response(self, _request: urllib.request.Request, response):
@@ -262,19 +277,52 @@ def _resolved_https_context() -> ssl.SSLContext | None:
     return None
 
 
-def _is_unmodified_stock_proxy_handler(handler: Any) -> bool:
-    if type(handler) is not urllib.request.ProxyHandler:
+def _is_stock_proxy_open_lambda(handler: Any, scheme_prefix: str, fn: Any) -> bool:
+    if type(fn) is not types.FunctionType:
         return False
-    inst_vars = vars(handler)
-    if "proxy_open" in inst_vars:
+    if fn.__code__ is not _ORIG_PROXY_LAMBDA_CODE or fn.__closure__ is not None or vars(fn):
+        return False
+    defaults = fn.__defaults__
+    if type(defaults) is not tuple or len(defaults) != 3:
+        return False
+    proxy_url, proxy_type, bound_meth = defaults
+    return (
+        type(proxy_url) is str
+        and type(proxy_type) is str
+        and proxy_type == scheme_prefix
+        and type(bound_meth) is types.MethodType
+        and bound_meth.__self__ is handler
+        and bound_meth.__func__ is _ORIG_PROXY_HANDLER_OPEN
+    )
+
+
+def _is_unmodified_stock_proxy_handler(handler: Any) -> bool:
+    if (
+        type(handler) is not urllib.request.ProxyHandler
+        or urllib.request.ProxyHandler.proxy_open is not _ORIG_PROXY_HANDLER_OPEN
+    ):
+        return False
+    try:
+        inst_vars = _BASE_HANDLER_RAW_DICT_GET(handler)
+        if type(inst_vars) is not dict or vars(handler) is not inst_vars:
+            return False
+    except Exception:  # health: allow BLE001 -- fail closed if raw ProxyHandler dictionary inspection raises
         return False
     for attr, val in inst_vars.items():
+        if type(attr) is not str:
+            return False
         if attr == "proxies":
-            continue
-        if attr.endswith("_open"):
-            qualname = getattr(val, "__qualname__", "")
-            if not (callable(val) and "ProxyHandler.__init__" in qualname):
+            if type(val) is not dict:
                 return False
+            continue
+        if attr == "parent":
+            if val is not None and type(val) is not urllib.request.OpenerDirector:
+                return False
+            continue
+        if attr == "proxy_open" or not attr.endswith("_open"):
+            return False
+        if not _is_stock_proxy_open_lambda(handler, attr[:-5], val):
+            return False
     return True
 
 
@@ -295,6 +343,19 @@ def _with_loopback_bypass(handler):
     return cloned
 
 
+def _handler_vars_lack_transport_overrides(handler: Any) -> bool:
+    try:
+        inst_vars = _BASE_HANDLER_RAW_DICT_GET(handler)
+        if type(inst_vars) is not dict or vars(handler) is not inst_vars:
+            return False
+    except Exception:  # health: allow BLE001 -- fail closed if raw transport handler dictionary inspection raises
+        return False
+    for attr, _val in inst_vars.items():
+        if type(attr) is not str or attr in _TRANSPORT_HANDLER_FORBIDDEN_ATTRS:
+            return False
+    return True
+
+
 def _is_unmodified_stock_transport_handler(handler: Any, scheme: str) -> bool:
     if urllib.request.AbstractHTTPHandler.do_open is not _ORIG_ABSTRACT_DO_OPEN:
         return False
@@ -302,13 +363,13 @@ def _is_unmodified_stock_transport_handler(handler: Any, scheme: str) -> bool:
         return (
             type(handler) is urllib.request.HTTPHandler
             and urllib.request.HTTPHandler.http_open is _ORIG_HTTP_HANDLER_OPEN
-            and not any(attr in vars(handler) for attr in ("http_open", "do_open"))
+            and _handler_vars_lack_transport_overrides(handler)
         )
     if scheme == "https" and _HTTPS_HANDLER_CLS is not None:
         return (
             type(handler) is _HTTPS_HANDLER_CLS
             and getattr(_HTTPS_HANDLER_CLS, "https_open", None) is _ORIG_HTTPS_HANDLER_OPEN
-            and not any(attr in vars(handler) for attr in ("https_open", "do_open"))
+            and _handler_vars_lack_transport_overrides(handler)
         )
     return False
 
@@ -589,7 +650,6 @@ _PINNED_SUPPORTED_TYPES: tuple[type, ...] = (
     memoryview,
     dict,
     list,
-    set,
     tuple,
     frozenset,
     types.SimpleNamespace,
@@ -601,9 +661,8 @@ _REPLAYABLE_DATA_EXACT_TYPE_IDS: frozenset[int] = frozenset(
     id(cls) for cls in (type(None), bytes, bytearray, memoryview)
 )
 _NUMERIC_TIMEOUT_TYPE_IDS: frozenset[int] = frozenset({id(int), id(float)})
-_ITERABLE_CONTAINER_TYPE_IDS: frozenset[int] = frozenset(id(cls) for cls in (list, tuple, set, frozenset))
+_ITERABLE_CONTAINER_TYPE_IDS: frozenset[int] = frozenset(id(cls) for cls in (list, tuple, frozenset))
 _SEQUENCE_EXACT_TYPE_IDS: frozenset[int] = frozenset({id(list), id(tuple)})
-_SET_EXACT_TYPE_IDS: frozenset[int] = frozenset({id(set), id(frozenset)})
 _IMMUTABLE_COLLECTION_TYPE_IDS: frozenset[int] = frozenset({id(tuple), id(frozenset)})
 _BUFFER_LEAF_EXACT_TYPE_IDS: frozenset[int] = frozenset({id(bytearray), id(array.array)})
 _MEMORYVIEW_BACKING_EXACT_TYPE_IDS: frozenset[int] = frozenset(
@@ -623,6 +682,7 @@ class _RequestAttemptSnapshot:
     target_vars: dict[str, Any] | None = None
     saved_vars: dict[str, Any] | None = None
     request_items_snapshot: _RequestClassItems = ()
+    forbidden_ids: frozenset[int] = frozenset()
 
 
 def _stdlib_request_entry_is_benign_extra(key: str, val: Any) -> bool:
@@ -692,26 +752,91 @@ def _resolve_live_request_dict(request: urllib.request.Request) -> dict[str, Any
         return None
 
 
-def _extract_passive_replayable_url(live_vars: dict[str, Any]) -> str | None:
+def _extract_passive_replayable_signature_from_vars(
+    live_vars: dict[str, Any],
+) -> tuple[str, str] | None:
     watched: dict[str, Any] = {}
+    has_method = False
     for key, val in live_vars.items():
-        if type(key) is not str:
+        if type(key) is not str or key == "get_method":
             return None
         if key in _WATCHED_REQUEST_KEYS:
             watched[key] = val
+            if key == "method":
+                has_method = True
     raw_data = watched.get("_data", None)
     if id(type(raw_data)) not in _REPLAYABLE_DATA_EXACT_TYPE_IDS:
         return None
     raw_url = watched.get("_full_url")
     fragment = watched.get("fragment")
-    raw_method = watched.get("method")
-    if type(raw_url) is not str:
+    if type(raw_url) is not str or (fragment is not None and type(fragment) is not str):
         return None
-    if fragment is not None and type(fragment) is not str:
+    if has_method:
+        raw_method = watched["method"]
+        if type(raw_method) is not str:
+            return None
+        effective_method = raw_method
+    else:
+        effective_method = "POST" if raw_data is not None else "GET"
+    effective_url = f"{raw_url}#{fragment}" if fragment else raw_url
+    return effective_url, effective_method
+
+
+def _extract_passive_replayable_url(live_vars: dict[str, Any]) -> str | None:
+    sig = _extract_passive_replayable_signature_from_vars(live_vars)
+    return sig[0] if sig is not None else None
+
+
+def _extract_passive_replayable_signature(
+    request: urllib.request.Request,
+) -> tuple[str, str] | None:
+    live_vars = _resolve_live_request_dict(request)
+    if live_vars is None:
         return None
-    if raw_method is not None and type(raw_method) is not str:
-        return None
-    return f"{raw_url}#{fragment}" if fragment else raw_url
+    return _extract_passive_replayable_signature_from_vars(live_vars)
+
+
+def _record_non_atomic_dict_values(mapping: dict[Any, Any], out: set[int]) -> None:
+    out.add(id(mapping))
+    for _key, val in mapping.items():
+        if id(type(val)) not in _ATOMIC_IMMUTABLE_TYPE_IDS:
+            out.add(id(val))
+
+
+def _collect_forbidden_external_ids(opener: Any = None) -> frozenset[int]:
+    forbidden: set[int] = set()
+    watched_classes = (
+        urllib.request.Request,
+        urllib.request.BaseHandler,
+        urllib.request.OpenerDirector,
+        urllib.request.AbstractHTTPHandler,
+        urllib.request.HTTPHandler,
+        _HTTPS_HANDLER_CLS,
+        urllib.request.ProxyHandler,
+        *_STOCK_HTTP_CONNECTION_CLASSES,
+    )
+    for cls in watched_classes:
+        if cls is None or type(cls) is not type:
+            continue
+        forbidden.add(id(cls))
+        for _k, val in vars(cls).items():
+            if id(type(val)) not in _ATOMIC_IMMUTABLE_TYPE_IDS:
+                forbidden.add(id(val))
+    if type(opener) is urllib.request.OpenerDirector:
+        forbidden.add(id(opener))
+        op_vars = vars(opener)
+        _record_non_atomic_dict_values(op_vars, forbidden)
+        handlers = op_vars.get("handlers")
+        if type(handlers) is list:
+            for handler in handlers:
+                forbidden.add(id(handler))
+                try:
+                    h_vars = _BASE_HANDLER_RAW_DICT_GET(handler)
+                    if type(h_vars) is dict:
+                        _record_non_atomic_dict_values(h_vars, forbidden)
+                except Exception:  # health: allow BLE001 -- custom handler instances may not use BaseHandler dict slot
+                    continue
+    return frozenset(forbidden)
 
 
 def _resolve_simplenamespace_dict(obj: Any) -> dict[str, Any] | None:
@@ -726,10 +851,13 @@ def _preseed_graph_namespaces(
     memo: dict[int, Any],
     seen: set[int],
     pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    forbidden_ids: frozenset[int],
 ) -> None:
     obj_id = id(obj)
     if obj_id in seen or obj_id in memo:
         return
+    if obj_id in forbidden_ids:
+        raise TypeError("request graph aliases external state")
     obj_type = type(obj)
     obj_type_id = id(obj_type)
     if obj_type_id in _ATOMIC_IMMUTABLE_TYPE_IDS or obj_type_id in _BUFFER_LEAF_EXACT_TYPE_IDS:
@@ -737,24 +865,24 @@ def _preseed_graph_namespaces(
     if obj_type is dict:
         seen.add(obj_id)
         for key, val in obj.items():
-            _preseed_graph_namespaces(key, memo, seen, pairs)
-            _preseed_graph_namespaces(val, memo, seen, pairs)
+            _preseed_graph_namespaces(key, memo, seen, pairs, forbidden_ids)
+            _preseed_graph_namespaces(val, memo, seen, pairs, forbidden_ids)
         return
     if obj_type_id in _ITERABLE_CONTAINER_TYPE_IDS:
         seen.add(obj_id)
         for item in obj:
-            _preseed_graph_namespaces(item, memo, seen, pairs)
+            _preseed_graph_namespaces(item, memo, seen, pairs, forbidden_ids)
         return
     if obj_type is memoryview:
         seen.add(obj_id)
-        _preseed_graph_namespaces(obj.obj, memo, seen, pairs)
+        _preseed_graph_namespaces(obj.obj, memo, seen, pairs, forbidden_ids)
         return
     raw_dict = _resolve_simplenamespace_dict(obj)
     if raw_dict is None:
         return
     seen.add(obj_id)
     dict_id = id(raw_dict)
-    if dict_id in memo:
+    if dict_id in memo or dict_id in forbidden_ids:
         raise TypeError("unsupported shared SimpleNamespace __dict__")
     cloned_ns = types.SimpleNamespace()
     cloned_dict = _SIMPLENAMESPACE_RAW_DICT_GET(cloned_ns)
@@ -764,8 +892,8 @@ def _preseed_graph_namespaces(
     if dict_id not in seen:
         seen.add(dict_id)
         for key, val in raw_dict.items():
-            _preseed_graph_namespaces(key, memo, seen, pairs)
-            _preseed_graph_namespaces(val, memo, seen, pairs)
+            _preseed_graph_namespaces(key, memo, seen, pairs, forbidden_ids)
+            _preseed_graph_namespaces(val, memo, seen, pairs, forbidden_ids)
 
 
 def _cast_memoryview_layout(
@@ -789,6 +917,7 @@ def _cast_memoryview_layout(
 class _GraphCloneContext:
     memo: dict[int, Any]
     in_progress: set[int]
+    forbidden_ids: frozenset[int]
 
 
 @dataclass(slots=True)
@@ -853,39 +982,35 @@ def _clone_list_node(obj: list[Any], ctx: _GraphCloneContext) -> list[Any]:
     return cloned
 
 
-def _clone_set_node(obj: set[Any], ctx: _GraphCloneContext) -> set[Any]:
-    cloned: set[Any] = set()
-    ctx.memo[id(obj)] = cloned
-    for item in obj:
-        cloned.add(_clone_graph_node(item, ctx))
-    return cloned
-
-
-def _clone_immutable_collection_node(
-    obj: tuple[Any, ...] | frozenset[Any],
-    container_cls: type,
-    ctx: _GraphCloneContext,
-) -> Any:
+def _clone_tuple_node(obj: tuple[Any, ...], ctx: _GraphCloneContext) -> tuple[Any, ...]:
     obj_id = id(obj)
     if obj_id in ctx.in_progress:
-        raise ValueError(f"cyclic {container_cls.__name__} in request graph")
+        raise ValueError("cyclic tuple in request graph")
     ctx.in_progress.add(obj_id)
     try:
         orig_items = list(obj)
         elems = [_clone_graph_node(item, ctx) for item in orig_items]
     finally:
         ctx.in_progress.discard(obj_id)
-    cloned = obj if all(c is o for c, o in zip(elems, orig_items)) else container_cls(elems)
+    cloned = obj if all(c is o for c, o in zip(elems, orig_items)) else tuple(elems)
     ctx.memo[obj_id] = cloned
     return cloned
 
 
-def _clone_tuple_node(obj: tuple[Any, ...], ctx: _GraphCloneContext) -> tuple[Any, ...]:
-    return _clone_immutable_collection_node(obj, tuple, ctx)
-
-
 def _clone_frozenset_node(obj: frozenset[Any], ctx: _GraphCloneContext) -> frozenset[Any]:
-    return _clone_immutable_collection_node(obj, frozenset, ctx)
+    obj_id = id(obj)
+    if obj_id in ctx.in_progress:
+        raise ValueError("cyclic frozenset in request graph")
+    ctx.in_progress.add(obj_id)
+    try:
+        orig_items = list(obj)
+        elems = [_clone_graph_node(item, ctx) for item in orig_items]
+    finally:
+        ctx.in_progress.discard(obj_id)
+    if not all(c is o for c, o in zip(elems, orig_items)):
+        raise TypeError("unsupported rebuilt frozenset in request graph")
+    ctx.memo[obj_id] = obj
+    return obj
 
 
 _EXACT_TYPE_CLONERS_BY_ID: dict[int, Callable[[Any, _GraphCloneContext], Any]] = {
@@ -894,7 +1019,6 @@ _EXACT_TYPE_CLONERS_BY_ID: dict[int, Callable[[Any, _GraphCloneContext], Any]] =
     id(memoryview): _clone_memoryview_node,
     id(dict): _clone_dict_node,
     id(list): _clone_list_node,
-    id(set): _clone_set_node,
     id(tuple): _clone_tuple_node,
     id(frozenset): _clone_frozenset_node,
 }
@@ -904,6 +1028,8 @@ def _clone_graph_node(obj: Any, ctx: _GraphCloneContext) -> Any:
     obj_id = id(obj)
     if obj_id in ctx.memo:
         return ctx.memo[obj_id]
+    if obj_id in ctx.forbidden_ids:
+        raise TypeError("request graph aliases external state")
     obj_type_id = id(type(obj))
     if obj_type_id in _ATOMIC_IMMUTABLE_TYPE_IDS:
         return obj
@@ -937,17 +1063,11 @@ def _verify_pair_children(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> No
         for oi, ci in zip(orig, clone):
             _verify_cloned_pair(oi, ci, ctx)
         return
-    if obj_type_id in _SET_EXACT_TYPE_IDS:
-        if len(orig) != len(clone):
-            raise ValueError("set length mismatch")
-        clone_ids = {id(x) for x in clone}
-        if len(clone_ids) != len(clone):
-            raise ValueError("set identity cardinality mismatch")
+    if obj_type is frozenset:
+        if orig is not clone:
+            raise ValueError("frozenset identity mismatch")
         for oi in orig:
-            ci = oi if id(type(oi)) in _ATOMIC_IMMUTABLE_TYPE_IDS else ctx.memo[id(oi)]
-            if id(ci) not in clone_ids:
-                raise ValueError("set member bijection mismatch")
-            _verify_cloned_pair(oi, ci, ctx)
+            _verify_cloned_pair(oi, oi, ctx)
         return
     if obj_type is memoryview:
         if (orig.format, orig.shape, orig.readonly, orig.tobytes()) != (
@@ -1001,13 +1121,14 @@ def _verify_cloned_pair(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> None
 def _clone_request_vars_graph(
     raw_vars: dict[str, Any],
     memo_seed: dict[int, Any],
+    forbidden_ids: frozenset[int],
 ) -> dict[str, Any]:
-    clone_ctx = _GraphCloneContext(memo=dict(memo_seed), in_progress=set())
+    clone_ctx = _GraphCloneContext(memo=dict(memo_seed), in_progress=set(), forbidden_ids=forbidden_ids)
     seen: set[int] = set()
     ns_dict_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for key, val in raw_vars.items():
-        _preseed_graph_namespaces(key, clone_ctx.memo, seen, ns_dict_pairs)
-        _preseed_graph_namespaces(val, clone_ctx.memo, seen, ns_dict_pairs)
+        _preseed_graph_namespaces(key, clone_ctx.memo, seen, ns_dict_pairs, forbidden_ids)
+        _preseed_graph_namespaces(val, clone_ctx.memo, seen, ns_dict_pairs, forbidden_ids)
     for orig_dict, cloned_dict in ns_dict_pairs:
         for key, val in orig_dict.items():
             cloned_dict[_clone_graph_node(key, clone_ctx)] = _clone_graph_node(val, clone_ctx)
@@ -1024,14 +1145,17 @@ def _clone_request_vars_graph(
 def _capture_request_attempt_snapshot(
     request: urllib.request.Request,
     live_vars: dict[str, Any] | None = None,
+    *,
+    opener: Any = None,
 ) -> _RequestAttemptSnapshot:
     resolved_vars = _resolve_live_request_dict(request) if live_vars is None else live_vars
     if resolved_vars is None or _extract_passive_replayable_url(resolved_vars) is None:
         return _RequestAttemptSnapshot(can_restore=False)
     try:
         req_items = tuple(vars(urllib.request.Request).items())
+        forbidden_ids = _collect_forbidden_external_ids(opener)
         memo_seed = {id(request): _REQ_SELF_SENTINEL, id(resolved_vars): _REQ_VARS_SENTINEL}
-        cloned_vars = _clone_request_vars_graph(resolved_vars, memo_seed)
+        cloned_vars = _clone_request_vars_graph(resolved_vars, memo_seed, forbidden_ids)
     except Exception:  # health: allow BLE001 -- custom Request attributes fail closed when graph is outside supported algebra
         return _RequestAttemptSnapshot(can_restore=False)
     return _RequestAttemptSnapshot(
@@ -1039,6 +1163,7 @@ def _capture_request_attempt_snapshot(
         target_vars=resolved_vars,
         saved_vars=cloned_vars,
         request_items_snapshot=req_items,
+        forbidden_ids=forbidden_ids,
     )
 
 
@@ -1070,7 +1195,7 @@ def _prepare_restored_request_vars(
     live_vars = snapshot.target_vars
     try:
         memo_seed = {_REQ_SELF_SENTINEL_ID: request, _REQ_VARS_SENTINEL_ID: live_vars}
-        restored_vars = _clone_request_vars_graph(snapshot.saved_vars, memo_seed)
+        restored_vars = _clone_request_vars_graph(snapshot.saved_vars, memo_seed, snapshot.forbidden_ids)
     except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if second-pass graph reconstruction fails
         return None
     return live_vars, restored_vars
@@ -1147,7 +1272,7 @@ def _resolve_retry_preconnect_context(
     stock_handler = _find_winning_stock_transport_handler(opener, scheme)
     if not expected_host or tracker is None or stock_handler is None or _on_running_event_loop():
         return None
-    snapshot = _capture_request_attempt_snapshot(request, live_vars)
+    snapshot = _capture_request_attempt_snapshot(request, live_vars, opener=opener)
     if not snapshot.can_restore:
         return None
     deadline = (_urllib_clock() + float(timeout)) if has_numeric_timeout else None
