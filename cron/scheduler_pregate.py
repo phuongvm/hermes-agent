@@ -73,10 +73,30 @@ def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Opt
     # The script runs once; its result feeds _build_job_prompt. The session store opens only after
     # every early return here (#96290).
     if prerun_script is None and script_path:
+        script_job = job if job.get("id") else {**job, "id": job_id}
         prerun_script = s._run_job_script_with_claim_heartbeat(
-            job, script_path, workdir=s._resolve_job_workdir(job, job_id), cancel_event=cancel_event)
+            script_job, script_path, workdir=s._resolve_job_workdir(job, job_id), cancel_event=cancel_event)
     if prerun_script is not None and script_path:
         ran_ok, output = prerun_script
+        pregate_err = s._parse_pregate_failure(output)
+        if pregate_err is not None:
+            if staged:
+                claim = job.get("fire_claim")
+                commit_staged_monitor_state(
+                    job_id, staged[0], claim.get("by") if isinstance(claim, dict) else None
+                )
+            s.logger.warning(
+                "Job '%s' (ID: %s): pregateFailure=true, failing closed without waking agent: %s",
+                job_name, job_id, pregate_err,
+            )
+            failure_doc = (
+                f"# Cron Job: {job_name}\n\n"
+                f"**Job ID:** {job_id}\n"
+                f"**Run Time:** {s._hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                "**Status:** failed (pregateFailure)\n\n"
+                f"{pregate_err}\n"
+            )
+            return (False, failure_doc, "", pregate_err), None, None
         if ran_ok and (not output or not s._parse_wake_gate(output)) and staged:
             # A definitive script suppression: nothing will be admitted, so the firer itself commits
             # the monitor change it observed (under its claim and baseline), as main stores it.

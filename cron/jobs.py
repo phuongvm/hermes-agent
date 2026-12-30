@@ -1717,6 +1717,29 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
     return text
 
 
+_POST_VERIFY_TIMEOUT_MIN_SEC = 5
+_POST_VERIFY_TIMEOUT_MAX_SEC = 180
+
+
+def _normalize_post_verify_timeout(value: Any) -> Optional[int]:
+    """Optional post-verify script timeout in seconds, clamped to ``5..180`` (None/'' clears)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("post_verify_timeout_sec must be an integer number of seconds, not boolean.")
+    try:
+        parsed = int(float(value))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid post_verify_timeout_sec {value!r}: expected number of seconds.") from exc
+    return max(_POST_VERIFY_TIMEOUT_MIN_SEC, min(_POST_VERIFY_TIMEOUT_MAX_SEC, parsed))
+
+
+def _normalize_optional_bool(value: Any) -> Optional[bool]:
+    if value is None:
+        return None
+    return bool(value)
+
+
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
 _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
@@ -1724,6 +1747,9 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "provider": _normalize_job_optional_text,
     "base_url": _normalize_base_url,
     "script": _normalize_job_optional_text,
+    "post_verify_script": _normalize_job_optional_text,
+    "post_verify_timeout_sec": _normalize_post_verify_timeout,
+    "post_verify_on_silent": _normalize_optional_bool,
     "monitor_script": _normalize_job_optional_text,
     "monitor_url": _normalize_job_optional_text,
     "enabled_toolsets": _normalize_enabled_toolsets,
@@ -1742,6 +1768,9 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
     "enabled_toolsets": _normalize_enabled_toolsets,
     "workdir": lambda v: None if v in {None, "", False} else _normalize_workdir(v),
+    "post_verify_script": _normalize_job_optional_text,
+    "post_verify_timeout_sec": _normalize_post_verify_timeout,
+    "post_verify_on_silent": _normalize_optional_bool,
     "monitor_script": _normalize_job_optional_text,
     "monitor_url": _normalize_job_optional_text,
     "interpreter": _normalize_job_optional_text,
@@ -1809,6 +1838,9 @@ def create_job(
     grace_minutes: Optional[int] = None,
     jitter_seconds: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    post_verify_script: Optional[str] = None,
+    post_verify_timeout_sec: Optional[int] = None,
+    post_verify_on_silent: Optional[bool] = None,
     _paused_draft: Optional[dict[str, str]] = None,
     approve: Optional[Callable[[dict[str, Any]], None]] = None,
     owner_plugin: Optional[str] = None,
@@ -1852,6 +1884,13 @@ def create_job(
     # Reject gateway-lifecycle commands (respawn loops) here, not just in the CLI: covers the tool.
     from cron.lifecycle_guard import check_gateway_lifecycle
     check_gateway_lifecycle(prompt_text, f["script"])
+    if f["post_verify_script"]:
+        from cron.jobs_invariants import SCRIPT_IS_COMMAND_LINE_ERROR, _script_is_command_line
+        from hermes_constants import display_hermes_home
+        if _script_is_command_line(f["post_verify_script"]):
+            raise ValueError(SCRIPT_IS_COMMAND_LINE_ERROR.format(
+                scripts_dir=display_hermes_home() + "/scripts/", script=f["post_verify_script"]))
+        check_gateway_lifecycle("", f["post_verify_script"])
 
     label_source = (
         prompt_text
@@ -1910,6 +1949,9 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("jitter_seconds", f["jitter_seconds"]), ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
+        ("post_verify_script", f["post_verify_script"]),
+        ("post_verify_timeout_sec", f["post_verify_timeout_sec"]),
+        ("post_verify_on_silent", f["post_verify_on_silent"]),
         ("paused_draft", _paused_draft), ("owner_plugin", owner_plugin),
     ):
         if value is not None:
@@ -2095,16 +2137,100 @@ def _fill_missing_next_run(updated: dict[str, Any]) -> None:
     updated["next_run_at"] = next_run
 
 
+def _synchronize_lifecycle_parity(job: dict[str, Any], updates: dict[str, Any]) -> None:
+    """Enforce atomic ``enabled`` + ``state`` + ``paused_at`` parity across lifecycle updates.
+
+    Prevents state-only or enabled-only edits from leaving contradictory half-paused records
+    where ``effective_job_state()`` and ``is_job_runnable()`` disagree, while leaving terminal
+    one-shot reactivation rejection to ``_reject_terminal_activation()``.
+    """
+    has_state = "state" in updates
+    has_enabled = "enabled" in updates
+    has_paused_at = "paused_at" in updates
+    if not (has_state or has_enabled or has_paused_at):
+        return
+
+    unrecoverable_terminal = is_terminal_job(job) and not _is_recoverable_error_job(job)
+    state_lower = _coerce_job_text(updates.get("state")).strip().lower() if has_state else ""
+    enabled_val = bool(updates["enabled"]) if has_enabled else None
+
+    if has_enabled:
+        updates["enabled"] = enabled_val
+
+    if has_state and has_enabled:
+        if state_lower in {"paused", "disabled"} and enabled_val is True:
+            raise ValueError(
+                f"Contradictory cron lifecycle update: cannot set enabled=True with state={updates['state']!r}."
+            )
+        if state_lower == "scheduled" and enabled_val is False:
+            raise ValueError(
+                "Contradictory cron lifecycle update: cannot set enabled=False with state='scheduled'."
+            )
+
+    if has_enabled and enabled_val is True and has_paused_at and updates.get("paused_at"):
+        raise ValueError(
+            "Contradictory cron lifecycle update: cannot set non-empty paused_at with enabled=True."
+        )
+
+    if has_state and state_lower == "scheduled" and has_paused_at and updates.get("paused_at"):
+        raise ValueError(
+            "Contradictory cron lifecycle update: cannot set non-empty paused_at with state='scheduled'."
+        )
+
+    if has_state:
+        if state_lower in {"paused", "disabled"}:
+            updates["state"] = "paused"
+            updates["enabled"] = False
+            if not updates.get("paused_at") and not job.get("paused_at"):
+                updates["paused_at"] = _hermes_now().isoformat()
+            return
+        if state_lower == "scheduled":
+            updates["state"] = "scheduled"
+            if not unrecoverable_terminal:
+                updates["enabled"] = True
+                updates["paused_at"] = None
+                if "paused_reason" not in updates:
+                    updates["paused_reason"] = None
+            return
+        if state_lower == "completed":
+            updates["enabled"] = False
+            return
+
+    if has_enabled:
+        if enabled_val is False:
+            if not is_terminal_job(job):
+                updates["state"] = "paused"
+                if not updates.get("paused_at") and not job.get("paused_at"):
+                    updates["paused_at"] = _hermes_now().isoformat()
+        else:
+            if not unrecoverable_terminal:
+                updates["state"] = "scheduled"
+                updates["paused_at"] = None
+                if "paused_reason" not in updates:
+                    updates["paused_reason"] = None
+        return
+
+    if has_paused_at and updates.get("paused_at") and not is_terminal_job(job):
+        updates["enabled"] = False
+        updates["state"] = "paused"
+
+
 def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
                      shown_next_run: Optional[str] = None) -> dict[str, Any]:
     """*job* with *updates* applied and every update rule checked (ValueError when one fails), without
     saving: what ``update_job`` stores, so a caller can show or check an edit before it lands.
     ``shown_next_run`` is the next run the user approved: it replaces a recomputed one, unless paused."""
     job_id = str(job.get("id") or "")
+    updates = dict(updates or {})
     # ``id`` is a path component under OUTPUT_DIR — changing it would leak path-escape values.
-    bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates or {})
+    bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates)
     if bad_fields:
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
+    if "post_verify_cmd" in updates:
+        raise ValueError(
+            "post_verify_cmd is not supported; use a jailed post_verify_script under HERMES_HOME/scripts/."
+        )
+    _synchronize_lifecycle_parity(job, updates)
     _rederive_repeat_for_schedule_change(job, updates)
     _normalize_job_updates(job, updates)
     _apply_pin_update(job, updates)
@@ -2116,6 +2242,14 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
         _validate_job_mode_invariants(
             updated.get("monitor_script") or None, updated.get("monitor_url") or None,
             bool(updated.get("no_agent")), _normalize_job_optional_text(updated.get("script")))
+    if "post_verify_script" in updates and updated.get("post_verify_script"):
+        from cron.jobs_invariants import SCRIPT_IS_COMMAND_LINE_ERROR, _script_is_command_line
+        from cron.lifecycle_guard import check_gateway_lifecycle
+        from hermes_constants import display_hermes_home
+        if _script_is_command_line(updated["post_verify_script"]):
+            raise ValueError(SCRIPT_IS_COMMAND_LINE_ERROR.format(
+                scripts_dir=display_hermes_home() + "/scripts/", script=updated["post_verify_script"]))
+        check_gateway_lifecycle("", updated["post_verify_script"])
     if any(k in updates for k in _PAYLOAD_FIELDS) and job_payload_is_empty(updated):
         raise ValueError(EMPTY_PAYLOAD_ERROR)
     if {"timezone", "grace_minutes"}.intersection(updates):

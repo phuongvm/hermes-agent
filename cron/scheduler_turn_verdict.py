@@ -3,6 +3,7 @@ import logging
 from typing import Optional
 
 CRON_FAILURE_MARKER = "[CRON_FAILURE]"
+_MUTATING_APPROVAL_TOOLS = frozenset({"terminal", "write_file", "patch"})
 
 
 def _cron_failure_marker_error(text: str) -> Optional[str]:
@@ -15,15 +16,36 @@ def _cron_failure_marker_error(text: str) -> Optional[str]:
 
 
 def refused_turn_error(result: dict, final_response: str) -> Optional[str]:
-    """Only positive refusals of every attempt declare a failed turn."""
+    """Fail turns where every attempt was refused OR an unrecovered mutating approval denial occurred."""
     if _cron_failure_marker_error(final_response) is not None:
         return None
     attempted, refused = result.get("tool_calls_attempted"), result.get("tool_calls_refused")
-    if attempted is None or attempted <= 0 or refused != attempted:
-        return None
-    logging.getLogger(__name__).info("Cron turn refused tools: %s", result.get("tool_calls_refused_names") or [])
-    return ("Every tool call in this run was refused before it ran "
-            "(by a plugin, guardrail, scope, terminal guard or approval policy); no work was done.")
+    if attempted is not None and attempted > 0 and refused == attempted:
+        logging.getLogger(__name__).info("Cron turn refused tools: %s", result.get("tool_calls_refused_names") or [])
+        return ("Every tool call in this run was refused before it ran "
+                "(by a plugin, guardrail, scope, terminal guard or approval policy); no work was done.")
+
+    mutating_refusals = result.get("tool_calls_mutating_approval_refusals")
+    if isinstance(mutating_refusals, list):
+        unrecovered_tools: list[str] = []
+        for entry in mutating_refusals:
+            if (
+                isinstance(entry, dict)
+                and entry.get("reason_category") == "approval_deny"
+                and entry.get("unrecovered") is True
+            ):
+                tool_name = str(entry.get("tool") or "").strip()
+                if tool_name in _MUTATING_APPROVAL_TOOLS and tool_name not in unrecovered_tools:
+                    unrecovered_tools.append(tool_name)
+        if unrecovered_tools:
+            logging.getLogger(__name__).info(
+                "Cron turn had unrecovered mutating approval refusal(s): %s", unrecovered_tools
+            )
+            return (
+                f"Cron turn had unrecovered approval-policy refusal(s) on mutating tool(s) "
+                f"({', '.join(unrecovered_tools)}); refusing false-green completion."
+            )
+    return None
 
 
 def same_tool_failure_halt_error(result: dict, final_response: str = "") -> Optional[str]:

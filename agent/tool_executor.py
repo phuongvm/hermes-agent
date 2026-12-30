@@ -458,6 +458,7 @@ class _ManagedToolResult:
     blocked: bool
     dispatched: bool
     facts: DispatchFacts = field(default_factory=DispatchFacts)
+    block_error_type: Optional[str] = None
 
 
 class _ToolTimeoutResult(str):
@@ -662,6 +663,7 @@ def _dispatch_authorized_once(
     def _blocked(body: dict[str, Any] | None, error_type: str, decision=None) -> str:
         _advance_start_order()
         state.blocked = True
+        state.block_error_type = error_type
         return _blocked_tool_result(agent, ref, block_body=body, block_error_type=error_type, guardrail_decision=decision)
 
     # Deny-by-default for a hosted scope, before plugin hooks, guardrails or any executor: every
