@@ -22,6 +22,7 @@ import importlib.util
 import inspect
 import itertools
 import logging
+import math
 import os
 import signal
 import sys
@@ -420,6 +421,15 @@ class HostRuntime:
     def interrupted(self) -> bool:
         """``hermes_sdk.providers.interrupted``: the interrupt of the Hermes thread this request serves."""
         return serving_request() is not None and self.channel.call("interrupted", {}) is True
+
+    def remaining_budget(self) -> Optional[float]:
+        """``hermes_sdk.providers.remaining_budget``: remaining monotonic seconds of the Hermes call this request serves."""
+        if serving_request() is None:
+            return None
+        budget = self.channel.call("remaining_budget", {})
+        if isinstance(budget, (int, float)) and not isinstance(budget, bool) and math.isfinite(budget):
+            return max(0.0, float(budget))
+        return None
 
     def spawn(self, coro: Any, *, name: Optional[str] = None) -> Any:
         if not inspect.iscoroutine(coro):
@@ -1131,6 +1141,7 @@ def main() -> int:
     plugin_events._session_event_forwarder = runtime.session_event
     from hermes_sdk import providers as sdk_providers
     sdk_providers._remote_interrupt = runtime.interrupted
+    sdk_providers._remote_remaining_budget = runtime.remaining_budget
     runtime.channel.start()
     runtime.stopped.wait()
     runtime.close_asgi_clients()

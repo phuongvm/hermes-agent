@@ -110,6 +110,7 @@ __all__ = [
     "interrupted",
     "is_page_value",
     "normalize_reference_images",
+    "remaining_budget",
     "resolve_aspect_ratio",
     "resolve_output_format",
     "save_b64_image",
@@ -133,6 +134,21 @@ def interrupted() -> bool:
         return _remote_interrupt()
     module = sys.modules.get("tools.context")  # not loaded: nothing can have been interrupted
     return module is not None and module.is_interrupted()
+
+
+_remote_remaining_budget: Callable[[], float | None] | None = None
+"""Set only in the plugin host process, where the tool deadline lives in Hermes."""
+
+
+def remaining_budget() -> float | None:
+    """Remaining monotonic budget in seconds for the call running on this thread, or ``None`` when unbounded.
+
+    ``None`` outside a bounded call from Hermes, and on a thread the provider started itself.
+    """
+    if _remote_remaining_budget is not None:
+        return _remote_remaining_budget()
+    module = sys.modules.get("tools.context")  # not loaded: no tool budget can have been bound
+    return None if module is None else module.remaining_tool_budget()
 
 
 def _exports() -> dict[str, tuple[str, str]]:

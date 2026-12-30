@@ -31,6 +31,7 @@ import importlib
 import io
 import itertools
 import logging
+import math
 import os
 import secrets
 import subprocess
@@ -57,6 +58,10 @@ if TYPE_CHECKING:
     from hermes_cli.plugins_manifest import PluginManifest
 
 logger = logging.getLogger("hermes_cli.plugins")
+
+_host_rpc_deadline: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "plugin_host_rpc_deadline", default=None,
+)
 
 _HOST_MODULE = "hermes_cli.plugin_host_child"
 _START_TIMEOUT_SECS = 30.0
@@ -794,7 +799,12 @@ class PluginHost:
         """``returns`` is the type a core ABC declares for the result; the reply is rebuilt as it. ``before_send``
         runs once the queued releases are flushed, right before *method* is sent."""
         channel = self._channel
-        deadline = time.monotonic() + timeout if timeout is not None else None
+        timeout_f = (
+            float(timeout)
+            if timeout is not None and not isinstance(timeout, bool) and math.isfinite(float(timeout))
+            else None
+        )
+        deadline = time.monotonic() + timeout_f if timeout_f is not None else None
         try:
             if channel is None:
                 raise PluginHostUnavailable("not started")
@@ -804,12 +814,23 @@ class PluginHost:
                 self._maybe_sync_env()
             if self._releases:
                 released, self._releases = self._releases, []
-                channel.call("release", {"refs": released}, timeout=timeout)
+                release_timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                channel.call("release", {"refs": released}, timeout=release_timeout)
             if before_send is not None:
                 before_send()
-            timeout = max(0, deadline - time.monotonic()) if deadline is not None else None
+            call_timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else None
             resolve = functools.partial(self._resolve_result_ref, base=_host_object_base(returns))
-            return restore(decode(channel.call(method, params, timeout=timeout), resolve), returns)
+            enclosing_deadline = _host_rpc_deadline.get()
+            effective_deadline = (
+                deadline if enclosing_deadline is None
+                else (enclosing_deadline if deadline is None else min(enclosing_deadline, deadline))
+            )
+            token = _host_rpc_deadline.set(effective_deadline)
+            try:
+                raw_reply = channel.call(method, params, timeout=call_timeout)
+            finally:
+                _host_rpc_deadline.reset(token)
+            return restore(decode(raw_reply, resolve), returns)
         except PluginHostUnavailable as exc:
             raise PluginHostUnavailable(self._exit_reason()) from exc
 
@@ -918,6 +939,16 @@ class PluginHost:
         if method == "interrupted":
             from tools.context import is_interrupted
             return is_interrupted()
+        if method == "remaining_budget":
+            from tools.context import remaining_tool_budget
+            budgets: list[float] = []
+            outer = remaining_tool_budget()
+            if outer is not None and math.isfinite(outer):
+                budgets.append(max(0.0, float(outer)))
+            rpc_deadline = _host_rpc_deadline.get()
+            if rpc_deadline is not None and math.isfinite(rpc_deadline):
+                budgets.append(max(0.0, rpc_deadline - time.monotonic()))
+            return min(budgets) if budgets else None
         if method == "dispose":
             handle = self._handles.pop(int(params["handle"]), None)
             if handle is not None:

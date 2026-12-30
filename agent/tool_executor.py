@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import contextvars
 import copy
 import importlib
 import json
@@ -60,7 +61,9 @@ from terminal_backends.lifecycle import get_active_env
 from tools.arg_coercion import coerce_tool_args
 from tools.connectors.dispatch_facts import DispatchFacts, collect_dispatch_facts
 from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforcing
-from tools.context import bound_call_abandoned, bound_tool_progress, hosted_tool_refusal, propagate_context_to_thread
+from tools.context import (
+    bound_call_abandoned, bound_remaining_budget, bound_tool_progress, hosted_tool_refusal, propagate_context_to_thread,
+)
 from gateway.codex_readonly_guard import codex_peer_readonly_tool_refusal
 from tools.results import (
     BudgetConfig, DEFAULT_BUDGET, budget_for_context_window, enforce_turn_budget,
@@ -735,8 +738,10 @@ def _dispatch_authorized_once(
             return _blocked({"error": codex_refusal}, "codex_peer_readonly_refused")
         state.dispatched = True
         ref.args = args
-        from agent.terminal_approval_batch import prepare_current_terminal
+        from agent.terminal_approval_batch import _slot as prepared_terminal_slot, prepare_current_terminal
         prepare_current_terminal(ref)
+        prepared_slot = prepared_terminal_slot.get()
+        prepared_budget = getattr(prepared_slot, "_remaining_budget", None) if prepared_slot is not None else None
         # Before the start is announced: a call refused here never ran, so it must not show as started.
         if (dispatch_refusal := refuse_unrecorded_dispatch(agent, ref)) is not None:
             return _blocked(dispatch_refusal, dispatch_refusal["error"])
@@ -752,6 +757,7 @@ def _dispatch_authorized_once(
         from tools.mcp.elicitation import bound_form_asker
         with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_dispatch_facts() as facts, \
                 bound_form_asker(getattr(agent, "clarify_callback", None)), session_worktrees.recording_nested_calls(agent), \
+                (bound_remaining_budget(prepared_budget) if callable(prepared_budget) else contextlib.nullcontext()), \
                 enforcing(approved):
             try:
                 if receipt := fenced_refusal(_sid, ref.name, ref.args):
@@ -954,17 +960,49 @@ def _run_sequential_tool_execution_middleware(
         ref.middleware_kwargs(), execute=execute, scope_block=scope_block,
         display_index=display_index, emit_tool_start=emit_tool_start,
     )
-    from agent.terminal_approval_batch import take_prepared_call
+    from agent.terminal_approval_batch import _batch as prepared_terminal_batch, take_prepared_call
+    deadline: float | None = None
+    authorization_gate: _ConcurrentToolAuthorizationGate | None = None
+
+    def _remaining_budget() -> float | None:
+        if deadline is None:
+            return None
+        excluded = authorization_gate.excluded_seconds() if authorization_gate is not None else 0.0
+        return max(0.0, deadline + excluded - time.monotonic())
+
+    active_batch = prepared_terminal_batch.get()
+    if active_batch is not None and timeout_s is not None:
+        authorization_gate = getattr(active_batch, "authorization_gate", None)
+        deadline = time.monotonic() + timeout_s
+        for candidate_slot in getattr(active_batch, "slots", ()) or ():
+            parsed = getattr(candidate_slot, "parsed", None)
+            if parsed is not None and parsed.ref(active_batch.task_id).call_id == tool_call_id and not getattr(candidate_slot, "claimed", False):
+                with contextlib.suppress(AttributeError, TypeError):
+                    candidate_slot._remaining_budget = _remaining_budget
+                break
+    prepared_budgets = _prepared_sequential_budgets.get()
+    if prepared_budgets is not None and tool_call_id and deadline is not None:
+        prepared_budgets[tool_call_id] = _remaining_budget
+
     prepared = take_prepared_call(tool_call_id)
     if prepared is not None:
         authorization_gate = prepared.batch.authorization_gate
         executor = prepared.batch.executor
         worker_tid, post_claim = prepared.tids, prepared.post_claim
         future = prepared.future
+        if deadline is None and timeout_s is not None:
+            deadline = time.monotonic() + timeout_s
+        if deadline is not None:
+            if prepared_budgets is not None and tool_call_id:
+                prepared_budgets[tool_call_id] = _remaining_budget
+            with contextlib.suppress(AttributeError, TypeError):
+                prepared._remaining_budget = _remaining_budget
     else:
+        deadline = None
         authorization_gate = None
     if function_name in _NEVER_PARALLEL_TOOLS:
-        return _run_agent_tool_execution_middleware(agent, **kwargs)
+        with bound_remaining_budget(None):
+            return _run_agent_tool_execution_middleware(agent, **kwargs)
 
     from agent.daemon_pool import DaemonThreadPoolExecutor
 
@@ -972,6 +1010,7 @@ def _run_sequential_tool_execution_middleware(
         authorization_gate = _ConcurrentToolAuthorizationGate()
         worker_tid: list[int] = []
         post_claim = _TerminalPostClaim()
+        deadline = time.monotonic() + timeout_s if timeout_s is not None else None
 
     def _run() -> _ManagedToolResult:
         with _registered_tool_worker(agent) as tid, _bound_post_claim(post_claim):
@@ -982,8 +1021,8 @@ def _run_sequential_tool_execution_middleware(
         ref.trace = []
     if prepared is None:
         executor = DaemonThreadPoolExecutor(max_workers=1)
-        future = executor.submit(propagate_context_to_thread(_run))
-    deadline = time.monotonic() + timeout_s if timeout_s is not None else None
+        with bound_remaining_budget(_remaining_budget):
+            future = executor.submit(propagate_context_to_thread(_run))
     started = time.monotonic()
     abandoned = False
     try:
@@ -1400,6 +1439,11 @@ class _ConcurrentBatch:
     def past_deadline(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline + self.authorization_gate.excluded_seconds()
 
+    def remaining_budget(self) -> float | None:
+        if self.deadline is None:
+            return None
+        return max(0.0, self.deadline + self.authorization_gate.excluded_seconds() - time.monotonic())
+
     def _begin_before_deadline(self, index: int, start_gate: _WorkerStartOnce):
         """``start_gate.advance`` that refuses a dispatch once the deadline passed: the turn thread may be
         inside ``on_progress`` then, so a worker freed meanwhile must not start a queued call."""
@@ -1494,24 +1538,25 @@ class _ConcurrentBatch:
         carries turn ContextVars and thread-local approval/sudo callbacks into the worker."""
         futures = []
         future_to_index = {}
-        for submit_index, i in enumerate(runnable):
-            try:
-                f = executor.submit(propagate_context_to_thread(self.run_worker), i, submit_index)
-            except RuntimeError as submit_error:
-                if not interpreter_shutting_down(submit_error):
-                    raise
-                skipped = runnable[submit_index:]
-                logger.warning(
-                    "interpreter shutdown while scheduling concurrent tools; skipping %d unsubmitted tool(s)", len(skipped),
-                )
-                for skipped_i in skipped:
-                    ref = self.parsed_calls[skipped_i].ref(self.effective_task_id)
-                    if self.results[skipped_i] is None:
-                        result = f"Error executing tool '{ref.name}': Python interpreter is shutting down; tool was not started"
-                        self.results[skipped_i] = _ToolOutcome(ref, result, 0.0, True, False)
-                break
-            futures.append(f)
-            future_to_index[f] = i
+        with bound_remaining_budget(self.remaining_budget):
+            for submit_index, i in enumerate(runnable):
+                try:
+                    f = executor.submit(propagate_context_to_thread(self.run_worker), i, submit_index)
+                except RuntimeError as submit_error:
+                    if not interpreter_shutting_down(submit_error):
+                        raise
+                    skipped = runnable[submit_index:]
+                    logger.warning(
+                        "interpreter shutdown while scheduling concurrent tools; skipping %d unsubmitted tool(s)", len(skipped),
+                    )
+                    for skipped_i in skipped:
+                        ref = self.parsed_calls[skipped_i].ref(self.effective_task_id)
+                        if self.results[skipped_i] is None:
+                            result = f"Error executing tool '{ref.name}': Python interpreter is shutting down; tool was not started"
+                            self.results[skipped_i] = _ToolOutcome(ref, result, 0.0, True, False)
+                    break
+                futures.append(f)
+                future_to_index[f] = i
         return futures, future_to_index
 
     def _running_names(self, not_done, future_to_index) -> list[str]:
@@ -1915,11 +1960,30 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
     return True
 
 
+_prepared_sequential_budgets: contextvars.ContextVar[Optional[dict[str, Callable[[], Optional[float]]]]] = (
+    contextvars.ContextVar("hermes_prepared_sequential_budgets", default=None)
+)
+
+
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
-    from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
+    from agent.terminal_approval_batch import _slot as prepared_terminal_slot, terminal_approval_batch, terminal_approval_runs
     for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
-        with terminal_approval_batch(agent, calls, messages, effective_task_id):
-            _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
+        prepared_budgets: dict[str, Callable[[], Optional[float]]] = {}
+
+        def _prepared_remaining_budget(budgets=prepared_budgets) -> Optional[float]:
+            slot = prepared_terminal_slot.get()
+            if slot is None:
+                return None
+            call_id = slot.parsed.ref(slot.batch.task_id).call_id
+            getter = budgets.get(call_id)
+            return None if getter is None else getter()
+
+        token = _prepared_sequential_budgets.set(prepared_budgets)
+        try:
+            with bound_remaining_budget(_prepared_remaining_budget), terminal_approval_batch(agent, calls, messages, effective_task_id):
+                _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
+        finally:
+            _prepared_sequential_budgets.reset(token)
         if getattr(agent, "_incremental_persistence_failed", False):
             return
     if finalize:

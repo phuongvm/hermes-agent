@@ -59,6 +59,7 @@ import concurrent.futures
 import contextlib
 import contextvars
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Generator
@@ -109,6 +110,36 @@ def bound_call_abandoned(event: threading.Event) -> Generator[None]:
         yield
     finally:
         call_abandoned.reset(token)
+
+
+RemainingBudgetGetter = Callable[[], Optional[float]]
+_remaining_budget: contextvars.ContextVar[Optional[RemainingBudgetGetter]] = contextvars.ContextVar(
+    "hermes_remaining_tool_budget", default=None,
+)
+
+
+@contextlib.contextmanager
+def bound_remaining_budget(getter: Optional[RemainingBudgetGetter]) -> Generator[None, None, None]:
+    """Bind *getter* as the running tool call's remaining monotonic budget (seconds) for the block."""
+    token = _remaining_budget.set(getter)
+    try:
+        yield
+    finally:
+        _remaining_budget.reset(token)
+
+
+def remaining_tool_budget() -> Optional[float]:
+    """Remaining monotonic budget in seconds for the active tool call, or ``None`` when unbounded."""
+    getter = _remaining_budget.get()
+    if getter is None:
+        return None
+    budget = getter()
+    if budget is None or isinstance(budget, bool):
+        return None
+    budget_f = float(budget)
+    if not math.isfinite(budget_f):
+        return None
+    return max(0.0, budget_f)
 
 
 def set_interrupt(active: bool, thread_id: int | None = None, *, reason: str | None = None) -> None:
