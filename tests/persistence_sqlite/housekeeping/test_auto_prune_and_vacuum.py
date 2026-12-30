@@ -131,6 +131,86 @@ class TestVacuum:
         assert result["vacuumed"] is True
         assert vacuum_calls == [True]
 
+    # ── stranded freelist: an earlier pass freed pages but skipped VACUUM ─────
+
+    def test_stranded_freelist_vacuums_on_a_later_pass_that_prunes_nothing(self, db, store, admin, monkeypatch):
+        """A pass whose VACUUM was skipped (holders) leaves the freed pages stranded: a later pass that prunes
+        nothing still VACUUMs once the vacuum interval passed and the freelist ratio is over the gate."""
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(0))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: 0.5)
+        monkeypatch.setattr(admin, "vacuum_blockers", lambda: ())
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+
+        result = _maintain(store, admin, min_interval_hours=0)
+
+        assert result["pruned"] == 0
+        assert result["reaped_open_empty"] == 0
+        assert result["freelist_ratio"] == 0.5
+        assert result["vacuumed"] is True
+        assert vacuum_calls == [True]
+        assert db.get_meta("last_vacuum") is not None
+
+    def test_nothing_pruned_low_freelist_skips_vacuum_without_reporting_a_ratio(self, db, store, admin, monkeypatch):
+        """Backward-compatible result for the common empty pass: no VACUUM considered, no ``freelist_ratio`` key."""
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(0))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: 0.10)
+        blocker_calls = []
+        monkeypatch.setattr(admin, "vacuum_blockers", lambda: blocker_calls.append(True) or ())
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+
+        result = _maintain(store, admin, min_interval_hours=0)
+
+        assert result == {"skipped": False, "pruned": 0, "reaped_open_empty": 0, "closed": 0, "vacuumed": False}
+        assert blocker_calls == []
+        assert vacuum_calls == []
+        assert db.get_meta("last_vacuum") is None
+
+    def test_nothing_pruned_unknown_freelist_ratio_skips_vacuum(self, db, store, admin, monkeypatch):
+        """With nothing freed, an unreadable ratio is no evidence of stranded pages: no VACUUM."""
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(0))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: None)
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+
+        result = _maintain(store, admin, min_interval_hours=0)
+
+        assert result["vacuumed"] is False
+        assert "freelist_ratio" not in result
+        assert vacuum_calls == []
+
+    def test_stranded_freelist_still_skips_while_holders_block(self, db, store, admin, monkeypatch):
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(0))
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: 0.5)
+        monkeypatch.setattr(admin, "vacuum_blockers", lambda: ((4242, "state.db-wal"),))
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+
+        result = _maintain(store, admin, min_interval_hours=0)
+
+        assert result["vacuumed"] is False
+        assert result["freelist_ratio"] == 0.5
+        assert result["vacuum_skipped_holders"] == 1
+        assert vacuum_calls == []
+        assert db.get_meta("last_vacuum") is None
+
+    def test_stranded_freelist_respects_vacuum_interval(self, db, store, admin, monkeypatch):
+        """Inside the vacuum interval the ratio is not even probed."""
+        monkeypatch.setattr(store.maintenance, "prune_sessions", lambda **_kwargs: PruneResult(0))
+        ratio_calls = []
+        monkeypatch.setattr(admin, "freelist_ratio", lambda: ratio_calls.append(True) or 0.5)
+        db.set_meta("last_vacuum", str(time.time()))
+        vacuum_calls = []
+        monkeypatch.setattr(admin, "vacuum", lambda: vacuum_calls.append(True))
+
+        result = _maintain(store, admin, min_interval_hours=0, min_vacuum_interval_days=30)
+
+        assert result["vacuumed"] is False
+        assert "freelist_ratio" not in result
+        assert ratio_calls == []
+        assert vacuum_calls == []
+
     def test_freelist_ratio_reads_real_pragmas(self, db, admin):
         """Real-DB check: freeing most of the file pushes the ratio past the gate."""
         from session_retention import AUTO_VACUUM_MIN_FREELIST_RATIO

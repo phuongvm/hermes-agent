@@ -200,7 +200,7 @@ def run_auto_prune_and_vacuum(
 
     Only a completed regular prune stamps ``last_auto_prune`` to start the ``min_interval_hours`` throttle. Stale-open reconciliation: cron, kanban, subagent and one-shot CLI rows never set ``ended_at`` when their process dies and prune only deletes ended rows, so after pruning, open rows from ``AUTO_PRUNE_STALE_OPEN_SOURCES`` older than ``retention_days`` are closed (``startup_orphan_reap``); they stay resumable and age from their close. Untitled, message-less open rows of the fire-driven subset ``STALE_OPEN_EMPTY_SOURCES`` hold nothing to resume, so they are deleted outright once ``STALE_OPEN_EMPTY_MIN_AGE`` old and equally idle (``reaped_open_empty``) instead of waiting out the sweep. Transcript files of pruned sessions under *sessions_dir* are removed in the same sweep. Messaging and UI sources are never touched here.
 
-    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, no other holder blocks it and the freelist ratio is above ``min_vacuum_freelist_ratio``. Without it, the lock and VACUUM steps are skipped. Returns ``{"skipped", "pruned", "reaped_open_empty", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it and ``"error"`` on failure.
+    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed (or, with none freed, pages an earlier pass freed are still stranded above the ratio gate), ``min_vacuum_interval_days`` passed since ``last_vacuum``, no other holder blocks it and the freelist ratio is above ``min_vacuum_freelist_ratio``. Without it, the lock and VACUUM steps are skipped. Returns ``{"skipped", "pruned", "reaped_open_empty", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it and ``"error"`` on failure.
     """
     result: dict[str, Any] = {"skipped": False, "pruned": 0, "reaped_open_empty": 0, "closed": 0, "vacuumed": False}
     if retention_days is None or retention_days < 0:
@@ -262,12 +262,16 @@ def run_auto_prune_and_vacuum(
             respect_gateway_heartbeats=False,  # state-owned lifecycles, not gateway heartbeats
         )
         result["closed"] = len(closed)
-        # VACUUM only if rows were freed, the time throttle passed AND the
-        # freelist ratio passed: it holds an exclusive lock for a full rewrite.
+        # VACUUM only if the time throttle passed, rows were freed (or an earlier pass left pages
+        # stranded) AND the freelist ratio passed: it holds an exclusive lock for a full rewrite.
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))
         vacuum_due = since_vacuum is None or since_vacuum >= min_vacuum_interval_days * 86400
-        if admin is not None and vacuum and pruned + reaped_count > 0 and vacuum_due:
-            result["freelist_ratio"] = ratio = admin.freelist_ratio()
+        ratio = admin.freelist_ratio() if admin is not None and vacuum and vacuum_due else None
+        # Stranded freelist: a pass that freed rows but skipped VACUUM (holders) stamps the prune
+        # throttle, so later passes prune nothing; the ratio alone then says whether a rewrite pays off.
+        stranded = ratio is not None and ratio > min_vacuum_freelist_ratio
+        if admin is not None and vacuum and vacuum_due and (pruned + reaped_count > 0 or stranded):
+            result["freelist_ratio"] = ratio
             # VACUUM retires the store generation another writer still holds, which every agent
             # then refuses turns in: automatic maintenance only ever SKIPS while a holder exists.
             holders = admin.vacuum_blockers()
@@ -294,7 +298,7 @@ def run_auto_prune_and_vacuum(
         # Throttle completed passes, including empty ones, but not a deferred batch or cleanup.
         if not outcome.incomplete:
             store.state_meta.set("last_auto_prune", str(now))
-        if closed or pruned > 0 or reaped_count > 0:
+        if closed or pruned > 0 or reaped_count > 0 or result["vacuumed"]:
             logger.info("state.db auto-maintenance: closed %d stale open session(s), "
                         "pruned %d session(s) inactive for %d days%s",
                         len(closed), pruned, retention_days, " + VACUUM" if result["vacuumed"] else "")

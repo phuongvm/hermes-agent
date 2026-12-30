@@ -269,7 +269,20 @@ def test_run_auto_prune_without_pruned_rows_never_considers_vacuum(backend, scop
     admin = _Admin()
     assert _prune(store, scope_a, admin, retention_days=90) == {"skipped": False, "pruned": 0, "reaped_open_empty": 0, "closed": 0, "vacuumed": False}
     assert events == [["collect", []]]
-    assert admin.calls == ["acquire", ("release", "lock-1")]
+    # CONTRACT: when vacuum is due, the ratio is probed once to detect pages left stranded by an earlier pass, but a
+    # low ratio stops there: neither vacuum_blockers/vacuum nor result["freelist_ratio"] runs.
+    assert admin.calls == ["acquire", "freelist_ratio", ("release", "lock-1")]
+
+
+def test_run_auto_prune_without_pruned_rows_vacuums_stranded_freelist(backend, scope_a, events):
+    store = backend.open(scope_a)
+    _seed(store, _payload("s-young", NOW, NOW, "done"))
+    admin = _Admin(ratio=0.5)
+    assert _prune(store, scope_a, admin, retention_days=90) == {
+        "skipped": False, "pruned": 0, "reaped_open_empty": 0, "closed": 0, "vacuumed": True, "freelist_ratio": 0.5}
+    assert events == [["collect", []]]
+    assert admin.calls == ["acquire", "freelist_ratio", "vacuum_blockers", "vacuum", ("release", "lock-1")]
+    assert store.state_meta.get("last_vacuum") is not None
 
 
 @pytest.mark.parametrize(("admin", "expected"), [

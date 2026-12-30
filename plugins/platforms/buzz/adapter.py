@@ -404,7 +404,9 @@ async def _exec_buzz(
 ) -> tuple[int, str, str]:
     """Run the buzz CLI (argv, never a shell) -> ``(rc, stdout, stderr)``. Key travels via env only."""
     from terminal_backends.local import hermes_subprocess_env
-    env = hermes_subprocess_env()  # a third-party CLI: its own key only, never Hermes' credentials
+    # Building the sanitized env reads secret manifests and registries synchronously (a 6.9s event-loop stall was
+    # logged on the WS discovery path): build it in a worker thread; ``to_thread`` carries the caller's ContextVars.
+    env = await asyncio.to_thread(hermes_subprocess_env)  # a third-party CLI: its own key only, never Hermes' credentials
     env["HOME"] = env["HERMES_REAL_HOME"]  # its own config and credentials file live under the user's HOME
     env["BUZZ_RELAY_URL"] = relay_url
     env["BUZZ_PRIVATE_KEY"] = private_key
@@ -692,8 +694,11 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
 
     async def _run_cli(self, args: list[str], *, input_text: Optional[str] = None) -> tuple[int, str, str]:
         if not self._private_key:
-            self._private_key = _resolve_private_key(self._extra)
-            self._auth_tag = _resolve_auth_tag(self._extra)
+            # Scoped-secret and credentials-file reads block: resolve in a worker thread (``to_thread`` carries the
+            # secret-scope ContextVars) and publish key and tag together so no concurrent call sees one without the other.
+            extra = self._extra
+            self._private_key, self._auth_tag = await asyncio.to_thread(
+                lambda: (_resolve_private_key(extra), _resolve_auth_tag(extra)))
         return await _exec_buzz(self.cli_path, args, relay_url=self.relay_url, private_key=self._private_key,
                                 auth_tag=self._auth_tag, input_text=input_text)
 
