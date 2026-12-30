@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 from dataclasses import dataclass
 import email.message
+import gc
 import http.client
 import importlib
 import io
@@ -15,11 +16,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import queue
 import socket
 import ssl
-from threading import Thread
+from threading import Event, Thread
 from typing import Any
 import urllib.error
 import urllib.request
 import urllib.response
+import weakref
 
 import pytest
 
@@ -1138,27 +1140,55 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
     server = _server()
     _RecordingHandler.requests = []
     try:
-        # Part 1: Installed HTTPHandler transmits POST bytes via per-instance do_open, then raises tagged DNS timeout -> 0 retries.
-        class _SendThenFailTransport(urllib.request.HTTPHandler):
+        # Part 1 (Variant A): Custom BaseHandler transmits POST directly via http.client.HTTPConnection,
+        # then hits a real Hermes pre-connect DNS timeout on a follow-up status check -> 0 parent retries.
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, family=0, type=0, proto=0, flags=0: (
+                (_ for _ in ()).throw(_make_tagged_dns_timeout("localhost"))
+                if host == "localhost"
+                else [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+            ),
+        )
+
+        class _DirectHttpConnectionTransport(urllib.request.BaseHandler):
+            handler_order = 490
+
             def http_open(self, req):
-                with super().http_open(req) as resp:
-                    resp.read()
-                raise urllib.error.URLError(_make_tagged_dns_timeout("127.0.0.1"))
+                conn = http.client.HTTPConnection("localhost", server.server_port, timeout=5.0)
+                conn.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                conn.sock.connect(("127.0.0.1", server.server_port))
+                try:
+                    conn.request("POST", "/sink", body=req.data or b"{}", headers={"Content-Length": "2"})
+                    conn.getresponse().read()
+                finally:
+                    conn.close()
+                status_conn = http.client.HTTPConnection("localhost", server.server_port, timeout=5.0)
+                try:
+                    status_conn.request("GET", "/status")
+                except OSError as err:
+                    raise urllib.error.URLError(err) from err
+                finally:
+                    status_conn.close()
 
         monkeypatch.setattr(
             urllib.request,
             "_opener",
-            urllib.request.build_opener(_SendThenFailTransport()),
+            urllib.request.build_opener(_DirectHttpConnectionTransport()),
         )
-        req_sent = urllib.request.Request(
-            f"http://127.0.0.1:{server.server_port}/sink",
-            data=b"{}",
-            method="POST",
-        )
-        with pytest.raises(urllib.error.URLError):
-            open_tls_or_loopback_url(req_sent, timeout=10.0)
-        assert slept == []
-        assert len(_RecordingHandler.requests) == 1
+        for opener_fn in (open_credentialed_url, open_tls_or_loopback_url):
+            _RecordingHandler.requests = []
+            slept.clear()
+            req_sent = urllib.request.Request(
+                f"http://localhost:{server.server_port}/sink",
+                data=b"{}",
+                method="POST",
+            )
+            with pytest.raises((urllib.error.URLError, TimeoutError)):
+                opener_fn(req_sent, timeout=10.0)
+            assert slept == []
+            assert len(_RecordingHandler.requests) == 1
 
         # Part 2 (A1-H4 + A1-H6 + Real HTTPHandler pre-connect DNS timeout E2E):
         # Foreign handler implements recognized http_request/https_request callbacks so OpenerDirector registers it,
@@ -1522,6 +1552,315 @@ def test_urllib_hooks_preserve_event_loop_sync_dns_caller_attribution(
         assert len(warns) == 2, f"Expected 2 distinct caller warnings, got {warns}"
         assert any("_caller_alpha" in w for w in warns)
         assert any("_caller_beta" in w for w in warns)
-        assert all("_tracked_http_send" not in w for w in warns)
+        assert all(
+            hook_name not in w
+            for w in warns
+            for hook_name in ("_instance_send", "_tracked_do_open", "_tracked_opener_open", "_tracked_http_send")
+        )
     finally:
+        hb.invalidate_dns_cache()
+
+
+def test_custom_http_handler_do_open_receives_real_http_connection_subclass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex v14 A1-B3: Installed HTTPHandler overriding do_open() receives a real HTTPConnection class (issubclass + class attrs intact)."""
+    server = _server()
+    inspected_classes: list[type] = []
+
+    class _ClassInspectingHTTPHandler(urllib.request.HTTPHandler):
+        def do_open(self, http_class, req, **http_conn_args):
+            assert isinstance(http_class, type)
+            assert issubclass(http_class, http.client.HTTPConnection)
+            assert hasattr(http_class, "default_port")
+            inspected_classes.append(http_class)
+            return super().do_open(http_class, req, **http_conn_args)
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(_ClassInspectingHTTPHandler()),
+    )
+    try:
+        for fn in (
+            lambda r: open_credentialed_url(r, timeout=5.0),
+            lambda r: open_tls_or_loopback_url(r, timeout=5.0),
+            lambda r: urllib.request.urlopen(r, timeout=5.0),
+        ):
+            req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/ok")
+            with fn(req) as resp:
+                assert resp.status == 200
+        assert len(inspected_classes) == 3
+    finally:
+        server.shutdown()
+
+
+def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex v14 A1-B4: Discarded HTTPError 503 exceptions with open streams are never retained in _EXCEPTION_PROVENANCE_RING."""
+    class _TrackableStream(io.BytesIO):
+        pass
+
+    class _Http503Handler(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            stream = _TrackableStream(b"service unavailable")
+            stream_refs.append(weakref.ref(stream))
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", email.message.Message(), stream)
+
+    stream_refs: list[weakref.ReferenceType[_TrackableStream]] = []
+    request_refs: list[weakref.ReferenceType[urllib.request.Request]] = []
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _Http503Handler()),
+    )
+
+    def _run_151_discarded_503s() -> None:
+        callers = (
+            lambda r: open_credentialed_url(r, timeout=5.0),
+            lambda r: open_tls_or_loopback_url(r, timeout=5.0),
+            lambda r: urllib.request.urlopen(r, timeout=5.0),
+        )
+        for idx in range(151):
+            req = urllib.request.Request(f"https://relay.example.test/fail-{idx}", data=b"payload", method="POST")
+            request_refs.append(weakref.ref(req))
+            try:
+                callers[idx % 3](req)
+            except urllib.error.HTTPError:
+                pass
+            del req
+
+    _run_151_discarded_503s()
+    gc.collect()
+    alive_streams = sum(1 for ref in stream_refs if ref() is not None)
+    alive_requests = sum(1 for ref in request_refs if ref() is not None)
+    assert alive_streams == 0
+    assert alive_requests == 0
+    assert len(urllib_security._EXCEPTION_PROVENANCE_RING) == 0
+
+
+@pytest.mark.parametrize("attach_parent", [False, True])
+@pytest.mark.parametrize("parent_opener", [open_credentialed_url, open_tls_or_loopback_url])
+@pytest.mark.parametrize("child_opener", [open_credentialed_url, open_tls_or_loopback_url])
+def test_prewarmed_executor_post_with_separate_status_handler_never_replays_across_all_openers(
+    monkeypatch: pytest.MonkeyPatch,
+    attach_parent: bool,
+    parent_opener,
+    child_opener,
+) -> None:
+    """Codex v14 A2-B1 Variant B: Prewarmed ThreadPoolExecutor delegating accepted POST + separate HTTPHandler() status GET hitting DNS timeout MUST perform 0 parent retries."""
+    hb = _live_bootstrap()
+    hb.invalidate_dns_cache()
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+
+    wire_bodies: list[bytes] = []
+    post_count = {"n": 0}
+    status_dns_calls = {"n": 0}
+
+    class _FakeAcceptedSocket:
+        def __init__(self) -> None:
+            self._reply = io.BytesIO(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 17\r\nConnection: close\r\n\r\n"
+                b'{"accepted":true}'
+            )
+
+        def sendall(self, data: bytes) -> None:
+            wire_bodies.append(bytes(data))
+
+        def makefile(self, mode: str = "rb", *_args, **_kwargs):
+            return self._reply
+
+        def close(self) -> None:
+            pass
+
+    class _InMemoryAcceptedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = _FakeAcceptedSocket()  # type: ignore[assignment]
+
+    class _InnerPostTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def http_open(self, req):
+            post_count["n"] += 1
+            conn = _InMemoryAcceptedHTTPConnection("localhost", 80, timeout=req.timeout)
+            try:
+                conn.request("POST", "/push-inner", body=req.data or b"")
+                body = conn.getresponse().read()
+            finally:
+                conn.close()
+            resp = urllib.response.addinfourl(io.BytesIO(body), email.message.Message(), req.full_url, code=202)
+            resp.msg = "Accepted"
+            return resp
+
+    def _timeout_dns(host, port, family=0, type=0, proto=0, flags=0):
+        status_dns_calls["n"] += 1
+        raise _make_tagged_dns_timeout("localhost")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _timeout_dns)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as prewarmed_executor:
+        # Pre-warm worker thread BEFORE entering parent_opener so no Thread.start() fires during http_open.
+        assert prewarmed_executor.submit(lambda: "warm").result(timeout=5.0) == "warm"
+
+        class _PrewarmedForwardingHandler(urllib.request.BaseHandler):
+            handler_order = 490
+
+            def _send_post_in_prewarmed_worker(self, payload: bytes | None, req_timeout: Any) -> None:
+                inner_opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}), _InnerPostTransport()
+                )
+                monkeypatch.setattr(urllib.request, "_opener", inner_opener)
+                inner_post = urllib.request.Request(
+                    "http://localhost/push-inner",
+                    data=payload,
+                    headers={"Authorization": "Bearer secret"},
+                    method="POST",
+                )
+                with child_opener(inner_post, timeout=req_timeout) as resp:
+                    resp.read()
+
+            def http_open(self, req):
+                prewarmed_executor.submit(
+                    self._send_post_in_prewarmed_worker, req.data, req.timeout
+                ).result(timeout=10.0)
+                separate_http = urllib.request.HTTPHandler()
+                status_req = urllib.request.Request(
+                    "http://localhost/status",
+                    headers={"Host": "localhost"},
+                    method="GET",
+                )
+                status_req.timeout = req.timeout  # type: ignore[attr-defined]
+                if attach_parent:
+                    separate_http.add_parent(self.parent)
+                    status_req = separate_http.http_request(status_req)  # type: ignore[attr-defined]
+                return separate_http.http_open(status_req)
+
+        monkeypatch.setattr(
+            urllib.request,
+            "_opener",
+            urllib.request.build_opener(_PrewarmedForwardingHandler()),
+        )
+        try:
+            parent_req = urllib.request.Request(
+                "http://localhost/push",
+                data=b'{"notification":"prewarmed-once"}',
+                headers={"Authorization": "Bearer secret"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.URLError):
+                parent_opener(parent_req, timeout=15.0)
+
+            assert post_count["n"] == 1
+            assert b"".join(wire_bodies).count(b'{"notification":"prewarmed-once"}') == 1
+            assert status_dns_calls["n"] == 1
+            assert slept == []
+        finally:
+            hb.invalidate_dns_cache()
+
+
+def test_request_preprocessor_using_fresh_executor_preserves_preconnect_dns_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex v14 Hardening: An installed request preprocessor spawning a fresh worker thread for local header computation MUST NOT suppress legitimate pre-connect DNS retry."""
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+
+    class _FreshExecutorHeaderSigner(urllib.request.BaseHandler):
+        handler_order = 100
+
+        def https_request(self, req):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                sig = ex.submit(lambda: "computed-sig").result(timeout=5.0)
+            req.add_unredirected_header("X-Computed-Sig", sig)
+            return req
+
+    attempts = {"n": 0}
+
+    class _FirstDnsTimeoutThenOkTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            attempts["n"] += 1
+            assert req.get_header("X-computed-sig") == "computed-sig"
+            if attempts["n"] == 1:
+                raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
+            resp = urllib.response.addinfourl(io.BytesIO(b'{"ok":true}'), email.message.Message(), req.full_url, code=200)
+            resp.msg = "OK"
+            return resp
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _FreshExecutorHeaderSigner(),
+            _FirstDnsTimeoutThenOkTransport(),
+        ),
+    )
+
+    for opener_fn in (open_credentialed_url, open_tls_or_loopback_url):
+        attempts["n"] = 0
+        slept.clear()
+        req = urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST")
+        with opener_fn(req, timeout=15.0) as resp:
+            assert resp.read() == b'{"ok":true}'
+        assert attempts["n"] == 2
+        assert slept == [0.25]
+
+
+def test_stock_http_handler_preconnect_dns_retry_succeeds_under_concurrent_peer_traffic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stock stdlib HTTPHandler pre-connect DNS retry remains immune to concurrent HTTP traffic on unrelated threads."""
+    hb = _live_bootstrap()
+    hb.invalidate_dns_cache()
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+
+    server = _server()
+    _RecordingHandler.requests = []
+    dns_entered = Event()
+    peer_finished = Event()
+    dns_calls = {"n": 0}
+
+    def _flaky_localhost_dns(host, port, family=0, type=0, proto=0, flags=0):
+        if host == "localhost":
+            dns_calls["n"] += 1
+            if dns_calls["n"] == 1:
+                dns_entered.set()
+                assert peer_finished.wait(timeout=5.0)
+                raise _make_tagged_dns_timeout("localhost")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _flaky_localhost_dns)
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.HTTPHandler()))
+
+    def _unrelated_peer_worker() -> None:
+        assert dns_entered.wait(timeout=5.0)
+        peer_req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/peer", method="GET")
+        with open_credentialed_url(peer_req, timeout=5.0) as peer_resp:
+            assert peer_resp.status == 200
+        peer_finished.set()
+
+    peer_thread = Thread(target=_unrelated_peer_worker, daemon=True)
+    peer_thread.start()
+    try:
+        req = urllib.request.Request(
+            f"http://localhost:{server.server_port}/push",
+            data=b'{"msg":"hi"}',
+            headers={"Authorization": "Bearer secret"},
+            method="POST",
+        )
+        with open_tls_or_loopback_url(req, timeout=10.0) as resp:
+            assert resp.status == 200
+        peer_thread.join(timeout=5.0)
+        assert dns_calls["n"] == 2
+        assert slept == [0.25]
+    finally:
+        peer_finished.set()
+        server.shutdown()
         hb.invalidate_dns_cache()
