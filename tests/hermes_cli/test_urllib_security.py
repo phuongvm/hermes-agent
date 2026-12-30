@@ -1763,7 +1763,7 @@ def test_installed_httpx_custom_transport_never_replays_accepted_post(
 
 @pytest.mark.parametrize(
     "mutation_mode",
-    ["stream_to_bytes", "bytes_to_cloned_stream", "bytes_to_inplace_stream", "non_contiguous_memoryview", "shared_backing_writable_slices", "uncopyable_request_attr", "pickling_error_attr", "copy_once_then_typeerror_attr"],
+    ["stream_to_bytes", "bytes_to_cloned_stream", "bytes_to_inplace_stream", "non_contiguous_memoryview", "shared_backing_writable_slices", "offset_sliced_memoryview", "uncopyable_request_attr", "pickling_error_attr", "copy_once_then_typeerror_attr", "opaque_no_dict_request"],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_streaming_body_preprocessor_mutations_never_retry(
@@ -1805,11 +1805,22 @@ def test_streaming_body_preprocessor_mutations_never_retry(
             lambda r: setattr(r, "slice_peer", memoryview(shared_slice_buf)[:1]),
             lambda r: (r.slice_peer.__setitem__(0, 66), r)[1],
         ),
+        "offset_sliced_memoryview": (
+            lambda: memoryview(bytearray(b"xAA"))[1:],
+            lambda _r: None,
+            lambda r: (r.data.obj.__setitem__(1, 66), r)[1],
+        ),
         "uncopyable_request_attr": (lambda: b"payload", lambda r: setattr(r, "_custom_lock", Lock()), lambda r: r),
         "pickling_error_attr": (lambda: b"payload", lambda r: setattr(r, "_bad_attr", _RaisesPicklingErrorAttr()), lambda r: r),
         "copy_once_then_typeerror_attr": (lambda: b"payload", lambda r: setattr(r, "_fragile_attr", _CopyOnceThenTypeErrorAttr()), lambda r: r),
+        "opaque_no_dict_request": (lambda: b"payload", lambda _r: None, lambda r: r),
     }
     body_fn, attach_fn, proc_fn = mode_table[mutation_mode]
+
+    class _OpaqueNoDictRequest(urllib.request.Request):
+        @property  # type: ignore[override]
+        def __dict__(self):
+            raise TypeError("no dict")
 
     class _BodyMutatingPreprocessor(urllib.request.BaseHandler):
         handler_order = 100
@@ -1824,10 +1835,12 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         urllib.request.build_opener(urllib.request.ProxyHandler({}), _BodyMutatingPreprocessor(), urllib.request.HTTPSHandler()),
     )
 
-    if mutation_mode == "pickling_error_attr":
+    if mutation_mode in ("pickling_error_attr", "opaque_no_dict_request"):
         monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED)))
-        ok_req = urllib.request.Request("https://relay.example.test/v1/push", data=b"payload", method="POST")
-        ok_req._bad_attr = _RaisesPicklingErrorAttr()  # type: ignore[attr-defined]
+        ok_cls = _OpaqueNoDictRequest if mutation_mode == "opaque_no_dict_request" else urllib.request.Request
+        ok_req = ok_cls("https://relay.example.test/v1/push", data=b"payload", method="POST")
+        if mutation_mode == "pickling_error_attr":
+            ok_req._bad_attr = _RaisesPicklingErrorAttr()  # type: ignore[attr-defined]
         with opener_fn(ok_req, timeout=15.0) as ok_resp:
             assert ok_resp.status == 202
         processor_inputs.clear()
@@ -1838,7 +1851,8 @@ def test_streaming_body_preprocessor_mutations_never_retry(
 
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", _timeout_connect)
     initial_body = body_fn()
-    req = urllib.request.Request("https://relay.example.test/v1/push", data=initial_body, headers={"Content-Length": str(len(initial_body) if not isinstance(initial_body, io.BytesIO) else 7)}, method="POST")
+    req_cls = _OpaqueNoDictRequest if mutation_mode == "opaque_no_dict_request" else urllib.request.Request
+    req = req_cls("https://relay.example.test/v1/push", data=initial_body, headers={"Content-Length": str(len(initial_body) if not isinstance(initial_body, io.BytesIO) else 7)}, method="POST")
     attach_fn(req)
     with pytest.raises(urllib.error.URLError) as exc_info:
         opener_fn(req, timeout=15.0)
@@ -1868,34 +1882,28 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
         req.data[1] = 2
 
     def _shared_dict_init(req):
-        shared = {"tag": "A"}
-        req.payload = shared
-        req.meta = shared
+        req.payload = req.meta = {"tag": "A"}
 
     def _shared_dict_apply(req):
         req.meta["tag"] = "B"
         req.data = req.payload["tag"].encode("ascii")
 
     def _shared_buf_init(req):
-        buf = bytearray(b"x")
-        req.data = buf
-        req.buffer = buf
+        req.data = req.buffer = bytearray(b"x")
 
     def _readonly_mv_init(req):
         req.buf = bytearray(b"A")
         req.data = memoryview(req.buf).toreadonly()
 
     def _self_ref_init(req):
-        req.owner = req
-        req.value = b"A"
+        req.owner, req.value = req, b"A"
 
     def _self_ref_apply(req):
         req.value = b"B"
         req.data = req.owner.value
 
     def _vars_ref_init(req):
-        req.meta = vars(req)
-        req.value = b"A"
+        req.meta, req.value = vars(req), b"A"
 
     def _vars_ref_apply(req):
         req.value = b"B"

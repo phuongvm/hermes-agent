@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import array
 import asyncio
 import copy
 import http.client
@@ -576,43 +575,21 @@ def _cast_memoryview_layout(
     return byte_view
 
 
-def _build_standalone_memoryview(mv: memoryview, raw: bytes) -> memoryview:
-    if len(raw) == 0 and mv.ndim == 1 and mv.format != "B":
-        if not mv.readonly and len(mv.format) == 1 and mv.format in array.typecodes:
-            return memoryview(array.array(mv.format))
-        raise ValueError("unsupported empty typed memoryview")
-    backing: bytes | bytearray = raw if mv.readonly else bytearray(raw)
-    return _cast_memoryview_layout(memoryview(backing), mv.format, tuple(mv.shape), mv.ndim, len(raw))
-
-
-def _clone_memoryview_into_memo(
-    mv: memoryview,
-    memo: dict[int, Any],
-    backing_ref_counts: dict[int, int],
-    standalone_mutable_backing_ids: set[int],
-) -> None:
+def _clone_memoryview_into_memo(mv: memoryview, memo: dict[int, Any]) -> None:
     if id(mv) in memo:
         return
     if not mv.c_contiguous:
         raise ValueError("non-contiguous memoryview")
-    raw = mv.tobytes()
-    rebuilt: memoryview | None = None
     backing_obj = mv.obj
-    if backing_obj is not None:
-        orig_view = memoryview(backing_obj)
-        backing_id = id(backing_obj)
-        if not orig_view.readonly:
-            backing_ref_counts[backing_id] = backing_ref_counts.get(backing_id, 0) + 1
-        if (not orig_view.readonly or mv.readonly) and orig_view.nbytes == len(raw) and orig_view.tobytes() == raw:
-            copied_obj = copy.deepcopy(backing_obj, memo)
-            cand = _cast_memoryview_layout(
-                memoryview(copied_obj), mv.format, tuple(mv.shape), mv.ndim, len(raw)
-            )
-            rebuilt = cand.toreadonly() if (mv.readonly and not cand.readonly) else cand
-        elif not orig_view.readonly:
-            standalone_mutable_backing_ids.add(backing_id)
-    if rebuilt is None:
-        rebuilt = _build_standalone_memoryview(mv, raw)
+    if backing_obj is None:
+        raise ValueError("unbacked memoryview")
+    raw = mv.tobytes()
+    orig_view = memoryview(backing_obj)
+    if (orig_view.readonly and not mv.readonly) or orig_view.nbytes != len(raw) or orig_view.tobytes() != raw:
+        raise ValueError("sliced memoryview")
+    copied_obj = copy.deepcopy(backing_obj, memo)
+    cand = _cast_memoryview_layout(memoryview(copied_obj), mv.format, tuple(mv.shape), mv.ndim, len(raw))
+    rebuilt = cand.toreadonly() if (mv.readonly and not cand.readonly) else cand
     if not (
         rebuilt.format == mv.format
         and rebuilt.shape == mv.shape
@@ -666,15 +643,9 @@ def _clone_request_vars_graph(
     )
     mvs: list[memoryview] = []
     _collect_graph_memoryviews(raw_vars, set(), stop_ids, mvs)
-    backing_ref_counts: dict[int, int] = {}
-    standalone_mutable_backing_ids: set[int] = set()
     for mv in mvs:
-        _clone_memoryview_into_memo(mv, memo, backing_ref_counts, standalone_mutable_backing_ids)
-    cloned = {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in raw_vars.items()}
-    for bid in standalone_mutable_backing_ids:
-        if bid in memo or backing_ref_counts.get(bid, 0) > 1:
-            raise ValueError("shared mutable sub-slice memoryview")
-    return cloned
+        _clone_memoryview_into_memo(mv, memo)
+    return {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in raw_vars.items()}
 
 
 _REQ_SELF_SENTINEL_ID = id(_REQ_SELF_SENTINEL)
@@ -694,13 +665,15 @@ def _request_has_non_dict_slots(request: urllib.request.Request) -> bool:
 
 
 def _capture_request_attempt_snapshot(request: urllib.request.Request) -> _RequestAttemptSnapshot:
-    if _request_has_non_dict_slots(request):
-        return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
-    live_vars = vars(request)
-    memo_seed = {id(request): _REQ_SELF_SENTINEL, id(live_vars): _REQ_VARS_SENTINEL}
     try:
+        if _request_has_non_dict_slots(request):
+            return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
+        live_vars = vars(request)
+        if type(live_vars) is not dict:
+            return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
+        memo_seed = {id(request): _REQ_SELF_SENTINEL, id(live_vars): _REQ_VARS_SENTINEL}
         cloned_vars = _clone_request_vars_graph(live_vars, memo_seed, [request, live_vars])
-    except Exception:  # health: allow BLE001 -- custom Request attributes can raise arbitrary Exception subclasses during copy/pickle
+    except Exception:  # health: allow BLE001 -- custom Request subclasses/attributes can raise arbitrary Exception subclasses during __dict__/copy/pickle
         return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
     return _RequestAttemptSnapshot(can_restore=True, saved_vars=cloned_vars)
 
@@ -711,11 +684,13 @@ def _prepare_restored_request_vars(
 ) -> dict[str, Any] | None:
     if snapshot is None or not snapshot.can_restore or snapshot.saved_vars is None:
         return None
-    live_vars = vars(request)
-    memo_seed = {_REQ_SELF_SENTINEL_ID: request, _REQ_VARS_SENTINEL_ID: live_vars}
     try:
+        live_vars = vars(request)
+        if type(live_vars) is not dict:
+            return None
+        memo_seed = {_REQ_SELF_SENTINEL_ID: request, _REQ_VARS_SENTINEL_ID: live_vars}
         return _clone_request_vars_graph(snapshot.saved_vars, memo_seed, [request, live_vars])
-    except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if second-pass attribute copy raises
+    except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if __dict__ or second-pass attribute copy raises
         return None
 
 
