@@ -562,7 +562,7 @@ _EMPTY_HEAP_BASICSIZE = _EmptyHeap.__basicsize__
 _REQUEST_BASICSIZE = urllib.request.Request.__basicsize__
 _REQUEST_RAW_DICT_GET = vars(urllib.request.Request)["__dict__"].__get__
 _SIMPLENAMESPACE_RAW_DICT_GET = vars(types.SimpleNamespace)["__dict__"].__get__
-_FORBIDDEN_ATTR_HOOKS = frozenset({"__getattribute__", "__getattr__", "__setattr__", "__delattr__"})
+_FORBIDDEN_ATTR_HOOKS = frozenset({"__getattribute__", "__getattr__", "__setattr__", "__delattr__", "__del__"})
 _FORBIDDEN_COPY_HOOKS = frozenset(
     {"__copy__", "__deepcopy__", "__getstate__", "__setstate__", "__reduce__", "__reduce_ex__"}
 )
@@ -583,12 +583,41 @@ class _RequestAttemptSnapshot:
     saved_vars: dict[str, Any] | None
 
 
+def _is_deeply_atomic_immutable(val: Any, _depth: int = 0) -> bool:
+    if _depth > 16:
+        return False
+    val_type = type(val)
+    if val_type in _ATOMIC_IMMUTABLE_TYPES:
+        return True
+    if val_type in (tuple, frozenset):
+        return all(_is_deeply_atomic_immutable(item, _depth + 1) for item in val)
+    return False
+
+
+def _function_has_no_mutable_state(fn: types.FunctionType, owner_cls: type) -> bool:
+    if vars(fn) or fn.__kwdefaults__ is not None:
+        return False
+    if fn.__defaults__ is not None and not _is_deeply_atomic_immutable(fn.__defaults__):
+        return False
+    for cell in fn.__closure__ or ():
+        try:
+            cell_val = cell.cell_contents
+        except ValueError:
+            return False
+        if cell_val is not owner_cls and not _is_deeply_atomic_immutable(cell_val):
+            return False
+    return True
+
+
 def _member_allows_clean_dict_storage(base: type, attr: str, val: Any) -> bool:
     if attr in ("__dict__", "__weakref__"):
         return isinstance(val, types.GetSetDescriptorType) and getattr(val, "__objclass__", None) is base
+    if attr == "__annotate_func__":
+        return isinstance(val, types.FunctionType) and not vars(val)
     if isinstance(val, (types.FunctionType, staticmethod, classmethod)):
-        return True
-    return not (hasattr(val, "__get__") or hasattr(val, "__set__") or hasattr(val, "__delete__"))
+        fn = val.__func__ if isinstance(val, (staticmethod, classmethod)) else val
+        return isinstance(fn, types.FunctionType) and _function_has_no_mutable_state(fn, base)
+    return _is_deeply_atomic_immutable(val)
 
 
 def _class_has_clean_dict_storage(
@@ -738,7 +767,21 @@ def _cast_memoryview_layout(
     return byte_view
 
 
-def _clone_memoryview_node(mv: memoryview, memo: dict[int, Any]) -> memoryview:
+@dataclass(slots=True)
+class _GraphCloneContext:
+    memo: dict[int, Any]
+    in_progress: set[int]
+
+
+@dataclass(slots=True)
+class _GraphVerifyContext:
+    memo: dict[int, Any]
+    sentinel_map: dict[int, Any]
+    fwd: dict[int, int]
+    rev: dict[int, int]
+
+
+def _clone_memoryview_node(mv: memoryview, ctx: _GraphCloneContext) -> memoryview:
     if not mv.c_contiguous:
         raise ValueError("non-contiguous memoryview")
     backing_obj = mv.obj
@@ -748,7 +791,7 @@ def _clone_memoryview_node(mv: memoryview, memo: dict[int, Any]) -> memoryview:
     orig_view = memoryview(backing_obj)
     if (orig_view.readonly and not mv.readonly) or orig_view.nbytes != len(raw) or orig_view.tobytes() != raw:
         raise ValueError("sliced memoryview")
-    copied_obj = _clone_graph_node(backing_obj, memo)
+    copied_obj = _clone_graph_node(backing_obj, ctx)
     cand = _cast_memoryview_layout(memoryview(copied_obj), mv.format, tuple(mv.shape), mv.ndim, len(raw))
     rebuilt = cand.toreadonly() if (mv.readonly and not cand.readonly) else cand
     if not (
@@ -761,66 +804,76 @@ def _clone_memoryview_node(mv: memoryview, memo: dict[int, Any]) -> memoryview:
         and rebuilt.tobytes() == raw
     ):
         raise ValueError("memoryview layout mismatch")
-    memo[id(mv)] = rebuilt
+    ctx.memo[id(mv)] = rebuilt
     return rebuilt
 
 
-def _clone_bytearray_node(obj: bytearray, memo: dict[int, Any]) -> bytearray:
+def _clone_bytearray_node(obj: bytearray, ctx: _GraphCloneContext) -> bytearray:
     cloned = bytearray(obj)
-    memo[id(obj)] = cloned
+    ctx.memo[id(obj)] = cloned
     return cloned
 
 
-def _clone_array_node(obj: array.array, memo: dict[int, Any]) -> array.array:
+def _clone_array_node(obj: array.array, ctx: _GraphCloneContext) -> array.array:
     cloned = array.array(obj.typecode, obj)
-    memo[id(obj)] = cloned
+    ctx.memo[id(obj)] = cloned
     return cloned
 
 
-def _clone_dict_node(obj: dict[Any, Any], memo: dict[int, Any]) -> dict[Any, Any]:
+def _clone_dict_node(obj: dict[Any, Any], ctx: _GraphCloneContext) -> dict[Any, Any]:
     cloned: dict[Any, Any] = {}
-    memo[id(obj)] = cloned
+    ctx.memo[id(obj)] = cloned
     for key, val in obj.items():
-        cloned[_clone_graph_node(key, memo)] = _clone_graph_node(val, memo)
+        cloned[_clone_graph_node(key, ctx)] = _clone_graph_node(val, ctx)
     return cloned
 
 
-def _clone_list_node(obj: list[Any], memo: dict[int, Any]) -> list[Any]:
+def _clone_list_node(obj: list[Any], ctx: _GraphCloneContext) -> list[Any]:
     cloned: list[Any] = []
-    memo[id(obj)] = cloned
-    cloned.extend(_clone_graph_node(item, memo) for item in obj)
+    ctx.memo[id(obj)] = cloned
+    cloned.extend(_clone_graph_node(item, ctx) for item in obj)
     return cloned
 
 
-def _clone_set_node(obj: set[Any], memo: dict[int, Any]) -> set[Any]:
+def _clone_set_node(obj: set[Any], ctx: _GraphCloneContext) -> set[Any]:
     cloned: set[Any] = set()
-    memo[id(obj)] = cloned
+    ctx.memo[id(obj)] = cloned
     for item in obj:
-        cloned.add(_clone_graph_node(item, memo))
+        cloned.add(_clone_graph_node(item, ctx))
     return cloned
 
 
-def _clone_tuple_node(obj: tuple[Any, ...], memo: dict[int, Any]) -> tuple[Any, ...]:
-    elems = [_clone_graph_node(item, memo) for item in obj]
+def _clone_tuple_node(obj: tuple[Any, ...], ctx: _GraphCloneContext) -> tuple[Any, ...]:
     obj_id = id(obj)
-    if obj_id in memo:
-        return memo[obj_id]
-    cloned = tuple(elems)
-    memo[obj_id] = cloned
+    if obj_id in ctx.in_progress:
+        raise ValueError("cyclic tuple in request graph")
+    ctx.in_progress.add(obj_id)
+    try:
+        orig_items = list(obj)
+        elems = [_clone_graph_node(item, ctx) for item in orig_items]
+    finally:
+        ctx.in_progress.discard(obj_id)
+    cloned = obj if all(c is o for c, o in zip(elems, orig_items)) else tuple(elems)
+    ctx.memo[obj_id] = cloned
     return cloned
 
 
-def _clone_frozenset_node(obj: frozenset[Any], memo: dict[int, Any]) -> frozenset[Any]:
-    elems = [_clone_graph_node(item, memo) for item in obj]
+def _clone_frozenset_node(obj: frozenset[Any], ctx: _GraphCloneContext) -> frozenset[Any]:
     obj_id = id(obj)
-    if obj_id in memo:
-        return memo[obj_id]
-    cloned = frozenset(elems)
-    memo[obj_id] = cloned
+    if obj_id in ctx.in_progress:
+        raise ValueError("cyclic frozenset in request graph")
+    ctx.in_progress.add(obj_id)
+    try:
+        orig_items = list(obj)
+        elems = [_clone_graph_node(item, ctx) for item in orig_items]
+    finally:
+        ctx.in_progress.discard(obj_id)
+    cloned = obj if all(c is o for c, o in zip(elems, orig_items)) else frozenset(elems)
+    ctx.memo[obj_id] = cloned
     return cloned
 
 
-_EXACT_TYPE_CLONERS: dict[type, Callable[[Any, dict[int, Any]], Any]] = {
+_EXACT_TYPE_CLONERS: dict[type, Callable[[Any, _GraphCloneContext], Any]] = {
     bytearray: _clone_bytearray_node,
     array.array: _clone_array_node,
     memoryview: _clone_memoryview_node,
@@ -832,49 +885,53 @@ _EXACT_TYPE_CLONERS: dict[type, Callable[[Any, dict[int, Any]], Any]] = {
 }
 
 
-def _clone_graph_node(obj: Any, memo: dict[int, Any]) -> Any:
+def _clone_graph_node(obj: Any, ctx: _GraphCloneContext) -> Any:
     obj_id = id(obj)
-    if obj_id in memo:
-        return memo[obj_id]
+    if obj_id in ctx.memo:
+        return ctx.memo[obj_id]
     obj_type = type(obj)
     if obj_type in _ATOMIC_IMMUTABLE_TYPES:
         return obj
     cloner = _EXACT_TYPE_CLONERS.get(obj_type)
     if cloner is not None:
-        return cloner(obj, memo)
+        return cloner(obj, ctx)
     raise TypeError(f"unsupported request graph type: {obj_type.__qualname__}")
 
 
-def _verify_pair_children(
-    orig: Any,
-    clone: Any,
-    memo: dict[int, Any],
-    sentinel_map: dict[int, Any],
-    fwd: dict[int, int],
-    rev: dict[int, int],
-) -> None:
+def _verify_buffer_leaf_pair(orig: Any, clone: Any) -> None:
+    if type(orig) is array.array:
+        if (orig.typecode, orig.tobytes()) != (clone.typecode, clone.tobytes()):
+            raise ValueError("array content mismatch")
+    elif orig != clone:
+        raise ValueError("bytearray content mismatch")
+
+
+def _verify_pair_children(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> None:
     obj_type = type(orig)
     if obj_type is dict:
         if len(orig) != len(clone):
             raise ValueError("dict length mismatch")
         for (ok, ov), (ck, cv) in zip(orig.items(), clone.items()):
-            _verify_cloned_pair(ok, ck, memo, sentinel_map, fwd, rev)
-            _verify_cloned_pair(ov, cv, memo, sentinel_map, fwd, rev)
+            _verify_cloned_pair(ok, ck, ctx)
+            _verify_cloned_pair(ov, cv, ctx)
         return
     if obj_type in _SEQUENCE_EXACT_TYPES:
         if len(orig) != len(clone):
             raise ValueError("sequence length mismatch")
         for oi, ci in zip(orig, clone):
-            _verify_cloned_pair(oi, ci, memo, sentinel_map, fwd, rev)
+            _verify_cloned_pair(oi, ci, ctx)
         return
     if obj_type in _SET_EXACT_TYPES:
         if len(orig) != len(clone):
             raise ValueError("set length mismatch")
+        clone_ids = {id(x) for x in clone}
+        if len(clone_ids) != len(clone):
+            raise ValueError("set identity cardinality mismatch")
         for oi in orig:
-            ci = oi if type(oi) in _ATOMIC_IMMUTABLE_TYPES else memo[id(oi)]
-            if not any(x is ci for x in clone):
+            ci = oi if type(oi) in _ATOMIC_IMMUTABLE_TYPES else ctx.memo[id(oi)]
+            if id(ci) not in clone_ids:
                 raise ValueError("set member bijection mismatch")
-            _verify_cloned_pair(oi, ci, memo, sentinel_map, fwd, rev)
+            _verify_cloned_pair(oi, ci, ctx)
         return
     if obj_type is memoryview:
         if (orig.format, orig.shape, orig.readonly, orig.tobytes()) != (
@@ -884,35 +941,27 @@ def _verify_pair_children(
             clone.tobytes(),
         ):
             raise ValueError("memoryview bijection mismatch")
-        _verify_cloned_pair(orig.obj, clone.obj, memo, sentinel_map, fwd, rev)
+        _verify_cloned_pair(orig.obj, clone.obj, ctx)
         return
     if obj_type in _BUFFER_LEAF_EXACT_TYPES:
-        if orig != clone:
-            raise ValueError("buffer content mismatch")
+        _verify_buffer_leaf_pair(orig, clone)
         return
     orig_info = _resolve_cloneable_instance_dict(orig)
     clone_info = _resolve_cloneable_instance_dict(clone)
     if orig_info is None or clone_info is None:
         raise ValueError("unexpected instance in cloned graph")
-    _verify_cloned_pair(orig_info[0], clone_info[0], memo, sentinel_map, fwd, rev)
+    _verify_cloned_pair(orig_info[0], clone_info[0], ctx)
 
 
-def _verify_cloned_pair(
-    orig: Any,
-    clone: Any,
-    memo: dict[int, Any],
-    sentinel_map: dict[int, Any],
-    fwd: dict[int, int],
-    rev: dict[int, int],
-) -> None:
+def _verify_cloned_pair(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> None:
     orig_id, clone_id = id(orig), id(clone)
-    if orig_id in sentinel_map:
-        if clone is not sentinel_map[orig_id] or rev.get(clone_id, orig_id) != orig_id:
+    if orig_id in ctx.sentinel_map:
+        if clone is not ctx.sentinel_map[orig_id] or ctx.rev.get(clone_id, orig_id) != orig_id:
             raise ValueError("sentinel bijection mismatch")
-        fwd[orig_id] = clone_id
-        rev[clone_id] = orig_id
+        ctx.fwd[orig_id] = clone_id
+        ctx.rev[clone_id] = orig_id
         return
-    if clone_id in rev and rev[clone_id] != orig_id:
+    if clone_id in ctx.rev and ctx.rev[clone_id] != orig_id:
         raise ValueError("reverse bijection collision")
     if type(orig) is not type(clone):
         raise ValueError("cloned type mismatch")
@@ -920,38 +969,37 @@ def _verify_cloned_pair(
         if orig is not clone:
             raise ValueError("atomic identity mismatch")
         return
-    if orig_id in fwd:
-        if fwd[orig_id] != clone_id:
+    if orig_id in ctx.fwd:
+        if ctx.fwd[orig_id] != clone_id:
             raise ValueError("forward bijection mismatch")
         return
     if type(orig) not in (tuple, frozenset) and orig is clone:
         raise ValueError("mutable node shared across snapshot boundary")
-    fwd[orig_id] = clone_id
-    rev[clone_id] = orig_id
-    _verify_pair_children(orig, clone, memo, sentinel_map, fwd, rev)
+    ctx.fwd[orig_id] = clone_id
+    ctx.rev[clone_id] = orig_id
+    _verify_pair_children(orig, clone, ctx)
 
 
 def _clone_request_vars_graph(
     raw_vars: dict[str, Any],
     memo_seed: dict[int, Any],
 ) -> dict[str, Any]:
-    memo: dict[int, Any] = dict(memo_seed)
+    clone_ctx = _GraphCloneContext(memo=dict(memo_seed), in_progress=set())
     seen: set[int] = set()
     inst_dict_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for key, val in raw_vars.items():
-        _preseed_graph_instances(key, memo, seen, inst_dict_pairs)
-        _preseed_graph_instances(val, memo, seen, inst_dict_pairs)
+        _preseed_graph_instances(key, clone_ctx.memo, seen, inst_dict_pairs)
+        _preseed_graph_instances(val, clone_ctx.memo, seen, inst_dict_pairs)
     for orig_dict, cloned_dict in inst_dict_pairs:
         for key, val in orig_dict.items():
-            cloned_dict[_clone_graph_node(key, memo)] = _clone_graph_node(val, memo)
-    cloned_root = {_clone_graph_node(k, memo): _clone_graph_node(v, memo) for k, v in raw_vars.items()}
+            cloned_dict[_clone_graph_node(key, clone_ctx)] = _clone_graph_node(val, clone_ctx)
+    cloned_root = {_clone_graph_node(k, clone_ctx): _clone_graph_node(v, clone_ctx) for k, v in raw_vars.items()}
     if len(cloned_root) != len(raw_vars):
         raise ValueError("root attribute count mismatch")
-    fwd: dict[int, int] = {}
-    rev: dict[int, int] = {}
+    verify_ctx = _GraphVerifyContext(memo=clone_ctx.memo, sentinel_map=memo_seed, fwd={}, rev={})
     for (ok, ov), (ck, cv) in zip(raw_vars.items(), cloned_root.items()):
-        _verify_cloned_pair(ok, ck, memo, memo_seed, fwd, rev)
-        _verify_cloned_pair(ov, cv, memo, memo_seed, fwd, rev)
+        _verify_cloned_pair(ok, ck, verify_ctx)
+        _verify_cloned_pair(ov, cv, verify_ctx)
     return cloned_root
 
 
