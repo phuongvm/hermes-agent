@@ -584,12 +584,76 @@ def _compute_post_backoff_retry_timeout(
     return True, timeout
 
 
+@dataclass(frozen=True, slots=True)
+class _RequestAttemptSnapshot:
+    """Pristine pre-Attempt-1 Request state restored before a pre-connect DNS retry."""
+
+    full_url: str
+    has_method: bool
+    method: str | None
+    data_kind: str
+    saved_data: bytes | None
+    memoryview_writable: bool
+    headers: dict[str, str]
+    unredirected_hdrs: dict[str, str]
+    tunnel_host: Any
+
+
+def _capture_request_attempt_snapshot(request: urllib.request.Request) -> _RequestAttemptSnapshot:
+    raw_data = request.data
+    if isinstance(raw_data, bytearray):
+        data_kind, saved_data, mv_writable = "bytearray", bytes(raw_data), False
+    elif isinstance(raw_data, memoryview):
+        data_kind, saved_data, mv_writable = "memoryview", raw_data.tobytes(), not raw_data.readonly
+    elif isinstance(raw_data, bytes):
+        data_kind, saved_data, mv_writable = "bytes", raw_data, False
+    else:
+        data_kind, saved_data, mv_writable = "none", None, False
+    inst_vars = vars(request)
+    return _RequestAttemptSnapshot(
+        full_url=request.full_url,
+        has_method="method" in inst_vars,
+        method=inst_vars.get("method"),
+        data_kind=data_kind,
+        saved_data=saved_data,
+        memoryview_writable=mv_writable,
+        headers=dict(request.headers),
+        unredirected_hdrs=dict(request.unredirected_hdrs),
+        tunnel_host=getattr(request, "_tunnel_host", None),
+    )
+
+
+def _restore_request_attempt_snapshot(
+    request: urllib.request.Request,
+    snapshot: _RequestAttemptSnapshot | None,
+) -> None:
+    if snapshot is None:
+        return
+    request._tunnel_host = snapshot.tunnel_host  # type: ignore[attr-defined]
+    request.full_url = snapshot.full_url
+    if snapshot.data_kind == "bytearray":
+        restored_data: Any = bytearray(snapshot.saved_data or b"")
+    elif snapshot.data_kind == "memoryview":
+        raw = snapshot.saved_data or b""
+        restored_data = memoryview(bytearray(raw)) if snapshot.memoryview_writable else memoryview(raw)
+    else:
+        restored_data = snapshot.saved_data
+    request._data = restored_data  # type: ignore[attr-defined]
+    request.headers = dict(snapshot.headers)
+    request.unredirected_hdrs = dict(snapshot.unredirected_hdrs)
+    if snapshot.has_method:
+        request.method = snapshot.method  # type: ignore[assignment]
+    else:
+        vars(request).pop("method", None)
+
+
 def _open_with(opener, request: urllib.request.Request, timeout: float):
     """Open ``request`` with a cloned opener, carrying its ``addheaders`` on the first hop only."""
     initial_replayable = _is_replayable_request(request)
     for name, value in getattr(opener, "_hermes_initial_addheaders", ()):
         if not request.has_header(name):
             request.add_header(name, value)
+    request_snapshot = _capture_request_attempt_snapshot(request) if initial_replayable else None
 
     is_bool_timeout = isinstance(timeout, bool)
     is_numeric_timeout = isinstance(timeout, (int, float)) and not is_bool_timeout
@@ -641,6 +705,7 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 budget_ok, retry_timeout = _compute_post_backoff_retry_timeout(deadline, timeout)
                 if not budget_ok:
                     raise
+                _restore_request_attempt_snapshot(request, request_snapshot)
                 _clear_host_dns_timeout_negative_cache(expected_host)
                 logger.warning(
                     "[URLLIB_DNS_RETRY] host=%s remaining_s=%.2f",
@@ -650,6 +715,7 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 attempt += 1
                 current_timeout = retry_timeout
     finally:
+        request_snapshot = None
         if tracker is not None:
             tracker.clear_attempt_references()
 

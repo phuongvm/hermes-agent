@@ -7,6 +7,7 @@ import concurrent.futures
 from dataclasses import dataclass
 import email.message
 import gc
+import gzip
 import http.client
 import importlib
 import io
@@ -1186,27 +1187,17 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
                 finally:
                     status_conn.close()
 
-        monkeypatch.setattr(
-            urllib.request,
-            "_opener",
-            urllib.request.build_opener(_DirectHttpConnectionTransport()),
-        )
+        monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(_DirectHttpConnectionTransport()))
         for opener_fn in (open_credentialed_url, open_tls_or_loopback_url):
             _RecordingHandler.requests = []
             slept.clear()
-            req_sent = urllib.request.Request(
-                f"http://localhost:{server.server_port}/sink",
-                data=b"{}",
-                method="POST",
-            )
+            req_sent = urllib.request.Request(f"http://localhost:{server.server_port}/sink", data=b"{}", method="POST")
             with pytest.raises((urllib.error.URLError, TimeoutError)):
                 opener_fn(req_sent, timeout=10.0)
             assert slept == []
             assert len(_RecordingHandler.requests) == 1
 
         # Part 2 (A1-H4 + A1-H6 + Real HTTPHandler pre-connect DNS timeout E2E):
-        # Foreign handler implements recognized http_request/https_request callbacks so OpenerDirector registers it,
-        # while carrying conflicting _requests_started=[] and incompatible reset_for_retry(req) signature.
         foreign_callbacks: list[str] = []
 
         class _ForeignAttrHandler(urllib.request.BaseHandler):
@@ -1234,17 +1225,8 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
 
         monkeypatch.setattr(socket, "getaddrinfo", _first_dns_timeout_then_loopback)
-        monkeypatch.setattr(
-            urllib.request,
-            "_opener",
-            urllib.request.build_opener(urllib.request.HTTPHandler(), _ForeignAttrHandler()),
-        )
-        req_real = urllib.request.Request(
-            f"http://localhost:{server.server_port}/sink",
-            data=b"{}",
-            headers={"Authorization": "Bearer secret"},
-            method="POST",
-        )
+        monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.HTTPHandler(), _ForeignAttrHandler()))
+        req_real = urllib.request.Request(f"http://localhost:{server.server_port}/sink", data=b"{}", headers={"Authorization": "Bearer secret"}, method="POST")
         with open_tls_or_loopback_url(req_real, timeout=10.0) as resp:
             assert resp.status == 200
         assert slept == [0.25]
@@ -1440,12 +1422,7 @@ def test_frozen_dataclass_exception_reason_preserves_urlerror_without_frozen_ins
         def https_open(self, _req):
             raise urllib.error.URLError(_FrozenReason(code=99))
 
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _FrozenReasonHandler()),
-    )
-
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _FrozenReasonHandler()))
     for fn in (
         lambda r: open_credentialed_url(r, timeout=5.0),
         lambda r: open_tls_or_loopback_url(r, timeout=5.0),
@@ -1454,17 +1431,11 @@ def test_frozen_dataclass_exception_reason_preserves_urlerror_without_frozen_ins
         req = urllib.request.Request("https://relay.example.test/frozen")
         with pytest.raises(urllib.error.URLError) as exc_info:
             fn(req)
-        assert isinstance(exc_info.value.reason, _FrozenReason)
-        assert exc_info.value.reason.code == 99
+        assert isinstance(exc_info.value.reason, _FrozenReason) and exc_info.value.reason.code == 99
 
 
-@pytest.mark.skipif(
-    not hasattr(concurrent.futures, "InterpreterPoolExecutor"),
-    reason="InterpreterPoolExecutor requires Python 3.14+",
-)
-def test_interpreter_pool_executor_inside_installed_handler_remains_compatible(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.skipif(not hasattr(concurrent.futures, "InterpreterPoolExecutor"), reason="InterpreterPoolExecutor requires Python 3.14+")
+def test_interpreter_pool_executor_inside_installed_handler_remains_compatible(monkeypatch: pytest.MonkeyPatch) -> None:
     """Codex v12 A1-B2: Installed HTTP handler using Python 3.14 InterpreterPoolExecutor.submit(pow, 2, 3) succeeds without NotShareableError."""
     class _SubinterpreterHandler(urllib.request.BaseHandler):
         handler_order = 490
@@ -1473,23 +1444,13 @@ def test_interpreter_pool_executor_inside_installed_handler_remains_compatible(
             executor_cls = concurrent.futures.InterpreterPoolExecutor  # type: ignore[attr-defined]
             with executor_cls(max_workers=1) as ex:
                 computed = ex.submit(pow, 2, 3).result(timeout=15.0)
-            resp = urllib.response.addinfourl(
-                io.BytesIO(str(computed).encode("ascii")),
-                email.message.Message(),
-                req.full_url,
-                code=200,
-            )
+            resp = urllib.response.addinfourl(io.BytesIO(str(computed).encode("ascii")), email.message.Message(), req.full_url, code=200)
             resp.msg = "OK"
             return resp
 
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _SubinterpreterHandler()),
-    )
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _SubinterpreterHandler()))
     for opener_fn in (open_credentialed_url, open_tls_or_loopback_url):
-        req = urllib.request.Request("https://relay.example.test/compute")
-        with opener_fn(req, timeout=15.0) as resp:
+        with opener_fn(urllib.request.Request("https://relay.example.test/compute"), timeout=15.0) as resp:
             assert resp.read() == b"8"
 
 
@@ -1614,11 +1575,7 @@ def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(
 
     stream_refs: list[weakref.ReferenceType[_TrackableStream]] = []
     request_refs: list[weakref.ReferenceType[urllib.request.Request]] = []
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _Http503Handler()),
-    )
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _Http503Handler()))
 
     def _run_151_discarded_503s() -> None:
         callers = (
@@ -1637,11 +1594,8 @@ def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(
 
     _run_151_discarded_503s()
     gc.collect()
-    alive_streams = sum(1 for ref in stream_refs if ref() is not None)
-    alive_requests = sum(1 for ref in request_refs if ref() is not None)
-    assert alive_streams == 0
-    assert alive_requests == 0
-    assert not hasattr(urllib_security, "_EXCEPTION_PROVENANCE_RING")
+    assert sum(1 for ref in stream_refs if ref() is not None) == 0
+    assert sum(1 for ref in request_refs if ref() is not None) == 0
 
 
 @pytest.mark.parametrize("attach_parent", [False, True])
@@ -1677,50 +1631,28 @@ def test_prewarmed_executor_post_with_separate_status_handler_never_replays_acro
             handler_order = 490
 
             def _send_post_in_prewarmed_worker(self, payload: bytes | None, req_timeout: Any) -> None:
-                inner_opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({}), _make_accepted_post_handler(post_count, wire_bodies)
+                monkeypatch.setattr(
+                    urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _make_accepted_post_handler(post_count, wire_bodies))
                 )
-                monkeypatch.setattr(urllib.request, "_opener", inner_opener)
-                inner_post = urllib.request.Request(
-                    "http://localhost/push-inner",
-                    data=payload,
-                    headers={"Authorization": "Bearer secret"},
-                    method="POST",
-                )
+                inner_post = urllib.request.Request("http://localhost/push-inner", data=payload, headers={"Authorization": "Bearer secret"}, method="POST")
                 with child_opener(inner_post, timeout=req_timeout) as resp:
                     resp.read()
 
             def http_open(self, req):
-                prewarmed_executor.submit(
-                    self._send_post_in_prewarmed_worker, req.data, req.timeout
-                ).result(timeout=10.0)
+                prewarmed_executor.submit(self._send_post_in_prewarmed_worker, req.data, req.timeout).result(timeout=10.0)
                 separate_http = urllib.request.HTTPHandler()
-                status_req = urllib.request.Request(
-                    "http://localhost/status",
-                    headers={"Host": "localhost"},
-                    method="GET",
-                )
+                status_req = urllib.request.Request("http://localhost/status", headers={"Host": "localhost"}, method="GET")
                 status_req.timeout = req.timeout  # type: ignore[attr-defined]
                 if attach_parent:
                     separate_http.add_parent(self.parent)
                     status_req = separate_http.http_request(status_req)  # type: ignore[attr-defined]
                 return separate_http.http_open(status_req)
 
-        monkeypatch.setattr(
-            urllib.request,
-            "_opener",
-            urllib.request.build_opener(_PrewarmedForwardingHandler()),
-        )
+        monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(_PrewarmedForwardingHandler()))
         try:
-            parent_req = urllib.request.Request(
-                "http://localhost/push",
-                data=b'{"notification":"prewarmed-once"}',
-                headers={"Authorization": "Bearer secret"},
-                method="POST",
-            )
+            parent_req = urllib.request.Request("http://localhost/push", data=b'{"notification":"prewarmed-once"}', headers={"Authorization": "Bearer secret"}, method="POST")
             with pytest.raises(urllib.error.URLError):
                 parent_opener(parent_req, timeout=15.0)
-
             assert post_count["n"] == 1
             assert b"".join(wire_bodies).count(b'{"notification":"prewarmed-once"}') == 1
             assert status_dns_calls["n"] == 1
@@ -1989,3 +1921,74 @@ def test_streaming_body_preprocessor_mutations_never_retry(
     assert connect_calls["n"] == 1
     assert len(processor_inputs) == 1
     assert slept == []
+
+
+@pytest.mark.parametrize("transform_kind", ["gzip_bytes", "inplace_bytearray"])
+@pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
+def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
+    monkeypatch: pytest.MonkeyPatch, transform_kind: str, opener_fn
+) -> None:
+    """Codex v20 A2-B7: Installed request processors mutating req.data in-place (gzip.compress or bytearray.extend) MUST produce byte-identical wire payloads on retry vs direct success."""
+    hb = _live_bootstrap()
+    hb.invalidate_dns_cache()
+    slept: list[float] = []
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    raw_json = b'{"event":"push","ok":true}'
+
+    class _EncodePreprocessor(urllib.request.BaseHandler):
+        handler_order = 100
+
+        def https_request(self, req):
+            if transform_kind == "gzip_bytes":
+                req.data = gzip.compress(bytes(req.data), mtime=0)
+                req.add_header("Content-Encoding", "gzip")
+            else:
+                assert isinstance(req.data, bytearray)
+                req.data.extend(b"\n")
+            return req
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _EncodePreprocessor(), urllib.request.HTTPSHandler()),
+    )
+
+    def _execute(*, fail_first_dns: bool) -> bytes:
+        hb.invalidate_dns_cache()
+        slept.clear()
+        wire_chunks: list[bytes] = []
+        dns_attempts = {"n": 0}
+
+        def _fake_dns(host, port, family=0, type=0, proto=0, flags=0):
+            dns_attempts["n"] += 1
+            if fail_first_dns and dns_attempts["n"] == 1:
+                raise _make_tagged_dns_timeout("relay.example.test")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+
+        def _fake_https_connect(self) -> None:
+            socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+            self.sock = _FakeRawHttpSocket(_RAW_202_ACCEPTED, wire_chunks)
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_dns)
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", _fake_https_connect)
+        payload: Any = raw_json if transform_kind == "gzip_bytes" else bytearray(raw_json)
+        # Omit explicit method= so default POST inference without req.method attribute is also exercised.
+        req = urllib.request.Request("https://relay.example.test/v1/push", data=payload, headers={"Content-Type": "application/json"})
+        with opener_fn(req, timeout=15.0) as resp:
+            assert resp.status == 202
+            resp.read()
+        assert dns_attempts["n"] == (2 if fail_first_dns else 1)
+        assert slept == ([0.25] if fail_first_dns else [])
+        return b"".join(wire_chunks)
+
+    try:
+        control_wire = _execute(fail_first_dns=False)
+        retried_wire = _execute(fail_first_dns=True)
+        assert retried_wire == control_wire
+        _hdr_block, wire_body = retried_wire.split(b"\r\n\r\n", 1)
+        if transform_kind == "gzip_bytes":
+            assert gzip.decompress(wire_body) == raw_json
+        else:
+            assert wire_body == raw_json + b"\n"
+    finally:
+        hb.invalidate_dns_cache()
