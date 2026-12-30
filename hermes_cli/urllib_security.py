@@ -569,6 +569,16 @@ def _on_running_event_loop() -> bool:
     return True
 
 
+_TYPE_RAW_MRO_GET = vars(type)["__mro__"].__get__
+_HERMES_REDIRECT_HANDLER_CLASSES: tuple[type, ...] = (
+    SafeCredentialRedirectHandler,
+    _TlsOrLoopbackRedirectHandler,
+)
+_HERMES_REDIRECT_HANDLER_TYPE_IDS: frozenset[int] = frozenset(
+    id(cls) for cls in _HERMES_REDIRECT_HANDLER_CLASSES
+)
+
+
 def _verified_stock_preconnect_failure(
     opener: Any,
     tracker: _AttemptBoundaryTracker | None,
@@ -578,9 +588,12 @@ def _verified_stock_preconnect_failure(
     if tracker is None or tracker.passed_preconnect_boundary():
         return False
     for handler in getattr(opener, "handlers", ()):
-        if isinstance(handler, SafeCredentialRedirectHandler) and handler._redirect_seen:
+        if id(type(handler)) in _HERMES_REDIRECT_HANDLER_TYPE_IDS and handler._redirect_seen:
             return False
-    reason = getattr(exc, "reason", None)
+    try:
+        reason = exc.reason
+    except Exception:  # health: allow BLE001 -- fail closed if custom URLError reason descriptor raises
+        return False
     return (
         reason is not None
         and reason is state.preconnect_reason
@@ -593,7 +606,7 @@ def _verified_stock_preconnect_failure(
 
 
 def _normalize_dns_host(host: Any) -> str:
-    if not isinstance(host, str):
+    if type(host) is not str:
         return ""
     cleaned = host.strip()
     if cleaned.startswith("[") and cleaned.endswith("]"):
@@ -601,20 +614,30 @@ def _normalize_dns_host(host: Any) -> str:
     return cleaned.lower().rstrip(".")
 
 
+def _is_timeout_error_instance(obj: Any) -> bool:
+    try:
+        return any(base is TimeoutError for base in _TYPE_RAW_MRO_GET(type(obj)))
+    except Exception:  # health: allow BLE001 -- non-standard exception metaclasses fail closed
+        return False
+
+
 def _is_pre_connect_dns_timeout_for_host(exc: urllib.error.URLError, expected_host: str) -> bool:
     if not expected_host:
         return False
-    reason = getattr(exc, "reason", None)
-    if not isinstance(reason, TimeoutError):
-        return False
-    tagged_host = getattr(reason, "_hermes_dns_host", None)
-    if tagged_host is not None:
-        timed_out_host = _normalize_dns_host(tagged_host)
-    else:
-        msg = str(reason)
-        if not msg.startswith(_DNS_TIMEOUT_MSG_PREFIX):
+    try:
+        reason = exc.reason
+        if not _is_timeout_error_instance(reason):
             return False
-        timed_out_host = _normalize_dns_host(msg[len(_DNS_TIMEOUT_MSG_PREFIX):])
+        tagged_host = getattr(reason, "_hermes_dns_host", None)
+        if tagged_host is not None:
+            timed_out_host = _normalize_dns_host(tagged_host)
+        else:
+            msg = str(reason)
+            if not msg.startswith(_DNS_TIMEOUT_MSG_PREFIX):
+                return False
+            timed_out_host = _normalize_dns_host(msg[len(_DNS_TIMEOUT_MSG_PREFIX):])
+    except Exception:  # health: allow BLE001 -- custom TimeoutError descriptors fail closed without masking URLError
+        return False
     return bool(timed_out_host) and timed_out_host == expected_host
 
 
@@ -674,7 +697,6 @@ _WATCHED_REQUEST_KEYS: frozenset[str] = frozenset({"_data", "_full_url", "fragme
 _ORIG_STDLIB_REQUEST_ITEMS: tuple[tuple[str, Any], ...] = tuple(vars(urllib.request.Request).items())
 _ORIG_STDLIB_REQUEST_BY_KEY: dict[str, Any] = dict(_ORIG_STDLIB_REQUEST_ITEMS)
 _RequestClassItems = tuple[tuple[Any, Any], ...]
-_TYPE_RAW_MRO_GET = vars(type)["__mro__"].__get__
 _RECONSTRUCTED_GRAPH_TYPE_IDS: frozenset[int] = frozenset(
     id(cls) for cls in (dict, list, bytearray, array.array, memoryview, types.SimpleNamespace)
 )
@@ -682,8 +704,6 @@ _GC_ATOMIC_OR_CODE_TYPE_IDS: frozenset[int] = _ATOMIC_IMMUTABLE_TYPE_IDS | froze
 _HERMES_INTERNAL_HANDLER_CLASSES: tuple[type, ...] = (
     _AttemptBoundaryTracker,
     _CrossOriginRequestSanitizer,
-    SafeCredentialRedirectHandler,
-    _TlsOrLoopbackRedirectHandler,
 )
 _HERMES_INTERNAL_HANDLER_TYPE_IDS: frozenset[int] = frozenset(id(cls) for cls in _HERMES_INTERNAL_HANDLER_CLASSES)
 _GC_SKIP_TRAVERSE_TYPE_IDS: frozenset[int] = _HERMES_INTERNAL_HANDLER_TYPE_IDS | frozenset(
@@ -691,8 +711,6 @@ _GC_SKIP_TRAVERSE_TYPE_IDS: frozenset[int] = _HERMES_INTERNAL_HANDLER_TYPE_IDS |
     for cls in (
         types.ModuleType,
         types.FrameType,
-        types.BuiltinFunctionType,
-        types.BuiltinMethodType,
         types.GetSetDescriptorType,
         types.MemberDescriptorType,
         types.WrapperDescriptorType,
@@ -719,6 +737,7 @@ _WATCHED_EXTERNAL_CLASSES: tuple[type, ...] = tuple(
         getattr(urllib.request, "DataHandler", None),
         getattr(urllib.request, "HTTPErrorProcessor", None),
         *_HERMES_INTERNAL_HANDLER_CLASSES,
+        *_HERMES_REDIRECT_HANDLER_CLASSES,
         *_STOCK_HTTP_CONNECTION_CLASSES,
     )
     if type(cls) is type

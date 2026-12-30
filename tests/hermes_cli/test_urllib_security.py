@@ -30,14 +30,7 @@ import weakref
 import pytest
 
 from hermes_cli import urllib_security
-from hermes_cli.urllib_security import (
-    NoRedirectHandler,
-    SafeCredentialRedirectHandler,
-    dials_loopback,
-    open_credentialed_url,
-    open_tls_or_loopback_url,
-    url_origin,
-)
+from hermes_cli.urllib_security import NoRedirectHandler, SafeCredentialRedirectHandler, dials_loopback, open_credentialed_url, open_tls_or_loopback_url, url_origin
 
 
 class _Response:
@@ -61,15 +54,8 @@ def _record_module_finalizer(obj: Any) -> None:
     _FINALIZER_EVENTS.append(getattr(obj, "number", -1))
 
 
-class _ModuleLease:
-    def __init__(self) -> None:
-        self.number = 7
-
-    __del__ = _record_module_finalizer
-
-
-class _InheritedModuleLease(_ModuleLease):
-    pass
+_ModuleLease = type("_ModuleLease", (), {"__init__": lambda self: setattr(self, "number", 7), "__del__": _record_module_finalizer})
+_InheritedModuleLease = type("_InheritedModuleLease", (_ModuleLease,), {})
 
 
 class _RecordingHandler(BaseHTTPRequestHandler):
@@ -1774,16 +1760,14 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(mo
         hb.invalidate_dns_cache()
 
 
-@pytest.mark.parametrize(
-    "case_kind",
-    [
-        "counting_metaclass_hash_box", "unhashable_metaclass_bytes_body", "colliding_non_str_vars_key",
-        "spoofed_bytes_eq_metaclass_nonlocal_counter", "spoofed_bytes_eq_metaclass_method_annotations_alias",
-        "tombstoned_mutable_set_pop_order", "request_class_annotations_dict_alias",
-        "nested_handler_dict_mutation_and_clear", "nested_handler_dict_identity_check",
-        "slotted_handler_shared_dict", "closure_handler_shared_dict", "stash_on_first_attempt_handler_dict",
-    ],
-)
+@pytest.mark.parametrize("case_kind", [
+    "counting_metaclass_hash_box", "unhashable_metaclass_bytes_body", "colliding_non_str_vars_key",
+    "spoofed_bytes_eq_metaclass_nonlocal_counter", "spoofed_bytes_eq_metaclass_method_annotations_alias",
+    "tombstoned_mutable_set_pop_order", "request_class_annotations_dict_alias",
+    "nested_handler_dict_mutation_and_clear", "nested_handler_dict_identity_check",
+    "slotted_handler_shared_dict", "closure_handler_shared_dict", "stash_on_first_attempt_handler_dict",
+    "prebound_builtin_dict_get_lookup", "attempt1_stashed_builtin_dict_get_lookup",
+])
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(monkeypatch: pytest.MonkeyPatch, case_kind: str, opener_fn) -> None:
     """Codex v37..v41 A1-B3, A2-B2..A2-B5: Metaclass dunders, mutable sets, Request.__annotations__, and nested/slotted/closure/stashed handler-state aliases MUST stay passive and decline retry before backoff."""
@@ -1800,12 +1784,7 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
     _MetaCountedBox = _CountingHashMeta("_MetaCountedBox", (), {})
     _UnhashableMetaBody = type("_ClassWithoutHash", (type,), {"__hash__": None})("_UnhashableMetaBody", (bytes,), {})
 
-    class _SpoofBytesMeta(type):
-        def __hash__(cls) -> int:
-            return hash(bytes)
-
-        def __eq__(cls, other: object) -> bool:
-            return other is bytes or cls is other
+    _SpoofBytesMeta = type("_SpoofBytesMeta", (type,), {"__hash__": lambda cls: hash(bytes), "__eq__": lambda cls, other: other is bytes or cls is other})
 
     class _SpoofedCounter(metaclass=_SpoofBytesMeta):
         def next(self) -> bytes:
@@ -1814,17 +1793,7 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
             return str(nonlocal_count).encode("ascii")
 
     _SpoofedAnnotatedBox = _SpoofBytesMeta("_SpoofedAnnotatedBox", (), {"f": lambda self: None})
-
-    class _CollidingKey:
-        armed = False
-
-        def __hash__(self) -> int:
-            return hash("_data")
-
-        def __eq__(self, other: object) -> bool:
-            if self.armed:
-                raise RuntimeError("must not invoke key __eq__")
-            return self is other
+    _CollidingKey = type("_CollidingKey", (), {"armed": False, "__hash__": lambda self: hash("_data"), "__eq__": lambda self, other: (_ for _ in ()).throw(RuntimeError("must not invoke key __eq__")) if self.armed else (self is other)})
 
     class _SlottedStateProcessor(urllib.request.BaseHandler):
         __slots__ = ("shared",)
@@ -1885,6 +1854,12 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
         shared: dict[str, bytes] = {}
         return _make_req(meta=shared), b"B", _SlottedStateProcessor(shared)
 
+    def _bound_get_case(*, prebound: bool) -> tuple[urllib.request.Request, bytes, urllib.request.BaseHandler]:
+        shared: dict[str, bytes] = {}
+        proc = _proc_cls(lambda s, r: (setattr(s, "lookup", r.meta.get) if s.lookup is None else None, r.meta.__setitem__("k", b"B"), setattr(r, "data", s.lookup("k", b"A")), r.meta.clear()))
+        proc.lookup = shared.get if prebound else None  # type: ignore[attr-defined]
+        return _make_req(meta=shared if prebound else {}), b"B", proc
+
     builders: dict[str, Any] = {
         "counting_metaclass_hash_box": lambda: (setattr(_CountingHashMeta, "hashes", 0), _make_req(box=_MetaCountedBox()))[1:] + (b"0", _proc_cls(lambda _s, r: setattr(r, "data", str(_CountingHashMeta.hashes).encode("ascii")))),
         "unhashable_metaclass_bytes_body": lambda: (_make_req(_UnhashableMetaBody(b"ok")), b"ok", _proc_cls(lambda _s, _r: None)),
@@ -1898,6 +1873,8 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
         "slotted_handler_shared_dict": _slotted_dict_case,
         "closure_handler_shared_dict": _closure_dict_case,
         "stash_on_first_attempt_handler_dict": _stashed_dict_case,
+        "prebound_builtin_dict_get_lookup": lambda: _bound_get_case(prebound=True),
+        "attempt1_stashed_builtin_dict_get_lookup": lambda: _bound_get_case(prebound=False),
     }
 
     def _install_case() -> tuple[urllib.request.Request, bytes]:
@@ -1906,7 +1883,11 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
         return req_obj, exp
 
     probe_req, _ = _install_case()
-    if case_kind != "stash_on_first_attempt_handler_dict":
+    if case_kind == "prebound_builtin_dict_get_lookup":
+        redir = SafeCredentialRedirectHandler("https://relay.example.test/v1/push")
+        redir.shared = probe_req.meta  # type: ignore[attr-defined]
+        assert urllib_security._capture_request_attempt_snapshot(_make_req(meta=probe_req.meta), opener=urllib.request.build_opener(redir)).can_restore is False
+    if case_kind not in ("stash_on_first_attempt_handler_dict", "attempt1_stashed_builtin_dict_get_lookup"):
         assert urllib_security._capture_request_attempt_snapshot(probe_req).can_restore is False
     assert case_kind != "counting_metaclass_hash_box" or _CountingHashMeta.hashes == 0
     ok_wire: list[bytes] = []
@@ -1915,14 +1896,7 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
     with opener_fn(ok_req, timeout=15.0) as ok_resp:
         assert ok_resp.status == 202 and b"".join(ok_wire).split(b"\r\n\r\n", 1)[1] == expected_body
     retry_wire: list[bytes] = []
-    monkeypatch.setattr(
-        http.client.HTTPSConnection,
-        "connect",
-        lambda self: (
-            connect_calls.__setitem__("n", connect_calls["n"] + 1),
-            (_ for _ in ()).throw(dns_exc) if connect_calls["n"] == 1 else setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED, retry_wire)),
-        ),
-    )
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: (connect_calls.__setitem__("n", connect_calls["n"] + 1), (_ for _ in ()).throw(dns_exc) if connect_calls["n"] == 1 else setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED, retry_wire))))
     fail_req, _ = _install_case()
     with pytest.raises(urllib.error.URLError) as exc_info:
         opener_fn(fail_req, timeout=15.0)
@@ -1930,25 +1904,47 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
     assert case_kind != "counting_metaclass_hash_box" or _CountingHashMeta.hashes == 0
 
 
-@pytest.mark.parametrize("case_kind", ["proxy_callable_class_forbids_qualname", "processor_returns_stateful_get_method_subrequest"])
+@pytest.mark.parametrize("case_kind", ["proxy_callable_class_forbids_qualname", "processor_returns_stateful_get_method_subrequest", "processor_raising_dunder_class_after_request"])
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_proxy_callback_metaclasses_and_processor_subrequests_stay_passive(monkeypatch: pytest.MonkeyPatch, case_kind: str, opener_fn) -> None:
-    """Codex v39 A1-B5, A1-B6: ProxyHandler callable-class callbacks must never read __qualname__, and processor-returned Request subclasses must receive 0 extra get_method() calls."""
+    """Codex v39..v43 A1-B5..A1-B7: ProxyHandler callable-class callbacks, processor-returned Request subclasses, and post-request __class__ guards must stay passive."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
+    if case_kind == "processor_raising_dunder_class_after_request":
+        class _SealedClassProcessor(urllib.request.BaseHandler):
+            handler_order, sealed = 100, False
+
+            @property  # type: ignore[override]
+            def __class__(self):
+                if self.sealed:
+                    raise RuntimeError("must not read __class__")
+                return _SealedClassProcessor
+
+            def https_request(self, req):
+                self.sealed = True
+                return req
+
+        _SealedReason = type("_SealedReason", (TimeoutError,), {"__class__": property(lambda _self: (_ for _ in ()).throw(RuntimeError("must not read reason __class__")))})
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED)))
+        monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _SealedClassProcessor(), urllib.request.HTTPSHandler()))
+        with opener_fn(urllib.request.Request("https://relay.example.test/v1/push", data=b"abc", method="POST"), timeout=15.0) as ok_resp:
+            assert ok_resp.status == 202
+        for err_obj in (TimeoutError("timed out"), _make_tagged_dns_timeout("relay.example.test"), _SealedReason("timed out")):
+            slept.clear()
+            monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _SealedClassProcessor(), urllib.request.HTTPSHandler()))
+            monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda _self, e=err_obj: (_ for _ in ()).throw(e))
+            with pytest.raises(urllib.error.URLError) as exc_info:
+                opener_fn(urllib.request.Request("https://relay.example.test/v1/push", data=b"abc", method="POST"), timeout=15.0)
+            assert exc_info.value.reason is err_obj
+        return
     if case_kind == "proxy_callable_class_forbids_qualname":
-        class _ForbidQualnameMeta(type):
-            def __getattribute__(cls, name: str):
-                if name == "__qualname__":
-                    raise RuntimeError("must not read __qualname__")
-                return super().__getattribute__(name)
+        def _ok202(_cls, req):
+            resp = urllib.response.addinfourl(io.BytesIO(b'{"accepted":true}'), email.message.Message(), req.full_url, code=202)
+            resp.msg = "Accepted"
+            return resp
 
-        class _CallableOpenCallback(metaclass=_ForbidQualnameMeta):
-            def __new__(cls, req):
-                resp = urllib.response.addinfourl(io.BytesIO(b'{"accepted":true}'), email.message.Message(), req.full_url, code=202)
-                resp.msg = "Accepted"
-                return resp
-
+        _ForbidQualnameMeta = type("_ForbidQualnameMeta", (type,), {"__getattribute__": lambda cls, name: (_ for _ in ()).throw(RuntimeError("must not read __qualname__")) if name == "__qualname__" else type.__getattribute__(cls, name)})
+        _CallableOpenCallback = _ForbidQualnameMeta("_CallableOpenCallback", (), {"__new__": _ok202})
         proxy = urllib.request.ProxyHandler({})
         proxy.https_open = _CallableOpenCallback  # type: ignore[attr-defined]
         monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(proxy))
