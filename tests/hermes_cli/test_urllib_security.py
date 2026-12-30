@@ -890,13 +890,8 @@ def test_redirect_hop_dns_timeout_performs_zero_retries(
     assert tls_handler._redirect_seen is True
 
 
-@pytest.mark.parametrize(
-    "failure_kind",
-    ["http_503", "gaierror", "tcp_timeout", "redirect_refusal", "mismatched_dns_host"],
-)
-def test_non_dns_timeout_errors_perform_zero_retries(
-    monkeypatch: pytest.MonkeyPatch, failure_kind: str
-) -> None:
+@pytest.mark.parametrize("failure_kind", ["http_503", "gaierror", "tcp_timeout", "redirect_refusal", "mismatched_dns_host"])
+def test_non_dns_timeout_errors_perform_zero_retries(monkeypatch: pytest.MonkeyPatch, failure_kind: str) -> None:
     """Task 3.1(c/d): Zero retry on HTTPError, socket.gaierror, TCP TimeoutError, redirect refusal, and mismatched _hermes_dns_host."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
@@ -905,9 +900,7 @@ def test_non_dns_timeout_errors_perform_zero_retries(
     def _non_dns_connect(self) -> None:
         calls["n"] += 1
         if failure_kind == "http_503":
-            self.sock = _FakeRawHttpSocket(
-                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
+            self.sock = _FakeRawHttpSocket(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         if failure_kind == "gaierror":
             raise socket.gaierror(socket.EAI_NONAME, "nxdomain")
@@ -915,21 +908,15 @@ def test_non_dns_timeout_errors_perform_zero_retries(
             raise TimeoutError("timed out")
         if failure_kind == "mismatched_dns_host":
             raise _make_tagged_dns_timeout("proxy.other.test", "relay.example.test")
-        self.sock = _FakeRawHttpSocket(
-            b"HTTP/1.1 302 Found\r\nLocation: http://evil.example.test/cleartext\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
+        self.sock = _FakeRawHttpSocket(b"HTTP/1.1 302 Found\r\nLocation: http://evil.example.test/cleartext\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", _non_dns_connect)
-    monkeypatch.setattr(
-        urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler())
-    )
-    req = urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST")
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()))
     expected_exc = urllib.error.HTTPError if failure_kind == "http_503" else urllib.error.URLError
     opener = open_credentialed_url if failure_kind == "mismatched_dns_host" else open_tls_or_loopback_url
     with pytest.raises(expected_exc):
-        opener(req, timeout=15.0)
-    assert calls["n"] == 1
-    assert slept == []
+        opener(urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST"), timeout=15.0)
+    assert calls["n"] == 1 and slept == []
 
 
 def test_tight_timeout_budget_and_streaming_body_perform_zero_retries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -956,19 +943,12 @@ def test_tight_timeout_budget_and_streaming_body_perform_zero_retries(monkeypatc
         assert calls["n"] == 1 and slept == []
 
 
-def test_cross_origin_credential_stripping_preserved_across_dns_timeout_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_cross_origin_credential_stripping_preserved_across_dns_timeout_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Task 3.1(f): When Attempt 1 hits pre-connect DNS TimeoutError and Attempt 2 receives a cross-origin 302 redirect, all secrets remain stripped on the redirected hop."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
-
-    source = _server()
-    sink = _server()
-    _RecordingHandler.requests = []
-    _RecordingHandler.redirect_status = 302
-    _RecordingHandler.redirect_to = f"http://localhost:{sink.server_port}/sink"
-
+    source, sink = _server(), _server()
+    _RecordingHandler.requests, _RecordingHandler.redirect_status, _RecordingHandler.redirect_to = [], 302, f"http://localhost:{sink.server_port}/sink"
     orig_http_connect = http.client.HTTPConnection.connect
     attempts = {"n": 0}
 
@@ -983,21 +963,14 @@ def test_cross_origin_credential_stripping_preserved_across_dns_timeout_retry(
     installed.addheaders = [("X-Opener-Secret", "must-not-cross-on-retry")]
     monkeypatch.setattr(urllib.request, "_opener", installed)
     try:
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{source.server_port}/redirect",
-            headers=_credential_headers(),
-        )
-        with open_credentialed_url(request, timeout=10.0) as response:
+        with open_credentialed_url(urllib.request.Request(f"http://127.0.0.1:{source.server_port}/redirect", headers=_credential_headers()), timeout=10.0) as response:
             response.read()
     finally:
         source.shutdown()
         sink.shutdown()
-
-    assert slept == [0.25]
-    assert attempts["n"] == 3  # Attempt 1 (DNS timeout) + Attempt 2 (source 302) + Redirect hop (sink 200)
+    assert slept == [0.25] and attempts["n"] == 3
     method, headers = _RecordingHandler.requests[-1]
-    assert method == "GET"
-    assert headers["accept"] == "application/json"
+    assert method == "GET" and headers["accept"] == "application/json"
     assert headers["user-agent"] == "hermes-test"
     for secret_header in ("authorization", "cookie", "cf-access-client-secret", "x-custom-auth", "x-opener-secret"):
         assert secret_header not in headers
@@ -1032,23 +1005,14 @@ def test_accepted_post_never_replays_when_response_processor_follow_up_hits_dns_
             return response
 
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", _push_202_then_status_timeout_connect)
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(), _FollowUpStatusProcessor()),
-    )
-    post_req = urllib.request.Request("https://relay.example.test/push", data=b'{"notification":"once-only"}', headers={"Authorization": "Bearer secret"}, method="POST")
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(), _FollowUpStatusProcessor()))
     with pytest.raises(urllib.error.URLError):
-        opener_fn(post_req, timeout=15.0)
-    assert slept == []
-    assert b"".join(wire_sent).count(b"POST /push HTTP/1.1") == 1
+        opener_fn(urllib.request.Request("https://relay.example.test/push", data=b'{"notification":"once-only"}', headers={"Authorization": "Bearer secret"}, method="POST"), timeout=15.0)
+    assert slept == [] and b"".join(wire_sent).count(b"POST /push HTTP/1.1") == 1
 
 
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
-def test_accepted_post_never_replays_when_transport_uses_separate_urlopen(
-    monkeypatch: pytest.MonkeyPatch,
-    opener_fn,
-) -> None:
+def test_accepted_post_never_replays_when_transport_uses_separate_urlopen(monkeypatch: pytest.MonkeyPatch, opener_fn) -> None:
     """Codex v6 A2-B1: Installed transport that handles POST 202 Accepted and calls separate urllib.request.urlopen() before returning MUST NOT replay the accepted POST."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
@@ -1643,6 +1607,7 @@ def test_installed_httpx_custom_transport_never_replays_accepted_post(
         "third_access_raising_dict_request", "closure_request_attr", "finalizer_lease_attr",
         "inherited_finalizer_lease_attr", "mutable_class_attr_box_alias", "subrequest_mutable_class_attr",
         "subrequest_mutable_method_default", "subrequest_mutable_method_closure", "cyclic_tuple_list_attr",
+        "annotate_func_mutable_default_box", "rebound_immutable_class_counter_box", "rebound_subrequest_class_counter",
     ],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
@@ -1684,6 +1649,13 @@ def test_streaming_body_preprocessor_mutations_never_retry(
     class _MutableClassBox:
         value = bytearray(b"A")
 
+    class _AnnotateFuncMutableDefaultBox:
+        def __annotate_func__(self, acc=bytearray(b"A")):
+            return acc
+
+    class _ReboundCounterBox:
+        count = 0
+
     class _OpaqueNoDictRequest(urllib.request.Request):
         @property  # type: ignore[override]
         def __dict__(self):
@@ -1717,6 +1689,9 @@ def test_streaming_body_preprocessor_mutations_never_retry(
             closure_state.append(1)
             return len(closure_state)
 
+    class _ReboundCounterSubRequest(urllib.request.Request):
+        count = 0
+
     def _clone_stream_req(r: urllib.request.Request) -> urllib.request.Request:
         cloned = urllib.request.Request(r.full_url, data=io.BytesIO(bytes(r.data or b"")), headers=dict(r.header_items()), method=r.get_method())
         cloned.timeout = r.timeout  # type: ignore[attr-defined]
@@ -1737,6 +1712,16 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         cyc_tup = (cyc_list,)
         cyc_list.append(cyc_tup)
         r._cyc = cyc_tup  # type: ignore[attr-defined]
+
+    def _apply_rebound_box_counter(r: urllib.request.Request) -> urllib.request.Request:
+        _ReboundCounterBox.count += 1
+        r.data = str(r.box.count).encode("ascii")  # type: ignore[attr-defined]
+        return r
+
+    def _apply_rebound_subreq_counter(r: urllib.request.Request) -> urllib.request.Request:
+        _ReboundCounterSubRequest.count += 1
+        r.data = str(r.count).encode("ascii")  # type: ignore[attr-defined]
+        return r
 
     shared_slice_buf = bytearray(b"AA")
     mode_table: dict[str, tuple[Any, Any, Any]] = {
@@ -1764,6 +1749,9 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         "subrequest_mutable_method_default": (lambda: b"payload", lambda _r: None, lambda r: r),
         "subrequest_mutable_method_closure": (lambda: b"payload", lambda _r: None, lambda r: r),
         "cyclic_tuple_list_attr": (lambda: b"payload", _attach_cyclic_tuple, lambda r: r),
+        "annotate_func_mutable_default_box": (lambda: b"payload", lambda r: setattr(r, "box", _AnnotateFuncMutableDefaultBox()), lambda r: r),
+        "rebound_immutable_class_counter_box": (lambda: b"0", lambda r: (setattr(_ReboundCounterBox, "count", 0), setattr(r, "box", _ReboundCounterBox())), _apply_rebound_box_counter),
+        "rebound_subrequest_class_counter": (lambda: b"0", lambda _r: setattr(_ReboundCounterSubRequest, "count", 0), _apply_rebound_subreq_counter),
     }
     req_cls_by_mode: dict[str, type[urllib.request.Request]] = {
         "opaque_no_dict_request": _OpaqueNoDictRequest,
@@ -1772,6 +1760,7 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         "subrequest_mutable_class_attr": _MutableClassAttrRequest,
         "subrequest_mutable_method_default": _MutableMethodDefaultRequest,
         "subrequest_mutable_method_closure": _MutableMethodClosureRequest,
+        "rebound_subrequest_class_counter": _ReboundCounterSubRequest,
     }
     body_fn, attach_fn, proc_fn = mode_table[mutation_mode]
     req_cls = req_cls_by_mode.get(mutation_mode, urllib.request.Request)

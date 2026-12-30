@@ -574,13 +574,50 @@ _BUFFER_LEAF_EXACT_TYPES = (bytearray, array.array)
 _MEMORYVIEW_BACKING_EXACT_TYPES = (bytes, bytearray, array.array)
 
 
+_ClassMroMembers = tuple[tuple[type, tuple[tuple[str, Any], ...]], ...]
+_ClassMroSnapshotEntry = tuple[type, tuple[type, ...], _ClassMroMembers]
+
+
 @dataclass(frozen=True, slots=True)
 class _RequestAttemptSnapshot:
     """Pristine pre-Attempt-1 Request object-graph snapshot restored before DNS retry."""
 
     can_restore: bool
-    target_vars: dict[str, Any] | None
-    saved_vars: dict[str, Any] | None
+    request_cls: type | None = None
+    target_vars: dict[str, Any] | None = None
+    saved_vars: dict[str, Any] | None = None
+    class_snapshots: tuple[_ClassMroSnapshotEntry, ...] = ()
+
+
+def _snapshot_class_mro(cls: type, allowed_roots: tuple[type, ...]) -> _ClassMroMembers:
+    return tuple((base, tuple(vars(base).items())) for base in cls.__mro__ if base not in allowed_roots)
+
+
+def _class_mro_matches_snapshot(
+    cls: type,
+    allowed_roots: tuple[type, ...],
+    expected: _ClassMroMembers,
+) -> bool:
+    bases = tuple(base for base in cls.__mro__ if base not in allowed_roots)
+    if len(bases) != len(expected):
+        return False
+    for base, (exp_base, exp_items) in zip(bases, expected):
+        if base is not exp_base:
+            return False
+        cur_items = tuple(vars(base).items())
+        if len(cur_items) != len(exp_items):
+            return False
+        for (cur_k, cur_v), (exp_k, exp_v) in zip(cur_items, exp_items):
+            if cur_k != exp_k or cur_v is not exp_v:
+                return False
+    return True
+
+
+def _all_class_snapshots_match(entries: tuple[_ClassMroSnapshotEntry, ...]) -> bool:
+    try:
+        return all(_class_mro_matches_snapshot(cls, roots, expected) for cls, roots, expected in entries)
+    except Exception:  # health: allow BLE001 -- fail closed if dynamic MRO or class namespace inspection raises
+        return False
 
 
 def _is_deeply_atomic_immutable(val: Any, _depth: int = 0) -> bool:
@@ -612,8 +649,6 @@ def _function_has_no_mutable_state(fn: types.FunctionType, owner_cls: type) -> b
 def _member_allows_clean_dict_storage(base: type, attr: str, val: Any) -> bool:
     if attr in ("__dict__", "__weakref__"):
         return isinstance(val, types.GetSetDescriptorType) and getattr(val, "__objclass__", None) is base
-    if attr == "__annotate_func__":
-        return isinstance(val, types.FunctionType) and not vars(val)
     if isinstance(val, (types.FunctionType, staticmethod, classmethod)):
         fn = val.__func__ if isinstance(val, (staticmethod, classmethod)) else val
         return isinstance(fn, types.FunctionType) and _function_has_no_mutable_state(fn, base)
@@ -694,8 +729,11 @@ def _preseed_single_instance(
     dict_descr: Any,
     memo: dict[int, Any],
     pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    plain_classes: dict[type, None],
 ) -> None:
     cls = type(obj)
+    if cls is not types.SimpleNamespace:
+        plain_classes[cls] = None
     cloned_inst = types.SimpleNamespace() if cls is types.SimpleNamespace else object.__new__(cls)
     memo[id(obj)] = cloned_inst
     dict_id = id(raw_dict)
@@ -715,6 +753,7 @@ def _preseed_graph_instances(
     memo: dict[int, Any],
     seen: set[int],
     pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    plain_classes: dict[type, None],
 ) -> None:
     obj_id = id(obj)
     if obj_id in seen or obj_id in memo:
@@ -725,29 +764,29 @@ def _preseed_graph_instances(
     if obj_type is dict:
         seen.add(obj_id)
         for key, val in obj.items():
-            _preseed_graph_instances(key, memo, seen, pairs)
-            _preseed_graph_instances(val, memo, seen, pairs)
+            _preseed_graph_instances(key, memo, seen, pairs, plain_classes)
+            _preseed_graph_instances(val, memo, seen, pairs, plain_classes)
         return
     if obj_type in _ITERABLE_CONTAINER_TYPES:
         seen.add(obj_id)
         for item in obj:
-            _preseed_graph_instances(item, memo, seen, pairs)
+            _preseed_graph_instances(item, memo, seen, pairs, plain_classes)
         return
     if obj_type is memoryview:
         seen.add(obj_id)
-        _preseed_graph_instances(obj.obj, memo, seen, pairs)
+        _preseed_graph_instances(obj.obj, memo, seen, pairs, plain_classes)
         return
     inst_info = _resolve_cloneable_instance_dict(obj)
     if inst_info is None:
         return
     seen.add(obj_id)
     raw_dict, dict_descr = inst_info
-    _preseed_single_instance(obj, raw_dict, dict_descr, memo, pairs)
+    _preseed_single_instance(obj, raw_dict, dict_descr, memo, pairs, plain_classes)
     if id(raw_dict) not in seen:
         seen.add(id(raw_dict))
         for key, val in raw_dict.items():
-            _preseed_graph_instances(key, memo, seen, pairs)
-            _preseed_graph_instances(val, memo, seen, pairs)
+            _preseed_graph_instances(key, memo, seen, pairs, plain_classes)
+            _preseed_graph_instances(val, memo, seen, pairs, plain_classes)
 
 
 def _cast_memoryview_layout(
@@ -983,13 +1022,14 @@ def _verify_cloned_pair(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> None
 def _clone_request_vars_graph(
     raw_vars: dict[str, Any],
     memo_seed: dict[int, Any],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], tuple[type, ...]]:
     clone_ctx = _GraphCloneContext(memo=dict(memo_seed), in_progress=set())
     seen: set[int] = set()
     inst_dict_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    plain_classes: dict[type, None] = {}
     for key, val in raw_vars.items():
-        _preseed_graph_instances(key, clone_ctx.memo, seen, inst_dict_pairs)
-        _preseed_graph_instances(val, clone_ctx.memo, seen, inst_dict_pairs)
+        _preseed_graph_instances(key, clone_ctx.memo, seen, inst_dict_pairs, plain_classes)
+        _preseed_graph_instances(val, clone_ctx.memo, seen, inst_dict_pairs, plain_classes)
     for orig_dict, cloned_dict in inst_dict_pairs:
         for key, val in orig_dict.items():
             cloned_dict[_clone_graph_node(key, clone_ctx)] = _clone_graph_node(val, clone_ctx)
@@ -1000,19 +1040,47 @@ def _clone_request_vars_graph(
     for (ok, ov), (ck, cv) in zip(raw_vars.items(), cloned_root.items()):
         _verify_cloned_pair(ok, ck, verify_ctx)
         _verify_cloned_pair(ov, cv, verify_ctx)
-    return cloned_root
+    return cloned_root, tuple(plain_classes)
 
 
 def _capture_request_attempt_snapshot(request: urllib.request.Request) -> _RequestAttemptSnapshot:
     live_vars = _resolve_live_request_dict(request)
     if live_vars is None:
-        return _RequestAttemptSnapshot(can_restore=False, target_vars=None, saved_vars=None)
+        return _RequestAttemptSnapshot(can_restore=False)
     try:
+        req_cls = type(request)
         memo_seed = {id(request): _REQ_SELF_SENTINEL, id(live_vars): _REQ_VARS_SENTINEL}
-        cloned_vars = _clone_request_vars_graph(live_vars, memo_seed)
+        cloned_vars, plain_classes = _clone_request_vars_graph(live_vars, memo_seed)
+        req_roots = (urllib.request.Request, object)
+        plain_roots = (object,)
+        class_snapshots: tuple[_ClassMroSnapshotEntry, ...] = (
+            (req_cls, req_roots, _snapshot_class_mro(req_cls, req_roots)),
+            *((cls, plain_roots, _snapshot_class_mro(cls, plain_roots)) for cls in plain_classes),
+        )
     except Exception:  # health: allow BLE001 -- custom Request attributes fail closed when graph is outside supported algebra
-        return _RequestAttemptSnapshot(can_restore=False, target_vars=None, saved_vars=None)
-    return _RequestAttemptSnapshot(can_restore=True, target_vars=live_vars, saved_vars=cloned_vars)
+        return _RequestAttemptSnapshot(can_restore=False)
+    return _RequestAttemptSnapshot(
+        can_restore=True,
+        request_cls=req_cls,
+        target_vars=live_vars,
+        saved_vars=cloned_vars,
+        class_snapshots=class_snapshots,
+    )
+
+
+def _can_commit_restored_request_vars(
+    request: urllib.request.Request,
+    snapshot: _RequestAttemptSnapshot | None,
+    target_vars: dict[str, Any],
+) -> bool:
+    return (
+        snapshot is not None
+        and snapshot.can_restore
+        and snapshot.request_cls is not None
+        and type(request) is snapshot.request_cls
+        and _resolve_live_request_dict(request) is target_vars
+        and _all_class_snapshots_match(snapshot.class_snapshots)
+    )
 
 
 def _prepare_restored_request_vars(
@@ -1021,17 +1089,15 @@ def _prepare_restored_request_vars(
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     if (
         snapshot is None
-        or not snapshot.can_restore
         or snapshot.target_vars is None
         or snapshot.saved_vars is None
+        or not _can_commit_restored_request_vars(request, snapshot, snapshot.target_vars)
     ):
         return None
-    live_vars = _resolve_live_request_dict(request)
-    if live_vars is None or live_vars is not snapshot.target_vars:
-        return None
+    live_vars = snapshot.target_vars
     try:
         memo_seed = {_REQ_SELF_SENTINEL_ID: request, _REQ_VARS_SENTINEL_ID: live_vars}
-        restored_vars = _clone_request_vars_graph(snapshot.saved_vars, memo_seed)
+        restored_vars, _ = _clone_request_vars_graph(snapshot.saved_vars, memo_seed)
     except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if second-pass graph reconstruction fails
         return None
     return live_vars, restored_vars
@@ -1147,7 +1213,7 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                     raise
                 target_vars, restored_vars = prepared
                 budget_ok, retry_timeout = _compute_post_backoff_retry_timeout(deadline, timeout)
-                if not budget_ok or _resolve_live_request_dict(request) is not target_vars:
+                if not budget_ok or not _can_commit_restored_request_vars(request, request_snapshot, target_vars):
                     raise
                 target_vars.clear()
                 target_vars.update(restored_vars)
