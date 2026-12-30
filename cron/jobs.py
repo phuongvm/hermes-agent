@@ -1783,6 +1783,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "monitor_url": _normalize_job_optional_text,
     "enabled_toolsets": _normalize_enabled_toolsets,
     "workdir": _normalize_workdir,
+    "load_context_files": _normalize_optional_bool,
     "no_agent": bool,
     "context_from": _normalize_context_from,
     "failure_deliver": _normalize_failure_deliver,
@@ -1797,6 +1798,7 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
     "enabled_toolsets": _normalize_enabled_toolsets,
     "workdir": lambda v: None if v in {None, "", False} else _normalize_workdir(v),
+    "load_context_files": _normalize_optional_bool,
     "post_verify_script": _normalize_job_optional_text,
     "post_verify_timeout_sec": _normalize_post_verify_timeout,
     "post_verify_on_silent": _normalize_optional_bool,
@@ -1852,6 +1854,7 @@ def create_job(
     context_from: Optional[str | list[str]] = None,
     enabled_toolsets: Optional[list[str]] = None,
     workdir: Optional[str] = None,
+    load_context_files: Optional[bool] = None,
     no_agent: bool = False,
     attach_to_session: Optional[bool] = None,
     monitor_script: Optional[str] = None,
@@ -1879,7 +1882,8 @@ def create_job(
     deliver defaults to "origin" when ``origin`` is given, else "local"; repeat None = forever.
     script: stdout is injected as prompt context, or with ``no_agent=True`` IS the job (stdout
     delivered verbatim, requires ``script``). context_from: job id(s) whose latest output is
-    injected. workdir: absolute cwd for tools/scripts. monitor_script/monitor_url: cheap monitor
+    injected. workdir: absolute cwd for tools/scripts. load_context_files: True also loads the
+    workdir's project context files (AGENTS.md chain); None/False skips them (SOUL.md always loads). monitor_script/monitor_url: cheap monitor
     source run FIRST each tick; unchanged output suppresses the agent run (mutually exclusive,
     incompatible with ``no_agent``). reasoning_effort: per-job pin; capability NOT validated.
     interpreter: absolute/``~`` Python for ``.py`` script/monitor_script, validated at run time
@@ -1981,6 +1985,7 @@ def create_job(
         ("post_verify_script", f["post_verify_script"]),
         ("post_verify_timeout_sec", f["post_verify_timeout_sec"]),
         ("post_verify_on_silent", f["post_verify_on_silent"]),
+        ("load_context_files", f["load_context_files"]),
         ("paused_draft", _paused_draft), ("owner_plugin", owner_plugin),
     ):
         if value is not None:

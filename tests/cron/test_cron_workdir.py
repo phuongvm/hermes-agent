@@ -345,7 +345,8 @@ class TestRunJobTerminalCwd:
         )
 
         assert success is True
-        assert observed["skip_context_files"] is False
+        # P1: a workdir alone no longer loads project context files (opt-in via load_context_files).
+        assert observed["skip_context_files"] is True
         assert observed["task_id"].startswith("cron:cwd-bound:")
         assert observed["task_cwd_during_run"] == str(workdir)
         assert observed["terminal_cwd_during_run"] == baseline
