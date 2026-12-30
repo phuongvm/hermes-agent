@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import array
 import asyncio
 import copy
 import http.client
@@ -10,6 +11,7 @@ import logging
 import ssl
 import sys
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -548,6 +550,28 @@ def _clear_host_dns_timeout_negative_cache(host: str) -> None:
 
 _REQ_SELF_SENTINEL = object()
 _REQ_VARS_SENTINEL = object()
+_REQ_SELF_SENTINEL_ID = id(_REQ_SELF_SENTINEL)
+_REQ_VARS_SENTINEL_ID = id(_REQ_VARS_SENTINEL)
+
+
+class _EmptyHeap:
+    pass
+
+
+_EMPTY_HEAP_BASICSIZE = _EmptyHeap.__basicsize__
+_REQUEST_BASICSIZE = urllib.request.Request.__basicsize__
+_REQUEST_RAW_DICT_GET = vars(urllib.request.Request)["__dict__"].__get__
+_SIMPLENAMESPACE_RAW_DICT_GET = vars(types.SimpleNamespace)["__dict__"].__get__
+_FORBIDDEN_ATTR_HOOKS = frozenset({"__getattribute__", "__getattr__", "__setattr__", "__delattr__"})
+_FORBIDDEN_COPY_HOOKS = frozenset(
+    {"__copy__", "__deepcopy__", "__getstate__", "__setstate__", "__reduce__", "__reduce_ex__"}
+)
+_ATOMIC_IMMUTABLE_TYPES = frozenset({type(None), bool, int, float, complex, str, bytes, range})
+_ITERABLE_CONTAINER_TYPES = (list, tuple, set, frozenset)
+_SEQUENCE_EXACT_TYPES = (list, tuple)
+_SET_EXACT_TYPES = (set, frozenset)
+_BUFFER_LEAF_EXACT_TYPES = (bytearray, array.array)
+_MEMORYVIEW_BACKING_EXACT_TYPES = (bytes, bytearray, array.array)
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,7 +579,146 @@ class _RequestAttemptSnapshot:
     """Pristine pre-Attempt-1 Request object-graph snapshot restored before DNS retry."""
 
     can_restore: bool
+    target_vars: dict[str, Any] | None
     saved_vars: dict[str, Any] | None
+
+
+def _member_allows_clean_dict_storage(base: type, attr: str, val: Any) -> bool:
+    if attr in ("__dict__", "__weakref__"):
+        return isinstance(val, types.GetSetDescriptorType) and getattr(val, "__objclass__", None) is base
+    if isinstance(val, (types.FunctionType, staticmethod, classmethod)):
+        return True
+    return not (hasattr(val, "__get__") or hasattr(val, "__set__") or hasattr(val, "__delete__"))
+
+
+def _class_has_clean_dict_storage(
+    cls: type,
+    *,
+    expected_basicsize: int,
+    allowed_roots: tuple[type, ...],
+    forbid_copy_hooks: bool,
+) -> bool:
+    if type(cls) is not type or cls.__basicsize__ != expected_basicsize or cls.__itemsize__ != 0:
+        return False
+    for base in cls.__mro__:
+        if base in allowed_roots:
+            continue
+        base_vars = vars(base)
+        if base_vars.get("__slots__") or (_FORBIDDEN_ATTR_HOOKS & base_vars.keys()):
+            return False
+        if forbid_copy_hooks and (_FORBIDDEN_COPY_HOOKS & base_vars.keys()):
+            return False
+        if not all(_member_allows_clean_dict_storage(base, attr, val) for attr, val in base_vars.items()):
+            return False
+    return True
+
+
+def _resolve_live_request_dict(request: urllib.request.Request) -> dict[str, Any] | None:
+    try:
+        req_cls = type(request)
+        if not issubclass(req_cls, urllib.request.Request):
+            return None
+        if not _class_has_clean_dict_storage(
+            req_cls,
+            expected_basicsize=_REQUEST_BASICSIZE,
+            allowed_roots=(urllib.request.Request, object),
+            forbid_copy_hooks=False,
+        ):
+            return None
+        live_vars = _REQUEST_RAW_DICT_GET(request)
+        if type(live_vars) is not dict or vars(request) is not live_vars:
+            return None
+        return live_vars
+    except Exception:  # health: allow BLE001 -- custom Request subclasses can raise arbitrary errors during dict inspection
+        return None
+
+
+def _resolve_cloneable_instance_dict(obj: Any) -> tuple[dict[str, Any], Any] | None:
+    cls = type(obj)
+    if cls is types.SimpleNamespace:
+        raw_dict = _SIMPLENAMESPACE_RAW_DICT_GET(obj)
+        return (raw_dict, None) if (type(raw_dict) is dict and vars(obj) is raw_dict) else None
+    if (
+        cls.__module__ == "builtins"
+        or issubclass(cls, (BaseException, type))
+        or len(cls.__mro__) < 2
+        or not _class_has_clean_dict_storage(
+            cls,
+            expected_basicsize=_EMPTY_HEAP_BASICSIZE,
+            allowed_roots=(object,),
+            forbid_copy_hooks=True,
+        )
+    ):
+        return None
+    dict_descr = vars(cls.__mro__[-2]).get("__dict__")
+    if not isinstance(dict_descr, types.GetSetDescriptorType):
+        return None
+    raw_dict = dict_descr.__get__(obj)
+    if type(raw_dict) is not dict or vars(obj) is not raw_dict:
+        return None
+    return raw_dict, dict_descr
+
+
+def _preseed_single_instance(
+    obj: Any,
+    raw_dict: dict[str, Any],
+    dict_descr: Any,
+    memo: dict[int, Any],
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> None:
+    cls = type(obj)
+    cloned_inst = types.SimpleNamespace() if cls is types.SimpleNamespace else object.__new__(cls)
+    memo[id(obj)] = cloned_inst
+    dict_id = id(raw_dict)
+    if dict_id in memo:
+        existing = memo[dict_id]
+        if dict_descr is None or type(existing) is not dict:
+            raise TypeError("unsupported shared instance __dict__")
+        dict_descr.__set__(cloned_inst, existing)
+        return
+    cloned_dict = _SIMPLENAMESPACE_RAW_DICT_GET(cloned_inst) if dict_descr is None else dict_descr.__get__(cloned_inst)
+    memo[dict_id] = cloned_dict
+    pairs.append((raw_dict, cloned_dict))
+
+
+def _preseed_graph_instances(
+    obj: Any,
+    memo: dict[int, Any],
+    seen: set[int],
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> None:
+    obj_id = id(obj)
+    if obj_id in seen or obj_id in memo:
+        return
+    obj_type = type(obj)
+    if obj_type in _ATOMIC_IMMUTABLE_TYPES or obj_type in _BUFFER_LEAF_EXACT_TYPES:
+        return
+    if obj_type is dict:
+        seen.add(obj_id)
+        for key, val in obj.items():
+            _preseed_graph_instances(key, memo, seen, pairs)
+            _preseed_graph_instances(val, memo, seen, pairs)
+        return
+    if obj_type in _ITERABLE_CONTAINER_TYPES:
+        seen.add(obj_id)
+        for item in obj:
+            _preseed_graph_instances(item, memo, seen, pairs)
+        return
+    if obj_type is memoryview:
+        seen.add(obj_id)
+        _preseed_graph_instances(obj.obj, memo, seen, pairs)
+        return
+    inst_info = _resolve_cloneable_instance_dict(obj)
+    if inst_info is None:
+        return
+    seen.add(obj_id)
+    raw_dict, dict_descr = inst_info
+    _preseed_single_instance(obj, raw_dict, dict_descr, memo, pairs)
+    if id(raw_dict) not in seen:
+        seen.add(id(raw_dict))
+        for key, val in raw_dict.items():
+            _preseed_graph_instances(key, memo, seen, pairs)
+            _preseed_graph_instances(val, memo, seen, pairs)
 
 
 def _cast_memoryview_layout(
@@ -575,19 +738,17 @@ def _cast_memoryview_layout(
     return byte_view
 
 
-def _clone_memoryview_into_memo(mv: memoryview, memo: dict[int, Any]) -> None:
-    if id(mv) in memo:
-        return
+def _clone_memoryview_node(mv: memoryview, memo: dict[int, Any]) -> memoryview:
     if not mv.c_contiguous:
         raise ValueError("non-contiguous memoryview")
     backing_obj = mv.obj
-    if backing_obj is None:
-        raise ValueError("unbacked memoryview")
+    if backing_obj is None or type(backing_obj) not in _MEMORYVIEW_BACKING_EXACT_TYPES:
+        raise ValueError("unsupported memoryview backing")
     raw = mv.tobytes()
     orig_view = memoryview(backing_obj)
     if (orig_view.readonly and not mv.readonly) or orig_view.nbytes != len(raw) or orig_view.tobytes() != raw:
         raise ValueError("sliced memoryview")
-    copied_obj = copy.deepcopy(backing_obj, memo)
+    copied_obj = _clone_graph_node(backing_obj, memo)
     cand = _cast_memoryview_layout(memoryview(copied_obj), mv.format, tuple(mv.shape), mv.ndim, len(raw))
     rebuilt = cand.toreadonly() if (mv.readonly and not cand.readonly) else cand
     if not (
@@ -601,97 +762,231 @@ def _clone_memoryview_into_memo(mv: memoryview, memo: dict[int, Any]) -> None:
     ):
         raise ValueError("memoryview layout mismatch")
     memo[id(mv)] = rebuilt
-    memo.setdefault(id(memo), []).append((mv, backing_obj))
+    return rebuilt
 
 
-def _collect_graph_memoryviews(
-    obj: Any,
-    seen: set[int],
-    stop_ids: frozenset[int],
-    out: list[memoryview],
-) -> None:
+def _clone_bytearray_node(obj: bytearray, memo: dict[int, Any]) -> bytearray:
+    cloned = bytearray(obj)
+    memo[id(obj)] = cloned
+    return cloned
+
+
+def _clone_array_node(obj: array.array, memo: dict[int, Any]) -> array.array:
+    cloned = array.array(obj.typecode, obj)
+    memo[id(obj)] = cloned
+    return cloned
+
+
+def _clone_dict_node(obj: dict[Any, Any], memo: dict[int, Any]) -> dict[Any, Any]:
+    cloned: dict[Any, Any] = {}
+    memo[id(obj)] = cloned
+    for key, val in obj.items():
+        cloned[_clone_graph_node(key, memo)] = _clone_graph_node(val, memo)
+    return cloned
+
+
+def _clone_list_node(obj: list[Any], memo: dict[int, Any]) -> list[Any]:
+    cloned: list[Any] = []
+    memo[id(obj)] = cloned
+    cloned.extend(_clone_graph_node(item, memo) for item in obj)
+    return cloned
+
+
+def _clone_set_node(obj: set[Any], memo: dict[int, Any]) -> set[Any]:
+    cloned: set[Any] = set()
+    memo[id(obj)] = cloned
+    for item in obj:
+        cloned.add(_clone_graph_node(item, memo))
+    return cloned
+
+
+def _clone_tuple_node(obj: tuple[Any, ...], memo: dict[int, Any]) -> tuple[Any, ...]:
+    elems = [_clone_graph_node(item, memo) for item in obj]
     obj_id = id(obj)
-    if obj_id in seen or obj_id in stop_ids:
+    if obj_id in memo:
+        return memo[obj_id]
+    cloned = tuple(elems)
+    memo[obj_id] = cloned
+    return cloned
+
+
+def _clone_frozenset_node(obj: frozenset[Any], memo: dict[int, Any]) -> frozenset[Any]:
+    elems = [_clone_graph_node(item, memo) for item in obj]
+    obj_id = id(obj)
+    if obj_id in memo:
+        return memo[obj_id]
+    cloned = frozenset(elems)
+    memo[obj_id] = cloned
+    return cloned
+
+
+_EXACT_TYPE_CLONERS: dict[type, Callable[[Any, dict[int, Any]], Any]] = {
+    bytearray: _clone_bytearray_node,
+    array.array: _clone_array_node,
+    memoryview: _clone_memoryview_node,
+    dict: _clone_dict_node,
+    list: _clone_list_node,
+    set: _clone_set_node,
+    tuple: _clone_tuple_node,
+    frozenset: _clone_frozenset_node,
+}
+
+
+def _clone_graph_node(obj: Any, memo: dict[int, Any]) -> Any:
+    obj_id = id(obj)
+    if obj_id in memo:
+        return memo[obj_id]
+    obj_type = type(obj)
+    if obj_type in _ATOMIC_IMMUTABLE_TYPES:
+        return obj
+    cloner = _EXACT_TYPE_CLONERS.get(obj_type)
+    if cloner is not None:
+        return cloner(obj, memo)
+    raise TypeError(f"unsupported request graph type: {obj_type.__qualname__}")
+
+
+def _verify_pair_children(
+    orig: Any,
+    clone: Any,
+    memo: dict[int, Any],
+    sentinel_map: dict[int, Any],
+    fwd: dict[int, int],
+    rev: dict[int, int],
+) -> None:
+    obj_type = type(orig)
+    if obj_type is dict:
+        if len(orig) != len(clone):
+            raise ValueError("dict length mismatch")
+        for (ok, ov), (ck, cv) in zip(orig.items(), clone.items()):
+            _verify_cloned_pair(ok, ck, memo, sentinel_map, fwd, rev)
+            _verify_cloned_pair(ov, cv, memo, sentinel_map, fwd, rev)
         return
-    if isinstance(obj, memoryview):
-        seen.add(obj_id)
-        out.append(obj)
+    if obj_type in _SEQUENCE_EXACT_TYPES:
+        if len(orig) != len(clone):
+            raise ValueError("sequence length mismatch")
+        for oi, ci in zip(orig, clone):
+            _verify_cloned_pair(oi, ci, memo, sentinel_map, fwd, rev)
         return
-    if isinstance(obj, dict):
-        seen.add(obj_id)
-        for key, val in obj.items():
-            _collect_graph_memoryviews(key, seen, stop_ids, out)
-            _collect_graph_memoryviews(val, seen, stop_ids, out)
-    elif isinstance(obj, (list, tuple, set, frozenset)):
-        seen.add(obj_id)
-        for item in obj:
-            _collect_graph_memoryviews(item, seen, stop_ids, out)
-    elif hasattr(obj, "__dict__") and not isinstance(obj, type):
-        seen.add(obj_id)
-        _collect_graph_memoryviews(vars(obj), seen, stop_ids, out)
+    if obj_type in _SET_EXACT_TYPES:
+        if len(orig) != len(clone):
+            raise ValueError("set length mismatch")
+        for oi in orig:
+            ci = oi if type(oi) in _ATOMIC_IMMUTABLE_TYPES else memo[id(oi)]
+            if not any(x is ci for x in clone):
+                raise ValueError("set member bijection mismatch")
+            _verify_cloned_pair(oi, ci, memo, sentinel_map, fwd, rev)
+        return
+    if obj_type is memoryview:
+        if (orig.format, orig.shape, orig.readonly, orig.tobytes()) != (
+            clone.format,
+            clone.shape,
+            clone.readonly,
+            clone.tobytes(),
+        ):
+            raise ValueError("memoryview bijection mismatch")
+        _verify_cloned_pair(orig.obj, clone.obj, memo, sentinel_map, fwd, rev)
+        return
+    if obj_type in _BUFFER_LEAF_EXACT_TYPES:
+        if orig != clone:
+            raise ValueError("buffer content mismatch")
+        return
+    orig_info = _resolve_cloneable_instance_dict(orig)
+    clone_info = _resolve_cloneable_instance_dict(clone)
+    if orig_info is None or clone_info is None:
+        raise ValueError("unexpected instance in cloned graph")
+    _verify_cloned_pair(orig_info[0], clone_info[0], memo, sentinel_map, fwd, rev)
+
+
+def _verify_cloned_pair(
+    orig: Any,
+    clone: Any,
+    memo: dict[int, Any],
+    sentinel_map: dict[int, Any],
+    fwd: dict[int, int],
+    rev: dict[int, int],
+) -> None:
+    orig_id, clone_id = id(orig), id(clone)
+    if orig_id in sentinel_map:
+        if clone is not sentinel_map[orig_id] or rev.get(clone_id, orig_id) != orig_id:
+            raise ValueError("sentinel bijection mismatch")
+        fwd[orig_id] = clone_id
+        rev[clone_id] = orig_id
+        return
+    if clone_id in rev and rev[clone_id] != orig_id:
+        raise ValueError("reverse bijection collision")
+    if type(orig) is not type(clone):
+        raise ValueError("cloned type mismatch")
+    if type(orig) in _ATOMIC_IMMUTABLE_TYPES:
+        if orig is not clone:
+            raise ValueError("atomic identity mismatch")
+        return
+    if orig_id in fwd:
+        if fwd[orig_id] != clone_id:
+            raise ValueError("forward bijection mismatch")
+        return
+    if type(orig) not in (tuple, frozenset) and orig is clone:
+        raise ValueError("mutable node shared across snapshot boundary")
+    fwd[orig_id] = clone_id
+    rev[clone_id] = orig_id
+    _verify_pair_children(orig, clone, memo, sentinel_map, fwd, rev)
 
 
 def _clone_request_vars_graph(
     raw_vars: dict[str, Any],
     memo_seed: dict[int, Any],
-    keepalive: list[Any],
 ) -> dict[str, Any]:
     memo: dict[int, Any] = dict(memo_seed)
-    memo[id(memo)] = list(keepalive)
-    stop_ids = frozenset(
-        {_REQ_SELF_SENTINEL_ID, _REQ_VARS_SENTINEL_ID, *(id(x) for x in keepalive if x is not raw_vars)}
-    )
-    mvs: list[memoryview] = []
-    _collect_graph_memoryviews(raw_vars, set(), stop_ids, mvs)
-    for mv in mvs:
-        _clone_memoryview_into_memo(mv, memo)
-    return {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in raw_vars.items()}
-
-
-_REQ_SELF_SENTINEL_ID = id(_REQ_SELF_SENTINEL)
-_REQ_VARS_SENTINEL_ID = id(_REQ_VARS_SENTINEL)
-
-
-def _request_has_non_dict_slots(request: urllib.request.Request) -> bool:
-    req_cls = type(request)
-    if req_cls is urllib.request.Request:
-        return False
-    for base in req_cls.__mro__:
-        if base in (urllib.request.Request, object):
-            continue
-        if vars(base).get("__slots__"):
-            return True
-    return False
+    seen: set[int] = set()
+    inst_dict_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for key, val in raw_vars.items():
+        _preseed_graph_instances(key, memo, seen, inst_dict_pairs)
+        _preseed_graph_instances(val, memo, seen, inst_dict_pairs)
+    for orig_dict, cloned_dict in inst_dict_pairs:
+        for key, val in orig_dict.items():
+            cloned_dict[_clone_graph_node(key, memo)] = _clone_graph_node(val, memo)
+    cloned_root = {_clone_graph_node(k, memo): _clone_graph_node(v, memo) for k, v in raw_vars.items()}
+    if len(cloned_root) != len(raw_vars):
+        raise ValueError("root attribute count mismatch")
+    fwd: dict[int, int] = {}
+    rev: dict[int, int] = {}
+    for (ok, ov), (ck, cv) in zip(raw_vars.items(), cloned_root.items()):
+        _verify_cloned_pair(ok, ck, memo, memo_seed, fwd, rev)
+        _verify_cloned_pair(ov, cv, memo, memo_seed, fwd, rev)
+    return cloned_root
 
 
 def _capture_request_attempt_snapshot(request: urllib.request.Request) -> _RequestAttemptSnapshot:
+    live_vars = _resolve_live_request_dict(request)
+    if live_vars is None:
+        return _RequestAttemptSnapshot(can_restore=False, target_vars=None, saved_vars=None)
     try:
-        if _request_has_non_dict_slots(request):
-            return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
-        live_vars = vars(request)
-        if type(live_vars) is not dict:
-            return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
         memo_seed = {id(request): _REQ_SELF_SENTINEL, id(live_vars): _REQ_VARS_SENTINEL}
-        cloned_vars = _clone_request_vars_graph(live_vars, memo_seed, [request, live_vars])
-    except Exception:  # health: allow BLE001 -- custom Request subclasses/attributes can raise arbitrary Exception subclasses during __dict__/copy/pickle
-        return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
-    return _RequestAttemptSnapshot(can_restore=True, saved_vars=cloned_vars)
+        cloned_vars = _clone_request_vars_graph(live_vars, memo_seed)
+    except Exception:  # health: allow BLE001 -- custom Request attributes fail closed when graph is outside supported algebra
+        return _RequestAttemptSnapshot(can_restore=False, target_vars=None, saved_vars=None)
+    return _RequestAttemptSnapshot(can_restore=True, target_vars=live_vars, saved_vars=cloned_vars)
 
 
 def _prepare_restored_request_vars(
     request: urllib.request.Request,
     snapshot: _RequestAttemptSnapshot | None,
-) -> dict[str, Any] | None:
-    if snapshot is None or not snapshot.can_restore or snapshot.saved_vars is None:
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    if (
+        snapshot is None
+        or not snapshot.can_restore
+        or snapshot.target_vars is None
+        or snapshot.saved_vars is None
+    ):
+        return None
+    live_vars = _resolve_live_request_dict(request)
+    if live_vars is None or live_vars is not snapshot.target_vars:
         return None
     try:
-        live_vars = vars(request)
-        if type(live_vars) is not dict:
-            return None
         memo_seed = {_REQ_SELF_SENTINEL_ID: request, _REQ_VARS_SENTINEL_ID: live_vars}
-        return _clone_request_vars_graph(snapshot.saved_vars, memo_seed, [request, live_vars])
-    except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if __dict__ or second-pass attribute copy raises
+        restored_vars = _clone_request_vars_graph(snapshot.saved_vars, memo_seed)
+    except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if second-pass graph reconstruction fails
         return None
+    return live_vars, restored_vars
 
 
 def _is_eligible_for_dns_retry(
@@ -741,7 +1036,6 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
     for name, value in getattr(opener, "_hermes_initial_addheaders", ()):
         if not request.has_header(name):
             request.add_header(name, value)
-    request_snapshot = _capture_request_attempt_snapshot(request) if initial_replayable else None
 
     is_bool_timeout = isinstance(timeout, bool)
     is_numeric_timeout = isinstance(timeout, (int, float)) and not is_bool_timeout
@@ -754,6 +1048,16 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
 
     tracker = _find_opener_attempt_tracker(opener)
     stock_handler = _find_winning_stock_transport_handler(opener, scheme)
+    can_snapshot_for_retry = (
+        initial_replayable
+        and not is_bool_timeout
+        and not (is_numeric_timeout and not has_numeric_timeout)
+        and bool(expected_host)
+        and tracker is not None
+        and stock_handler is not None
+        and not _on_running_event_loop()
+    )
+    request_snapshot = _capture_request_attempt_snapshot(request) if can_snapshot_for_retry else None
     attempt = 0
     current_timeout = timeout
     try:
@@ -790,15 +1094,15 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 state.preconnect_reason = None
                 if not eligible:
                     raise
-                restored_vars = _prepare_restored_request_vars(request, request_snapshot)
-                if restored_vars is None:
+                prepared = _prepare_restored_request_vars(request, request_snapshot)
+                if prepared is None:
                     raise
+                target_vars, restored_vars = prepared
                 budget_ok, retry_timeout = _compute_post_backoff_retry_timeout(deadline, timeout)
-                if not budget_ok:
+                if not budget_ok or _resolve_live_request_dict(request) is not target_vars:
                     raise
-                inst_vars = vars(request)
-                inst_vars.clear()
-                inst_vars.update(restored_vars)
+                target_vars.clear()
+                target_vars.update(restored_vars)
                 _clear_host_dns_timeout_negative_cache(expected_host)
                 logger.warning(
                     "[URLLIB_DNS_RETRY] host=%s remaining_s=%.2f",

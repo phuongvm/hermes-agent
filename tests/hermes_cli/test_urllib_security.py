@@ -20,6 +20,7 @@ import queue
 import socket
 import ssl
 from threading import Barrier, Lock, Thread
+import types
 from typing import Any
 import urllib.error
 import urllib.request
@@ -1418,56 +1419,34 @@ def test_urllib_hooks_preserve_event_loop_sync_dns_caller_attribution(
         assert all(
             hook_name not in w
             for w in warns
-            for hook_name in (
-                "_instance_send",
-                "_tracked_do_open",
-                "_tracked_opener_open",
-                "_tracked_http_send",
-                ":connect",
-                ":send",
-            )
+            for hook_name in ("_instance_send", "_tracked_do_open", "_tracked_opener_open", "_tracked_http_send", ":connect", ":send")
         )
     finally:
         hb.invalidate_dns_cache()
 
 
-def test_custom_http_handler_do_open_receives_real_http_connection_subclass(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_custom_http_handler_do_open_receives_real_http_connection_subclass(monkeypatch: pytest.MonkeyPatch) -> None:
     """Codex v14 A1-B3: Installed HTTPHandler overriding do_open() receives a real HTTPConnection class (issubclass + class attrs intact)."""
     server = _server()
     inspected_classes: list[type] = []
 
     class _ClassInspectingHTTPHandler(urllib.request.HTTPHandler):
         def do_open(self, http_class, req, **http_conn_args):
-            assert isinstance(http_class, type)
-            assert issubclass(http_class, http.client.HTTPConnection)
-            assert hasattr(http_class, "default_port")
+            assert isinstance(http_class, type) and issubclass(http_class, http.client.HTTPConnection) and hasattr(http_class, "default_port")
             inspected_classes.append(http_class)
             return super().do_open(http_class, req, **http_conn_args)
 
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(_ClassInspectingHTTPHandler()),
-    )
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(_ClassInspectingHTTPHandler()))
     try:
-        for fn in (
-            lambda r: open_credentialed_url(r, timeout=5.0),
-            lambda r: open_tls_or_loopback_url(r, timeout=5.0),
-            lambda r: urllib.request.urlopen(r, timeout=5.0),
-        ):
-            req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/ok")
-            with fn(req) as resp:
+        for fn in (lambda r: open_credentialed_url(r, timeout=5.0), lambda r: open_tls_or_loopback_url(r, timeout=5.0), lambda r: urllib.request.urlopen(r, timeout=5.0)):
+            with fn(urllib.request.Request(f"http://127.0.0.1:{server.server_port}/ok")) as resp:
                 assert resp.status == 200
         assert len(inspected_classes) == 3
     finally:
         server.shutdown()
 
 
-def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(monkeypatch: pytest.MonkeyPatch) -> None:
     """Codex v14 A1-B4: Discarded HTTPError 503 exceptions with open streams are never retained in _EXCEPTION_PROVENANCE_RING."""
     class _TrackableStream(io.BytesIO):
         pass
@@ -1485,18 +1464,12 @@ def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(
     monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _Http503Handler()))
 
     def _run_151_discarded_503s() -> None:
-        callers = (
-            lambda r: open_credentialed_url(r, timeout=5.0),
-            lambda r: open_tls_or_loopback_url(r, timeout=5.0),
-            lambda r: urllib.request.urlopen(r, timeout=5.0),
-        )
+        callers = (lambda r: open_credentialed_url(r, timeout=5.0), lambda r: open_tls_or_loopback_url(r, timeout=5.0), lambda r: urllib.request.urlopen(r, timeout=5.0))
         for idx in range(151):
             req = urllib.request.Request(f"https://relay.example.test/fail-{idx}", data=b"payload", method="POST")
             request_refs.append(weakref.ref(req))
-            try:
+            with pytest.raises(urllib.error.HTTPError):
                 callers[idx % 3](req)
-            except urllib.error.HTTPError:
-                pass
             del req
 
     _run_151_discarded_503s()
@@ -1561,9 +1534,7 @@ def test_prewarmed_executor_post_with_separate_status_handler_never_replays_acro
             hb.invalidate_dns_cache()
 
 
-def test_request_preprocessor_using_fresh_executor_preserves_preconnect_dns_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_request_preprocessor_using_fresh_executor_preserves_preconnect_dns_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Codex v14 Hardening: An installed request preprocessor spawning a fresh worker thread for local header computation MUST NOT suppress legitimate pre-connect DNS retry."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
@@ -1573,8 +1544,7 @@ def test_request_preprocessor_using_fresh_executor_preserves_preconnect_dns_retr
 
         def https_request(self, req):
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                sig = ex.submit(lambda: "computed-sig").result(timeout=5.0)
-            req.add_unredirected_header("X-Computed-Sig", sig)
+                req.add_unredirected_header("X-Computed-Sig", ex.submit(lambda: "computed-sig").result(timeout=5.0))
             return req
 
     attempts = {"n": 0}
@@ -1584,33 +1554,16 @@ def test_request_preprocessor_using_fresh_executor_preserves_preconnect_dns_retr
         attempts["n"] += 1
         if attempts["n"] == 1:
             raise _make_tagged_dns_timeout("relay.example.test")
-        self.sock = _FakeRawHttpSocket(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n"
-            b'{"ok":true}',
-            wire_sent,
-        )
+        self.sock = _FakeRawHttpSocket(b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{"ok":true}', wire_sent)
 
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", _first_dns_timeout_then_ok_https_connect)
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _FreshExecutorHeaderSigner(),
-            urllib.request.HTTPSHandler(),
-        ),
-    )
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _FreshExecutorHeaderSigner(), urllib.request.HTTPSHandler()))
 
     for opener_fn in (open_credentialed_url, open_tls_or_loopback_url):
-        attempts["n"] = 0
-        slept.clear()
-        wire_sent.clear()
-        req = urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST")
-        with opener_fn(req, timeout=15.0) as resp:
+        attempts["n"], slept[:], wire_sent[:] = 0, [], []
+        with opener_fn(urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST"), timeout=15.0) as resp:
             assert resp.read() == b'{"ok":true}'
-        assert attempts["n"] == 2
-        assert slept == [0.25]
-        assert b"X-Computed-Sig: computed-sig" in b"".join(wire_sent)
+        assert attempts["n"] == 2 and slept == [0.25] and b"X-Computed-Sig: computed-sig" in b"".join(wire_sent)
 
 
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
@@ -1700,8 +1653,7 @@ def test_installed_httpx_custom_transport_never_replays_accepted_post(
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
 
-    accepted_posts = {"n": 0}
-    status_lookups = {"n": 0}
+    accepted_posts, status_lookups = {"n": 0}, {"n": 0}
     transmitted_bodies: list[bytes] = []
 
     def _timeout_dns(host, port, family=0, type=0, proto=0, flags=0):
@@ -1723,8 +1675,7 @@ def test_installed_httpx_custom_transport_never_replays_accepted_post(
 
         def http_open(self, req):
             with httpx.Client(trust_env=False, transport=httpx.MockTransport(_mock_httpx_handler)) as client:
-                post_resp = client.post(req.full_url, content=req.data or b"", headers=dict(req.header_items()))
-                assert post_resp.status_code == 202
+                assert client.post(req.full_url, content=req.data or b"", headers=dict(req.header_items())).status_code == 202
                 if status_mode == "httpx_status":
                     try:
                         client.get("http://localhost/status")
@@ -1743,33 +1694,33 @@ def test_installed_httpx_custom_transport_never_replays_accepted_post(
     class _HttpxDefaultOpenTransport(urllib.request.BaseHandler):
         def default_open(self, req):
             with httpx.Client(trust_env=False, transport=httpx.MockTransport(_mock_httpx_handler)) as client:
-                post_resp = client.post(req.full_url, content=req.data or b"", headers=dict(req.header_items()))
-                assert post_resp.status_code == 202
+                assert client.post(req.full_url, content=req.data or b"", headers=dict(req.header_items())).status_code == 202
 
     custom_handler = _HttpxDefaultOpenTransport() if status_mode == "default_open_fallthrough" else _HttpxCustomTransport()
     monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), custom_handler))
-
     try:
         req = urllib.request.Request("http://localhost/push", data=b'{"notification":"httpx-once"}', headers={"Authorization": "Bearer secret"}, method="POST")
         with pytest.raises(urllib.error.URLError):
             opener_fn(req, timeout=15.0)
-        assert accepted_posts["n"] == 1
-        assert transmitted_bodies == [b'{"notification":"httpx-once"}']
-        assert status_lookups["n"] == 1
-        assert slept == []
+        assert accepted_posts["n"] == 1 and transmitted_bodies == [b'{"notification":"httpx-once"}'] and status_lookups["n"] == 1 and slept == []
     finally:
         hb.invalidate_dns_cache()
 
 
 @pytest.mark.parametrize(
     "mutation_mode",
-    ["stream_to_bytes", "bytes_to_cloned_stream", "bytes_to_inplace_stream", "non_contiguous_memoryview", "shared_backing_writable_slices", "offset_sliced_memoryview", "uncopyable_request_attr", "pickling_error_attr", "copy_once_then_typeerror_attr", "opaque_no_dict_request"],
+    [
+        "stream_to_bytes", "bytes_to_cloned_stream", "bytes_to_inplace_stream", "non_contiguous_memoryview",
+        "shared_backing_writable_slices", "offset_sliced_memoryview", "uncopyable_request_attr", "pickling_error_attr",
+        "copy_once_then_typeerror_attr", "opaque_no_dict_request", "computed_copy_dict_request",
+        "third_access_raising_dict_request", "closure_request_attr",
+    ],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_streaming_body_preprocessor_mutations_never_retry(
     monkeypatch: pytest.MonkeyPatch, mutation_mode: str, opener_fn
 ) -> None:
-    """Codex v18/v22/v24/v26 A2-B6 & A2-B7 fail-closed: Stream mutations, non-contiguous or shared-slice memoryviews, PicklingError attrs, and second-copy TypeError attrs MUST perform 0 retries and preserve original behavior/URLError."""
+    """Codex v18..v30 A1-B1/A2-B1/A2-B6/A2-B7 fail-closed: Stream mutations, sliced memoryviews, custom/computed __dict__ Request subclasses, and opaque/closure attrs MUST perform 0 retries and preserve HTTP 202 / original URLError."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     processor_inputs: list[type] = []
@@ -1789,6 +1740,27 @@ def test_streaming_body_preprocessor_mutations_never_retry(
                 raise TypeError("second deepcopy failed")
             return _CopyOnceThenTypeErrorAttr(self._remaining - 1)
 
+    class _OpaqueNoDictRequest(urllib.request.Request):
+        @property  # type: ignore[override]
+        def __dict__(self):
+            raise TypeError("no dict")
+
+    orig_req_dict_get = vars(urllib.request.Request)["__dict__"].__get__
+
+    class _ComputedCopyDictRequest(urllib.request.Request):
+        @property  # type: ignore[override]
+        def __dict__(self):
+            return dict(orig_req_dict_get(self))
+
+    class _ThirdAccessRaisingDictRequest(urllib.request.Request):
+        @property  # type: ignore[override]
+        def __dict__(self):
+            raw = orig_req_dict_get(self)
+            raw["_dict_reads"] = raw.get("_dict_reads", 0) + 1
+            if raw["_dict_reads"] >= 3:
+                raise TypeError("third dict access failed")
+            return raw
+
     def _clone_stream_req(r: urllib.request.Request) -> urllib.request.Request:
         cloned = urllib.request.Request(r.full_url, data=io.BytesIO(bytes(r.data or b"")), headers=dict(r.header_items()), method=r.get_method())
         cloned.timeout = r.timeout  # type: ignore[attr-defined]
@@ -1805,22 +1777,22 @@ def test_streaming_body_preprocessor_mutations_never_retry(
             lambda r: setattr(r, "slice_peer", memoryview(shared_slice_buf)[:1]),
             lambda r: (r.slice_peer.__setitem__(0, 66), r)[1],
         ),
-        "offset_sliced_memoryview": (
-            lambda: memoryview(bytearray(b"xAA"))[1:],
-            lambda _r: None,
-            lambda r: (r.data.obj.__setitem__(1, 66), r)[1],
-        ),
+        "offset_sliced_memoryview": (lambda: memoryview(bytearray(b"xAA"))[1:], lambda _r: None, lambda r: (r.data.obj.__setitem__(1, 66), r)[1]),
         "uncopyable_request_attr": (lambda: b"payload", lambda r: setattr(r, "_custom_lock", Lock()), lambda r: r),
         "pickling_error_attr": (lambda: b"payload", lambda r: setattr(r, "_bad_attr", _RaisesPicklingErrorAttr()), lambda r: r),
         "copy_once_then_typeerror_attr": (lambda: b"payload", lambda r: setattr(r, "_fragile_attr", _CopyOnceThenTypeErrorAttr()), lambda r: r),
         "opaque_no_dict_request": (lambda: b"payload", lambda _r: None, lambda r: r),
+        "computed_copy_dict_request": (lambda: b"payload", lambda _r: None, lambda r: (setattr(r, "data", bytes(r.data) + b"x"), r)[1]),
+        "third_access_raising_dict_request": (lambda: b"payload", lambda _r: None, lambda r: r),
+        "closure_request_attr": (lambda: b"payload", lambda r: setattr(r, "_cb", lambda v: v), lambda r: r),
+    }
+    req_cls_by_mode: dict[str, type[urllib.request.Request]] = {
+        "opaque_no_dict_request": _OpaqueNoDictRequest,
+        "computed_copy_dict_request": _ComputedCopyDictRequest,
+        "third_access_raising_dict_request": _ThirdAccessRaisingDictRequest,
     }
     body_fn, attach_fn, proc_fn = mode_table[mutation_mode]
-
-    class _OpaqueNoDictRequest(urllib.request.Request):
-        @property  # type: ignore[override]
-        def __dict__(self):
-            raise TypeError("no dict")
+    req_cls = req_cls_by_mode.get(mutation_mode, urllib.request.Request)
 
     class _BodyMutatingPreprocessor(urllib.request.BaseHandler):
         handler_order = 100
@@ -1835,12 +1807,10 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         urllib.request.build_opener(urllib.request.ProxyHandler({}), _BodyMutatingPreprocessor(), urllib.request.HTTPSHandler()),
     )
 
-    if mutation_mode in ("pickling_error_attr", "opaque_no_dict_request"):
+    if mutation_mode in ("pickling_error_attr", "opaque_no_dict_request", "computed_copy_dict_request", "third_access_raising_dict_request", "closure_request_attr"):
         monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED)))
-        ok_cls = _OpaqueNoDictRequest if mutation_mode == "opaque_no_dict_request" else urllib.request.Request
-        ok_req = ok_cls("https://relay.example.test/v1/push", data=b"payload", method="POST")
-        if mutation_mode == "pickling_error_attr":
-            ok_req._bad_attr = _RaisesPicklingErrorAttr()  # type: ignore[attr-defined]
+        ok_req = req_cls("https://relay.example.test/v1/push", data=b"payload", method="POST")
+        attach_fn(ok_req)
         with opener_fn(ok_req, timeout=15.0) as ok_resp:
             assert ok_resp.status == 202
         processor_inputs.clear()
@@ -1851,7 +1821,6 @@ def test_streaming_body_preprocessor_mutations_never_retry(
 
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", _timeout_connect)
     initial_body = body_fn()
-    req_cls = _OpaqueNoDictRequest if mutation_mode == "opaque_no_dict_request" else urllib.request.Request
     req = req_cls("https://relay.example.test/v1/push", data=initial_body, headers={"Content-Length": str(len(initial_body) if not isinstance(initial_body, io.BytesIO) else 7)}, method="POST")
     attach_fn(req)
     with pytest.raises(urllib.error.URLError) as exc_info:
@@ -1860,6 +1829,8 @@ def test_streaming_body_preprocessor_mutations_never_retry(
     assert connect_calls["n"] == 1
     assert len(processor_inputs) == 1
     assert slept == []
+    if mutation_mode == "computed_copy_dict_request":
+        assert req.data == b"payloadx"
 
 
 def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]]:
@@ -1909,6 +1880,26 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
         req.value = b"B"
         req.data = req.meta["value"]
 
+    class _PlainBox:
+        pass
+
+    def _ns_box_then_vars_init(req):
+        req.box = types.SimpleNamespace(value=b"A")
+        req.meta, req.data = vars(req.box), b"A"
+
+    def _ns_vars_then_box_init(req):
+        box = types.SimpleNamespace(value=b"A")
+        req.meta, req.box, req.data = vars(box), box, b"A"
+
+    def _plain_box_vars_init(req):
+        box = _PlainBox()
+        box.value = b"A"
+        req.meta, req.box, req.data = vars(box), box, b"A"
+
+    def _box_vars_apply(req):
+        req.box.value = b"B"
+        req.data = req.meta["value"]
+
     return {
         "gzip_bytes": (lambda req: setattr(req, "data", raw_json), _gzip_apply, lambda body: gzip.decompress(body) == raw_json),
         "guarded_gzip_attr": (lambda req: setattr(req, "data", raw_json), _guarded_gzip_apply, lambda body: gzip.decompress(body) == raw_json),
@@ -1920,13 +1911,20 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
         "readonly_view_mutable_backing": (_readonly_mv_init, lambda req: req.buf.__setitem__(0, 66), lambda body: body == b"B"),
         "self_request_ref": (_self_ref_init, _self_ref_apply, lambda body: body == b"B"),
         "request_vars_ref": (_vars_ref_init, _vars_ref_apply, lambda body: body == b"B"),
+        "simplenamespace_box_then_vars": (_ns_box_then_vars_init, _box_vars_apply, lambda body: body == b"B"),
+        "simplenamespace_vars_then_box": (_ns_vars_then_box_init, _box_vars_apply, lambda body: body == b"B"),
+        "plain_class_vars_alias": (_plain_box_vars_init, _box_vars_apply, lambda body: body == b"B"),
     }
 
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
 @pytest.mark.parametrize(
     "transform_kind",
-    ["gzip_bytes", "guarded_gzip_attr", "guarded_json_envelope", "inplace_bytearray", "typed_uint16_memoryview", "shared_dict_refs", "shared_bytearray_buffer", "readonly_view_mutable_backing", "self_request_ref", "request_vars_ref"],
+    [
+        "gzip_bytes", "guarded_gzip_attr", "guarded_json_envelope", "inplace_bytearray", "typed_uint16_memoryview",
+        "shared_dict_refs", "shared_bytearray_buffer", "readonly_view_mutable_backing", "self_request_ref",
+        "request_vars_ref", "simplenamespace_box_then_vars", "simplenamespace_vars_then_box", "plain_class_vars_alias",
+    ],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
