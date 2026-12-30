@@ -8,6 +8,7 @@ import asyncio
 import copy
 import http.client
 import logging
+import socket
 import ssl
 import sys
 import time
@@ -297,18 +298,17 @@ def _with_loopback_bypass(handler):
 def _is_unmodified_stock_transport_handler(handler: Any, scheme: str) -> bool:
     if urllib.request.AbstractHTTPHandler.do_open is not _ORIG_ABSTRACT_DO_OPEN:
         return False
-    inst_vars = vars(handler)
     if scheme == "http":
         return (
             type(handler) is urllib.request.HTTPHandler
             and urllib.request.HTTPHandler.http_open is _ORIG_HTTP_HANDLER_OPEN
-            and not any(attr in inst_vars for attr in ("http_open", "do_open"))
+            and not any(attr in vars(handler) for attr in ("http_open", "do_open"))
         )
     if scheme == "https" and _HTTPS_HANDLER_CLS is not None:
         return (
             type(handler) is _HTTPS_HANDLER_CLS
             and getattr(_HTTPS_HANDLER_CLS, "https_open", None) is _ORIG_HTTPS_HANDLER_OPEN
-            and not any(attr in inst_vars for attr in ("https_open", "do_open"))
+            and not any(attr in vars(handler) for attr in ("https_open", "do_open"))
         )
     return False
 
@@ -414,7 +414,7 @@ class _StockPreconnectState:
 
 def _find_opener_attempt_tracker(opener: Any) -> _AttemptBoundaryTracker | None:
     for handler in getattr(opener, "handlers", ()):
-        if isinstance(handler, _AttemptBoundaryTracker):
+        if type(handler) is _AttemptBoundaryTracker:
             return handler
     return None
 
@@ -423,12 +423,10 @@ def _find_winning_stock_transport_handler(opener: Any, scheme: str) -> Any | Non
     if scheme not in ("http", "https"):
         return None
     handle_open_map = getattr(opener, "handle_open", None)
-    if not isinstance(handle_open_map, dict):
-        return None
-    if handle_open_map.get("default"):
+    if type(handle_open_map) is not dict or handle_open_map.get("default"):
         return None
     for handler in handle_open_map.get(scheme, ()):
-        if getattr(handler, "_hermes_stock_proxy", False):
+        if type(handler) is urllib.request.ProxyHandler and getattr(handler, "_hermes_stock_proxy", False):
             continue
         if _is_unmodified_stock_transport_handler(handler, scheme):
             return handler
@@ -577,21 +575,44 @@ _REQUEST_BASICSIZE = urllib.request.Request.__basicsize__
 _REQUEST_RAW_DICT_DESCR = vars(urllib.request.Request)["__dict__"]
 _REQUEST_RAW_DICT_GET = _REQUEST_RAW_DICT_DESCR.__get__
 _SIMPLENAMESPACE_RAW_DICT_GET = vars(types.SimpleNamespace)["__dict__"].__get__
-_ATOMIC_IMMUTABLE_TYPES = frozenset({type(None), bool, int, float, complex, str, bytes, range})
-_REPLAYABLE_DATA_EXACT_TYPES = frozenset({type(None), bytes, bytearray, memoryview})
-_ITERABLE_CONTAINER_TYPES = (list, tuple, set, frozenset)
-_SEQUENCE_EXACT_TYPES = (list, tuple)
-_SET_EXACT_TYPES = (set, frozenset)
-_BUFFER_LEAF_EXACT_TYPES = (bytearray, array.array)
-_MEMORYVIEW_BACKING_EXACT_TYPES = (bytes, bytearray, array.array)
-_ClassMroMembers = tuple[tuple[type, tuple[tuple[str, Any], ...]], ...]
-
-
-def _snapshot_class_mro(cls: type, allowed_roots: tuple[type, ...]) -> _ClassMroMembers:
-    return tuple((base, tuple(vars(base).items())) for base in cls.__mro__ if base not in allowed_roots)
-
-
-_ORIG_STDLIB_REQUEST_MRO_SNAPSHOT = _snapshot_class_mro(urllib.request.Request, (object,))
+_PINNED_SUPPORTED_TYPES: tuple[type, ...] = (
+    type(None),
+    bool,
+    int,
+    float,
+    complex,
+    str,
+    bytes,
+    range,
+    bytearray,
+    array.array,
+    memoryview,
+    dict,
+    list,
+    set,
+    tuple,
+    frozenset,
+    types.SimpleNamespace,
+)
+_ATOMIC_IMMUTABLE_TYPE_IDS: frozenset[int] = frozenset(
+    id(cls) for cls in (type(None), bool, int, float, complex, str, bytes, range)
+)
+_REPLAYABLE_DATA_EXACT_TYPE_IDS: frozenset[int] = frozenset(
+    id(cls) for cls in (type(None), bytes, bytearray, memoryview)
+)
+_NUMERIC_TIMEOUT_TYPE_IDS: frozenset[int] = frozenset({id(int), id(float)})
+_ITERABLE_CONTAINER_TYPE_IDS: frozenset[int] = frozenset(id(cls) for cls in (list, tuple, set, frozenset))
+_SEQUENCE_EXACT_TYPE_IDS: frozenset[int] = frozenset({id(list), id(tuple)})
+_SET_EXACT_TYPE_IDS: frozenset[int] = frozenset({id(set), id(frozenset)})
+_IMMUTABLE_COLLECTION_TYPE_IDS: frozenset[int] = frozenset({id(tuple), id(frozenset)})
+_BUFFER_LEAF_EXACT_TYPE_IDS: frozenset[int] = frozenset({id(bytearray), id(array.array)})
+_MEMORYVIEW_BACKING_EXACT_TYPE_IDS: frozenset[int] = frozenset(
+    id(cls) for cls in (bytes, bytearray, array.array)
+)
+_WATCHED_REQUEST_KEYS: frozenset[str] = frozenset({"_data", "_full_url", "fragment", "method"})
+_ORIG_STDLIB_REQUEST_ITEMS: tuple[tuple[str, Any], ...] = tuple(vars(urllib.request.Request).items())
+_ORIG_STDLIB_REQUEST_BY_KEY: dict[str, Any] = dict(_ORIG_STDLIB_REQUEST_ITEMS)
+_RequestClassItems = tuple[tuple[Any, Any], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -601,42 +622,60 @@ class _RequestAttemptSnapshot:
     can_restore: bool
     target_vars: dict[str, Any] | None = None
     saved_vars: dict[str, Any] | None = None
-    request_mro_snapshot: _ClassMroMembers = ()
+    request_items_snapshot: _RequestClassItems = ()
 
 
-def _class_mro_matches_snapshot(
-    cls: type,
-    allowed_roots: tuple[type, ...],
-    expected: _ClassMroMembers,
-) -> bool:
-    bases = tuple(base for base in cls.__mro__ if base not in allowed_roots)
-    if len(bases) != len(expected):
-        return False
-    for base, (exp_base, exp_items) in zip(bases, expected):
-        if base is not exp_base:
+def _stdlib_request_entry_is_benign_extra(key: str, val: Any) -> bool:
+    if key in ("__annotations__", "__annotations_cache__"):
+        return type(val) is dict and len(val) == 0
+    if key == "__annotate_func__":
+        return val is None
+    return False
+
+
+def _stdlib_request_items_match_baseline(cur_items: _RequestClassItems) -> bool:
+    matched_orig = 0
+    for cur_k, cur_v in cur_items:
+        if type(cur_k) is not str:
             return False
-        cur_items = tuple(vars(base).items())
-        if len(cur_items) != len(exp_items):
-            return False
-        for (cur_k, cur_v), (exp_k, exp_v) in zip(cur_items, exp_items):
-            if cur_k is not exp_k or cur_v is not exp_v:
+        if cur_k in _ORIG_STDLIB_REQUEST_BY_KEY:
+            exp_v = _ORIG_STDLIB_REQUEST_BY_KEY[cur_k]
+            if cur_v is not exp_v and not (cur_k == "__annotate_func__" and cur_v is None):
                 return False
+            matched_orig += 1
+        elif not _stdlib_request_entry_is_benign_extra(cur_k, cur_v):
+            return False
+    return matched_orig == len(_ORIG_STDLIB_REQUEST_BY_KEY)
+
+
+def _exact_items_match(cur_items: _RequestClassItems, exp_items: _RequestClassItems) -> bool:
+    if len(cur_items) != len(exp_items):
+        return False
+    for (cur_k, cur_v), (exp_k, exp_v) in zip(cur_items, exp_items):
+        if cur_k is not exp_k or cur_v is not exp_v:
+            return False
     return True
 
 
-def _stdlib_request_class_is_unmodified(expected: _ClassMroMembers = _ORIG_STDLIB_REQUEST_MRO_SNAPSHOT) -> bool:
+def _stdlib_request_class_is_unmodified(expected_items: _RequestClassItems | None = None) -> bool:
     req_cls = urllib.request.Request
     try:
-        return (
+        mro = req_cls.__mro__
+        if not (
             type(req_cls) is type
-            and req_cls.__mro__ == (req_cls, object)
+            and len(mro) == 2
+            and mro[0] is req_cls
+            and mro[1] is object
             and req_cls.__basicsize__ == _REQUEST_BASICSIZE
             and req_cls.__itemsize__ == 0
             and req_cls.__hash__ is object.__hash__
             and req_cls.__eq__ is object.__eq__
-            and vars(req_cls).get("__dict__") is _REQUEST_RAW_DICT_DESCR
-            and _class_mro_matches_snapshot(req_cls, (object,), expected)
-        )
+        ):
+            return False
+        cur_items = tuple(vars(req_cls).items())
+        if not _stdlib_request_items_match_baseline(cur_items):
+            return False
+        return expected_items is None or _exact_items_match(cur_items, expected_items)
     except Exception:  # health: allow BLE001 -- fail closed if stdlib Request class inspection raises
         return False
 
@@ -654,12 +693,18 @@ def _resolve_live_request_dict(request: urllib.request.Request) -> dict[str, Any
 
 
 def _extract_passive_replayable_url(live_vars: dict[str, Any]) -> str | None:
-    raw_data = live_vars.get("_data", None)
-    if type(raw_data) not in _REPLAYABLE_DATA_EXACT_TYPES:
+    watched: dict[str, Any] = {}
+    for key, val in live_vars.items():
+        if type(key) is not str:
+            return None
+        if key in _WATCHED_REQUEST_KEYS:
+            watched[key] = val
+    raw_data = watched.get("_data", None)
+    if id(type(raw_data)) not in _REPLAYABLE_DATA_EXACT_TYPE_IDS:
         return None
-    raw_url = live_vars.get("_full_url")
-    fragment = live_vars.get("fragment")
-    raw_method = live_vars.get("method")
+    raw_url = watched.get("_full_url")
+    fragment = watched.get("fragment")
+    raw_method = watched.get("method")
     if type(raw_url) is not str:
         return None
     if fragment is not None and type(fragment) is not str:
@@ -686,7 +731,8 @@ def _preseed_graph_namespaces(
     if obj_id in seen or obj_id in memo:
         return
     obj_type = type(obj)
-    if obj_type in _ATOMIC_IMMUTABLE_TYPES or obj_type in _BUFFER_LEAF_EXACT_TYPES:
+    obj_type_id = id(obj_type)
+    if obj_type_id in _ATOMIC_IMMUTABLE_TYPE_IDS or obj_type_id in _BUFFER_LEAF_EXACT_TYPE_IDS:
         return
     if obj_type is dict:
         seen.add(obj_id)
@@ -694,7 +740,7 @@ def _preseed_graph_namespaces(
             _preseed_graph_namespaces(key, memo, seen, pairs)
             _preseed_graph_namespaces(val, memo, seen, pairs)
         return
-    if obj_type in _ITERABLE_CONTAINER_TYPES:
+    if obj_type_id in _ITERABLE_CONTAINER_TYPE_IDS:
         seen.add(obj_id)
         for item in obj:
             _preseed_graph_namespaces(item, memo, seen, pairs)
@@ -757,7 +803,7 @@ def _clone_memoryview_node(mv: memoryview, ctx: _GraphCloneContext) -> memoryvie
     if not mv.c_contiguous:
         raise ValueError("non-contiguous memoryview")
     backing_obj = mv.obj
-    if backing_obj is None or type(backing_obj) not in _MEMORYVIEW_BACKING_EXACT_TYPES:
+    if backing_obj is None or id(type(backing_obj)) not in _MEMORYVIEW_BACKING_EXACT_TYPE_IDS:
         raise ValueError("unsupported memoryview backing")
     raw = mv.tobytes()
     orig_view = memoryview(backing_obj)
@@ -842,15 +888,15 @@ def _clone_frozenset_node(obj: frozenset[Any], ctx: _GraphCloneContext) -> froze
     return _clone_immutable_collection_node(obj, frozenset, ctx)
 
 
-_EXACT_TYPE_CLONERS: dict[type, Callable[[Any, _GraphCloneContext], Any]] = {
-    bytearray: _clone_bytearray_node,
-    array.array: _clone_array_node,
-    memoryview: _clone_memoryview_node,
-    dict: _clone_dict_node,
-    list: _clone_list_node,
-    set: _clone_set_node,
-    tuple: _clone_tuple_node,
-    frozenset: _clone_frozenset_node,
+_EXACT_TYPE_CLONERS_BY_ID: dict[int, Callable[[Any, _GraphCloneContext], Any]] = {
+    id(bytearray): _clone_bytearray_node,
+    id(array.array): _clone_array_node,
+    id(memoryview): _clone_memoryview_node,
+    id(dict): _clone_dict_node,
+    id(list): _clone_list_node,
+    id(set): _clone_set_node,
+    id(tuple): _clone_tuple_node,
+    id(frozenset): _clone_frozenset_node,
 }
 
 
@@ -858,13 +904,13 @@ def _clone_graph_node(obj: Any, ctx: _GraphCloneContext) -> Any:
     obj_id = id(obj)
     if obj_id in ctx.memo:
         return ctx.memo[obj_id]
-    obj_type = type(obj)
-    if obj_type in _ATOMIC_IMMUTABLE_TYPES:
+    obj_type_id = id(type(obj))
+    if obj_type_id in _ATOMIC_IMMUTABLE_TYPE_IDS:
         return obj
-    cloner = _EXACT_TYPE_CLONERS.get(obj_type)
+    cloner = _EXACT_TYPE_CLONERS_BY_ID.get(obj_type_id)
     if cloner is not None:
         return cloner(obj, ctx)
-    raise TypeError(f"unsupported request graph type: {obj_type.__qualname__}")
+    raise TypeError("unsupported request graph type")
 
 
 def _verify_buffer_leaf_pair(orig: Any, clone: Any) -> None:
@@ -877,6 +923,7 @@ def _verify_buffer_leaf_pair(orig: Any, clone: Any) -> None:
 
 def _verify_pair_children(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> None:
     obj_type = type(orig)
+    obj_type_id = id(obj_type)
     if obj_type is dict:
         if len(orig) != len(clone):
             raise ValueError("dict length mismatch")
@@ -884,20 +931,20 @@ def _verify_pair_children(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> No
             _verify_cloned_pair(ok, ck, ctx)
             _verify_cloned_pair(ov, cv, ctx)
         return
-    if obj_type in _SEQUENCE_EXACT_TYPES:
+    if obj_type_id in _SEQUENCE_EXACT_TYPE_IDS:
         if len(orig) != len(clone):
             raise ValueError("sequence length mismatch")
         for oi, ci in zip(orig, clone):
             _verify_cloned_pair(oi, ci, ctx)
         return
-    if obj_type in _SET_EXACT_TYPES:
+    if obj_type_id in _SET_EXACT_TYPE_IDS:
         if len(orig) != len(clone):
             raise ValueError("set length mismatch")
         clone_ids = {id(x) for x in clone}
         if len(clone_ids) != len(clone):
             raise ValueError("set identity cardinality mismatch")
         for oi in orig:
-            ci = oi if type(oi) in _ATOMIC_IMMUTABLE_TYPES else ctx.memo[id(oi)]
+            ci = oi if id(type(oi)) in _ATOMIC_IMMUTABLE_TYPE_IDS else ctx.memo[id(oi)]
             if id(ci) not in clone_ids:
                 raise ValueError("set member bijection mismatch")
             _verify_cloned_pair(oi, ci, ctx)
@@ -912,7 +959,7 @@ def _verify_pair_children(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> No
             raise ValueError("memoryview bijection mismatch")
         _verify_cloned_pair(orig.obj, clone.obj, ctx)
         return
-    if obj_type in _BUFFER_LEAF_EXACT_TYPES:
+    if obj_type_id in _BUFFER_LEAF_EXACT_TYPE_IDS:
         _verify_buffer_leaf_pair(orig, clone)
         return
     orig_dict = _resolve_simplenamespace_dict(orig)
@@ -932,9 +979,11 @@ def _verify_cloned_pair(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> None
         return
     if clone_id in ctx.rev and ctx.rev[clone_id] != orig_id:
         raise ValueError("reverse bijection collision")
-    if type(orig) is not type(clone):
+    orig_type = type(orig)
+    if orig_type is not type(clone):
         raise ValueError("cloned type mismatch")
-    if type(orig) in _ATOMIC_IMMUTABLE_TYPES:
+    orig_type_id = id(orig_type)
+    if orig_type_id in _ATOMIC_IMMUTABLE_TYPE_IDS:
         if orig is not clone:
             raise ValueError("atomic identity mismatch")
         return
@@ -942,7 +991,7 @@ def _verify_cloned_pair(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> None
         if ctx.fwd[orig_id] != clone_id:
             raise ValueError("forward bijection mismatch")
         return
-    if type(orig) not in (tuple, frozenset) and orig is clone:
+    if orig_type_id not in _IMMUTABLE_COLLECTION_TYPE_IDS and orig is clone:
         raise ValueError("mutable node shared across snapshot boundary")
     ctx.fwd[orig_id] = clone_id
     ctx.rev[clone_id] = orig_id
@@ -980,7 +1029,7 @@ def _capture_request_attempt_snapshot(
     if resolved_vars is None or _extract_passive_replayable_url(resolved_vars) is None:
         return _RequestAttemptSnapshot(can_restore=False)
     try:
-        req_mro = _snapshot_class_mro(urllib.request.Request, (object,))
+        req_items = tuple(vars(urllib.request.Request).items())
         memo_seed = {id(request): _REQ_SELF_SENTINEL, id(resolved_vars): _REQ_VARS_SENTINEL}
         cloned_vars = _clone_request_vars_graph(resolved_vars, memo_seed)
     except Exception:  # health: allow BLE001 -- custom Request attributes fail closed when graph is outside supported algebra
@@ -989,7 +1038,7 @@ def _capture_request_attempt_snapshot(
         can_restore=True,
         target_vars=resolved_vars,
         saved_vars=cloned_vars,
-        request_mro_snapshot=req_mro,
+        request_items_snapshot=req_items,
     )
 
 
@@ -1002,7 +1051,7 @@ def _can_commit_restored_request_vars(
         snapshot is not None
         and snapshot.can_restore
         and type(request) is urllib.request.Request
-        and _stdlib_request_class_is_unmodified(snapshot.request_mro_snapshot)
+        and _stdlib_request_class_is_unmodified(snapshot.request_items_snapshot)
         and _resolve_live_request_dict(request) is target_vars
     )
 
@@ -1068,6 +1117,14 @@ def _compute_post_backoff_retry_timeout(
     return True, timeout
 
 
+def _classify_passive_retry_timeout(timeout: Any) -> tuple[bool, bool]:
+    if id(type(timeout)) in _NUMERIC_TIMEOUT_TYPE_IDS:
+        return (True, True) if timeout > 0 else (False, False)
+    if timeout is None or timeout is getattr(socket, "_GLOBAL_DEFAULT_TIMEOUT", None):
+        return (True, False)
+    return (False, False)
+
+
 def _resolve_retry_preconnect_context(
     opener: Any,
     request: urllib.request.Request,
@@ -1075,12 +1132,12 @@ def _resolve_retry_preconnect_context(
 ) -> tuple[_AttemptBoundaryTracker, Any, str, bool, float | None, _RequestAttemptSnapshot] | None:
     if type(request) is not urllib.request.Request:
         return None
+    timeout_ok, has_numeric_timeout = _classify_passive_retry_timeout(timeout)
+    if not timeout_ok:
+        return None
     live_vars = _resolve_live_request_dict(request)
     passive_url = _extract_passive_replayable_url(live_vars) if live_vars is not None else None
-    is_bool_timeout = isinstance(timeout, bool)
-    is_numeric_timeout = isinstance(timeout, (int, float)) and not is_bool_timeout
-    has_numeric_timeout = is_numeric_timeout and timeout > 0
-    if passive_url is None or is_bool_timeout or (is_numeric_timeout and not has_numeric_timeout):
+    if passive_url is None:
         return None
     try:
         scheme, expected_host, _port = url_origin(passive_url)
