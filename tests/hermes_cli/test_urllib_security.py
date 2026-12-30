@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import asyncio
 import concurrent.futures
+import contextvars
 from dataclasses import dataclass
 import email.message
 import gc
@@ -307,44 +308,20 @@ def test_redirect_to_dotted_loopback_reaches_the_proxy_without_installed_or_requ
 
 
 def test_multihop_redirects_never_resurrect_credentials():
-    request = urllib.request.Request(
-        "https://a.example.test/models", headers=_credential_headers()
-    )
+    request = urllib.request.Request("https://a.example.test/models", headers=_credential_headers())
     handler = SafeCredentialRedirectHandler(request.full_url)
 
-    same_origin = handler.redirect_request(
-        request,
-        None,
-        302,
-        "Found",
-        {},
-        "https://a.example.test/step-two",
-    )
+    same_origin = handler.redirect_request(request, None, 302, "Found", {}, "https://a.example.test/step-two")
     assert same_origin is not None
     same_headers = {name.lower(): value for name, value in same_origin.header_items()}
     assert "authorization" in same_headers
 
-    cross_origin = handler.redirect_request(
-        same_origin,
-        None,
-        302,
-        "Found",
-        {},
-        "https://b.example.test/step-three",
-    )
+    cross_origin = handler.redirect_request(same_origin, None, 302, "Found", {}, "https://b.example.test/step-three")
     assert cross_origin is not None
     cross_headers = {name.lower(): value for name, value in cross_origin.header_items()}
-    assert "authorization" not in cross_headers
-    assert "cf-access-client-secret" not in cross_headers
+    assert "authorization" not in cross_headers and "cf-access-client-secret" not in cross_headers
 
-    returned = handler.redirect_request(
-        cross_origin,
-        None,
-        302,
-        "Found",
-        {},
-        "https://a.example.test/final",
-    )
+    returned = handler.redirect_request(cross_origin, None, 302, "Found", {}, "https://a.example.test/final")
     assert returned is not None
     returned_headers = {name.lower(): value for name, value in returned.header_items()}
     assert "authorization" not in returned_headers
@@ -473,12 +450,7 @@ def test_azure_anthropic_probe_drops_api_key_and_bearer_on_redirect():
 
 
 def _clear_ca_bundle_env(monkeypatch) -> None:
-    for name in (
-        "HERMES_CA_BUNDLE",
-        "SSL_CERT_FILE",
-        "REQUESTS_CA_BUNDLE",
-        "CURL_CA_BUNDLE",
-    ):
+    for name in ("HERMES_CA_BUNDLE", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -488,18 +460,9 @@ def test_hermes_owned_opener_uses_resolved_https_context(monkeypatch):
     context = ssl.create_default_context()
     monkeypatch.setattr(urllib.request, "_opener", None)
     monkeypatch.setattr(urllib_security, "_resolved_https_context", lambda: context)
-
-    opener = urllib_security._secure_opener_from_installed_policy(
-        "https://models.example.test/catalog"
-    )
-
-    https_handlers = [
-        handler
-        for handler in opener.handlers
-        if isinstance(handler, urllib.request.HTTPSHandler)
-    ]
-    assert len(https_handlers) == 1
-    assert getattr(https_handlers[0], "_context", None) is context
+    opener = urllib_security._secure_opener_from_installed_policy("https://models.example.test/catalog")
+    https_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+    assert len(https_handlers) == 1 and getattr(https_handlers[0], "_context", None) is context
 
 
 def test_resolved_https_context_defers_to_the_platform_store(monkeypatch, tmp_path):
@@ -1760,6 +1723,43 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(mo
         hb.invalidate_dns_cache()
 
 
+def _build_indirect_headers_get_case(cvar: contextvars.ContextVar[Any], *, via_cvar: bool, prebound: bool) -> tuple[urllib.request.Request, bytes, urllib.request.BaseHandler]:
+    cvar.set(None)
+    holder_mod = types.ModuleType("holder")
+    holder_mod.lookup = None  # type: ignore[attr-defined]
+    req = urllib.request.Request("https://relay.example.test/v1/push", data=b"init", method="POST")
+    if prebound:
+        cvar.set(req.headers.get) if via_cvar else setattr(holder_mod, "lookup", req.headers.get)
+
+    def _apply(_self: Any, r: urllib.request.Request) -> None:
+        lk = cvar.get() if via_cvar else holder_mod.lookup
+        if lk is None:
+            lk = r.headers.get
+            cvar.set(lk) if via_cvar else setattr(holder_mod, "lookup", lk)
+        r.add_header("X-probe", "B")
+        r.data = lk("X-probe", "A").encode("ascii")
+        r.remove_header("X-probe")
+
+    return req, b"B", type("_IndirectProc", (urllib.request.BaseHandler,), {"handler_order": 100, "https_request": lambda self, r: (_apply(self, r), r)[1]})()
+
+
+def _build_indirect_mutable_tuple_case(cvar: contextvars.ContextVar[Any], *, prebound: bool) -> tuple[urllib.request.Request, bytes, urllib.request.BaseHandler]:
+    cvar.set(None)
+    req = urllib.request.Request("https://relay.example.test/v1/push", data=b"init", method="POST")
+    req.pair = ({"k": b"A"},)  # type: ignore[attr-defined]
+    if prebound:
+        cvar.set(req.pair)
+
+    def _apply(_self: Any, r: urllib.request.Request) -> None:
+        saved = cvar.get()
+        if saved is None:
+            saved = r.pair
+            cvar.set(saved)
+        r.data = b"B" if r.pair is saved else b"A"
+
+    return req, b"B", type("_TupleProc", (urllib.request.BaseHandler,), {"handler_order": 100, "https_request": lambda self, r: (_apply(self, r), r)[1]})()
+
+
 @pytest.mark.parametrize("case_kind", [
     "counting_metaclass_hash_box", "unhashable_metaclass_bytes_body", "colliding_non_str_vars_key",
     "spoofed_bytes_eq_metaclass_nonlocal_counter", "spoofed_bytes_eq_metaclass_method_annotations_alias",
@@ -1767,23 +1767,25 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(mo
     "nested_handler_dict_mutation_and_clear", "nested_handler_dict_identity_check",
     "slotted_handler_shared_dict", "closure_handler_shared_dict", "stash_on_first_attempt_handler_dict",
     "prebound_builtin_dict_get_lookup", "attempt1_stashed_builtin_dict_get_lookup",
+    "contextvar_prebound_headers_get_lookup", "contextvar_attempt1_headers_get_lookup",
+    "module_attr_prebound_headers_get_lookup", "module_attr_attempt1_headers_get_lookup",
+    "contextvar_prebound_mutable_tuple_alias", "contextvar_attempt1_mutable_tuple_alias",
 ])
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(monkeypatch: pytest.MonkeyPatch, case_kind: str, opener_fn) -> None:
-    """Codex v37..v41 A1-B3, A2-B2..A2-B5: Metaclass dunders, mutable sets, Request.__annotations__, and nested/slotted/closure/stashed handler-state aliases MUST stay passive and decline retry before backoff."""
+    """Codex v37..v45 A1-B3, A2-B2..A2-B5: Metaclass dunders, mutable sets, Request.__annotations__, and direct/ContextVar/Module handler-state aliases MUST stay passive and decline retry before backoff."""
     slept, connect_calls, dns_exc, nonlocal_count = [], {"n": 0}, _make_tagged_dns_timeout("relay.example.test"), 0
+    cvar: contextvars.ContextVar[Any] = contextvars.ContextVar("hermes_test_headers_lk", default=None)
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
 
     class _CountingHashMeta(type):
         hashes = 0
-
         def __hash__(cls) -> int:
             _CountingHashMeta.hashes += 1
             return super().__hash__()
 
     _MetaCountedBox = _CountingHashMeta("_MetaCountedBox", (), {})
     _UnhashableMetaBody = type("_ClassWithoutHash", (type,), {"__hash__": None})("_UnhashableMetaBody", (bytes,), {})
-
     _SpoofBytesMeta = type("_SpoofBytesMeta", (type,), {"__hash__": lambda cls: hash(bytes), "__eq__": lambda cls, other: other is bytes or cls is other})
 
     class _SpoofedCounter(metaclass=_SpoofBytesMeta):
@@ -1796,14 +1798,11 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
     _CollidingKey = type("_CollidingKey", (), {"armed": False, "__hash__": lambda self: hash("_data"), "__eq__": lambda self, other: (_ for _ in ()).throw(RuntimeError("must not invoke key __eq__")) if self.armed else (self is other)})
 
     class _SlottedStateProcessor(urllib.request.BaseHandler):
-        __slots__ = ("shared",)
-        handler_order = 100
-
+        __slots__, handler_order = ("shared",), 100
         def __init__(self, shared: dict[str, bytes]) -> None:
             self.shared = shared
-
         def https_request(self, r):
-            self.shared["k"] = b"B"
+            self.shared["k"], r.data = b"B", b"B"
             r.data = r.meta.get("k", b"A")
             self.shared.clear()
             return r
@@ -1834,25 +1833,14 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
 
     def _nested_dict_case(*, mutate: bool) -> tuple[urllib.request.Request, bytes, urllib.request.BaseHandler]:
         shared: dict[str, bytes] = {}
-        proc = _proc_cls(
-            (lambda s, r: (s.state["pending"].__setitem__("k", b"B"), setattr(r, "data", r.meta.get("k", b"A")), s.state["pending"].clear()))
-            if mutate else (lambda s, r: setattr(r, "data", b"B" if r.meta is s.state["pending"] else b"A"))
-        )
+        proc = _proc_cls((lambda s, r: (s.state["pending"].__setitem__("k", b"B"), setattr(r, "data", r.meta.get("k", b"A")), s.state["pending"].clear())) if mutate else (lambda s, r: setattr(r, "data", b"B" if r.meta is s.state["pending"] else b"A")))
         proc.state = {"pending": shared}  # type: ignore[attr-defined]
         return _make_req(meta=shared), b"B", proc
-
-    def _closure_dict_case() -> tuple[urllib.request.Request, bytes, urllib.request.BaseHandler]:
-        shared: dict[str, bytes] = {}
-        return _make_req(meta=shared), b"B", _proc_cls(lambda _s, r: (shared.__setitem__("k", b"B"), setattr(r, "data", r.meta.get("k", b"A")), shared.clear()))
 
     def _stashed_dict_case() -> tuple[urllib.request.Request, bytes, urllib.request.BaseHandler]:
         proc = _proc_cls(lambda s, r: (setattr(s, "stash", r.meta) if s.stash is None else None, setattr(r, "data", b"B" if r.meta is s.stash else b"A")))
         proc.stash = None  # type: ignore[attr-defined]
         return _make_req(meta={}), b"B", proc
-
-    def _slotted_dict_case() -> tuple[urllib.request.Request, bytes, urllib.request.BaseHandler]:
-        shared: dict[str, bytes] = {}
-        return _make_req(meta=shared), b"B", _SlottedStateProcessor(shared)
 
     def _bound_get_case(*, prebound: bool) -> tuple[urllib.request.Request, bytes, urllib.request.BaseHandler]:
         shared: dict[str, bytes] = {}
@@ -1870,38 +1858,50 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
         "request_class_annotations_dict_alias": lambda: (urllib.request.Request.__annotations__.clear(), _make_req(meta=urllib.request.Request.__annotations__))[1:] + (b"B", _proc_cls(lambda _s, r: (r.meta.__setitem__("k", b"B"), setattr(r, "data", urllib.request.Request.__annotations__.get("k", b"A")), r.meta.clear()))),
         "nested_handler_dict_mutation_and_clear": lambda: _nested_dict_case(mutate=True),
         "nested_handler_dict_identity_check": lambda: _nested_dict_case(mutate=False),
-        "slotted_handler_shared_dict": _slotted_dict_case,
-        "closure_handler_shared_dict": _closure_dict_case,
+        "slotted_handler_shared_dict": lambda: (s := {}, (_make_req(meta=s), b"B", _SlottedStateProcessor(s)))[1],
+        "closure_handler_shared_dict": lambda: (s := {}, (_make_req(meta=s), b"B", _proc_cls(lambda _s, r: (s.__setitem__("k", b"B"), setattr(r, "data", r.meta.get("k", b"A")), s.clear()))))[1],
         "stash_on_first_attempt_handler_dict": _stashed_dict_case,
         "prebound_builtin_dict_get_lookup": lambda: _bound_get_case(prebound=True),
         "attempt1_stashed_builtin_dict_get_lookup": lambda: _bound_get_case(prebound=False),
+        "contextvar_prebound_headers_get_lookup": lambda: _build_indirect_headers_get_case(cvar, via_cvar=True, prebound=True),
+        "contextvar_attempt1_headers_get_lookup": lambda: _build_indirect_headers_get_case(cvar, via_cvar=True, prebound=False),
+        "module_attr_prebound_headers_get_lookup": lambda: _build_indirect_headers_get_case(cvar, via_cvar=False, prebound=True),
+        "module_attr_attempt1_headers_get_lookup": lambda: _build_indirect_headers_get_case(cvar, via_cvar=False, prebound=False),
+        "contextvar_prebound_mutable_tuple_alias": lambda: _build_indirect_mutable_tuple_case(cvar, prebound=True),
+        "contextvar_attempt1_mutable_tuple_alias": lambda: _build_indirect_mutable_tuple_case(cvar, prebound=False),
     }
+    attempt1_only_cases = ("stash_on_first_attempt_handler_dict", "attempt1_stashed_builtin_dict_get_lookup", "contextvar_attempt1_headers_get_lookup", "module_attr_attempt1_headers_get_lookup", "contextvar_attempt1_mutable_tuple_alias")
 
     def _install_case() -> tuple[urllib.request.Request, bytes]:
         req_obj, exp, proc = builders[case_kind]()
         monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), proc, urllib.request.HTTPSHandler()))
         return req_obj, exp
 
-    probe_req, _ = _install_case()
-    if case_kind == "prebound_builtin_dict_get_lookup":
-        redir = SafeCredentialRedirectHandler("https://relay.example.test/v1/push")
-        redir.shared = probe_req.meta  # type: ignore[attr-defined]
-        assert urllib_security._capture_request_attempt_snapshot(_make_req(meta=probe_req.meta), opener=urllib.request.build_opener(redir)).can_restore is False
-    if case_kind not in ("stash_on_first_attempt_handler_dict", "attempt1_stashed_builtin_dict_get_lookup"):
-        assert urllib_security._capture_request_attempt_snapshot(probe_req).can_restore is False
-    assert case_kind != "counting_metaclass_hash_box" or _CountingHashMeta.hashes == 0
-    ok_wire: list[bytes] = []
-    monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED, ok_wire)))
-    ok_req, expected_body = _install_case()
-    with opener_fn(ok_req, timeout=15.0) as ok_resp:
-        assert ok_resp.status == 202 and b"".join(ok_wire).split(b"\r\n\r\n", 1)[1] == expected_body
-    retry_wire: list[bytes] = []
-    monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: (connect_calls.__setitem__("n", connect_calls["n"] + 1), (_ for _ in ()).throw(dns_exc) if connect_calls["n"] == 1 else setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED, retry_wire))))
-    fail_req, _ = _install_case()
-    with pytest.raises(urllib.error.URLError) as exc_info:
-        opener_fn(fail_req, timeout=15.0)
-    assert exc_info.value.reason is dns_exc and connect_calls["n"] == 1 and slept == [] and retry_wire == []
-    assert case_kind != "counting_metaclass_hash_box" or _CountingHashMeta.hashes == 0
+    try:
+        if case_kind == "prebound_builtin_dict_get_lookup":
+            monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()))
+            assert urllib_security._capture_request_attempt_snapshot(_make_req(meta={}), opener=urllib.request.build_opener(SafeCredentialRedirectHandler("https://relay.example.test/v1/push"))).can_restore is True
+            redir = SafeCredentialRedirectHandler("https://relay.example.test/v1/push")
+            redir.shared = {}  # type: ignore[attr-defined]
+            assert urllib_security._capture_request_attempt_snapshot(_make_req(meta=redir.shared), opener=urllib.request.build_opener(redir)).can_restore is False
+        probe_req, _ = _install_case()
+        if case_kind not in attempt1_only_cases:
+            assert urllib_security._capture_request_attempt_snapshot(probe_req).can_restore is False
+        assert case_kind != "counting_metaclass_hash_box" or _CountingHashMeta.hashes == 0
+        ok_wire: list[bytes] = []
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED, ok_wire)))
+        ok_req, expected_body = _install_case()
+        with opener_fn(ok_req, timeout=15.0) as ok_resp:
+            assert ok_resp.status == 202 and b"".join(ok_wire).split(b"\r\n\r\n", 1)[1] == expected_body
+        retry_wire: list[bytes] = []
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: (connect_calls.__setitem__("n", connect_calls["n"] + 1), (_ for _ in ()).throw(dns_exc) if connect_calls["n"] == 1 else setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED, retry_wire))))
+        fail_req, _ = _install_case()
+        with pytest.raises(urllib.error.URLError) as exc_info:
+            opener_fn(fail_req, timeout=15.0)
+        assert exc_info.value.reason is dns_exc and connect_calls["n"] == 1 and slept == [] and retry_wire == []
+        assert case_kind != "counting_metaclass_hash_box" or _CountingHashMeta.hashes == 0
+    finally:
+        cvar.set(None)
 
 
 @pytest.mark.parametrize("case_kind", ["proxy_callable_class_forbids_qualname", "processor_returns_stateful_get_method_subrequest", "processor_raising_dunder_class_after_request"])
