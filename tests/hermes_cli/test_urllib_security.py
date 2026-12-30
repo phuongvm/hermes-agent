@@ -1623,9 +1623,16 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
         assert req.tag_ref is req.box.tag and req.tag_ref is const_tuple
         req.data = req.tag_ref[1]
 
+    imm_mod = types.ModuleType("imm_holder")
+
     def _box_vars_apply(req):
         req.box.value = b"B"
         req.data = req.meta["value"]
+
+    def _attempt1_mod_imm_apply(req):
+        req.imm = ((), ())
+        imm_mod.imm = req.imm
+        _gzip_apply(req)
 
     return {
         "gzip_bytes": (lambda req: setattr(req, "data", raw_json), _gzip_apply, lambda body: gzip.decompress(body) == raw_json),
@@ -1642,6 +1649,8 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
         "simplenamespace_vars_then_box": (_ns_vars_then_box_init, _box_vars_apply, lambda body: body == b"B"),
         "simplenamespace_immutable_const_tuple_alias": (lambda req: (setattr(req, "box", types.SimpleNamespace(tag=const_tuple)), setattr(req, "tag_ref", const_tuple), setattr(req, "data", b"A")), _ns_const_tuple_apply, lambda body: body == b"B"),
         "request_annotations_materialized": (lambda req: (getattr(urllib.request.Request, "__annotations__", None), setattr(req, "empty", ()), setattr(req, "data", raw_json)), _gzip_apply, lambda body: gzip.decompress(body) == raw_json),
+        "shared_immutable_dag_children": (lambda req: (setattr(req, "meta", ((), ())), setattr(req, "meta2", (frozenset(),) * 2), setattr(req, "data", raw_json)), _gzip_apply, lambda body: gzip.decompress(body) == raw_json),
+        "attempt1_module_retained_immutable_dag": (lambda req: setattr(req, "data", raw_json), _attempt1_mod_imm_apply, lambda body: gzip.decompress(body) == raw_json),
     }
 
 
@@ -1651,6 +1660,7 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
     "shared_dict_refs", "shared_bytearray_buffer", "readonly_view_mutable_backing", "self_request_ref",
     "request_vars_ref", "simplenamespace_box_then_vars", "simplenamespace_vars_then_box",
     "simplenamespace_immutable_const_tuple_alias", "request_annotations_materialized",
+    "shared_immutable_dag_children", "attempt1_module_retained_immutable_dag",
 ])
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(monkeypatch: pytest.MonkeyPatch, scheme: str, transform_kind: str, opener_fn) -> None:

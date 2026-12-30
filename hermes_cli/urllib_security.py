@@ -1005,20 +1005,24 @@ def _collect_forbidden_external_ids(
 
 
 def _is_purely_atomic_immutable(obj: Any) -> bool:
-    stack: list[Any] = [obj]
-    visited: set[int] = set()
+    stack: list[tuple[Any, bool]] = [(obj, False)]
+    in_progress: set[int] = set()
+    completed: set[int] = set()
     while stack:
-        cur = stack.pop()
-        ctid = id(type(cur))
-        if ctid in _ATOMIC_IMMUTABLE_TYPE_IDS:
-            continue
-        if ctid not in _IMMUTABLE_COLLECTION_TYPE_IDS:
-            return False
+        cur, exiting = stack.pop()
         cid = id(cur)
-        if cid in visited:
+        if exiting:
+            in_progress.discard(cid)
+            completed.add(cid)
+            continue
+        ctid = id(type(cur))
+        if ctid in _ATOMIC_IMMUTABLE_TYPE_IDS or cid in completed:
+            continue
+        if ctid not in _IMMUTABLE_COLLECTION_TYPE_IDS or cid in in_progress:
             return False
-        visited.add(cid)
-        stack.extend(cur)
+        in_progress.add(cid)
+        stack.append((cur, True))
+        stack.extend((item, False) for item in cur)
     return True
 
 
@@ -1082,12 +1086,7 @@ def _collect_reconstructed_graph_nodes(
 def _dedup_object_refs(first: tuple[Any, ...], second: tuple[Any, ...]) -> tuple[Any, ...]:
     seen_ids: set[int] = set()
     merged: list[Any] = []
-    for item in first:
-        iid = id(item)
-        if iid not in seen_ids:
-            seen_ids.add(iid)
-            merged.append(item)
-    for item in second:
+    for item in (*first, *second):
         iid = id(item)
         if iid not in seen_ids:
             seen_ids.add(iid)
