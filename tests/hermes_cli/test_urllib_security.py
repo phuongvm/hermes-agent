@@ -54,6 +54,24 @@ class _Response:
         return self._payload
 
 
+_FINALIZER_EVENTS: list[int] = []
+
+
+def _record_module_finalizer(obj: Any) -> None:
+    _FINALIZER_EVENTS.append(getattr(obj, "number", -1))
+
+
+class _ModuleLease:
+    def __init__(self) -> None:
+        self.number = 7
+
+    __del__ = _record_module_finalizer
+
+
+class _InheritedModuleLease(_ModuleLease):
+    pass
+
+
 class _RecordingHandler(BaseHTTPRequestHandler):
     redirect_to = ""
     redirect_status = 302
@@ -700,41 +718,20 @@ class _FakeRawHttpSocket:
         pass
 
 
-def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_cache_and_redacts_log(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_cache_and_redacts_log(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     """Task 3.1(a): Off-loop non-redirected POST with bytes retries once after 0.25s backoff, clears only target host negative DNS timeout cache, passes remaining budget, and redacts [URLLIB_DNS_RETRY]."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
     dns_now = [500.0]
     monkeypatch.setattr(hb, "_DNS_CACHE_TEST_ENABLED", True, raising=False)
     monkeypatch.setattr(hb, "_dns_clock", lambda: dns_now[0], raising=False)
-
-    # Seed negative TimeoutError entries for target host and an unrelated host in hermes_bootstrap.
     with hb._DNS_CACHE_LOCK:
-        hb._dns_cache_put_locked(
-            (("Relay.Example.", 443), 0, socket.SOCK_STREAM),
-            dns_now[0] + 3.0,
-            False,
-            (TimeoutError, ("DNS resolution timed out for Relay.Example.",)),
-        )
-        hb._dns_cache_put_locked(
-            (("other.example", 443), 0, socket.SOCK_STREAM),
-            dns_now[0] + 3.0,
-            False,
-            (TimeoutError, ("DNS resolution timed out for other.example",)),
-        )
+        hb._dns_cache_put_locked((("Relay.Example.", 443), 0, socket.SOCK_STREAM), dns_now[0] + 3.0, False, (TimeoutError, ("DNS resolution timed out for Relay.Example.",)))
+        hb._dns_cache_put_locked((("other.example", 443), 0, socket.SOCK_STREAM), dns_now[0] + 3.0, False, (TimeoutError, ("DNS resolution timed out for other.example",)))
 
-    clock = [100.0]
-    slept: list[float] = []
+    clock, slept = [100.0], []
     monkeypatch.setattr(urllib_security, "_urllib_clock", lambda: clock[0], raising=False)
-
-    def _fake_sleep(seconds: float) -> None:
-        slept.append(seconds)
-        clock[0] += seconds
-
-    monkeypatch.setattr(urllib_security, "_urllib_sleep", _fake_sleep, raising=False)
-
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: (slept.append(s), clock.__setitem__(0, clock[0] + s)), raising=False)
     connect_timeouts: list[Any] = []
     wire_sent: list[bytes] = []
 
@@ -743,19 +740,10 @@ def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_
         if len(connect_timeouts) == 1:
             clock[0] += 3.0
             raise _make_tagged_dns_timeout("relay.example", "Relay.Example.")
-        self.sock = _FakeRawHttpSocket(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n"
-            b'{"delivered":true}',
-            wire_sent,
-        )
+        self.sock = _FakeRawHttpSocket(b'HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{"delivered":true}', wire_sent)
 
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", _flaky_https_connect)
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
-    )
-
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()))
     request = urllib.request.Request(
         "https://Relay.Example.:443/v1/push?token=super-secret-query&device=xyz",
         data=b'{"title":"ping"}',
@@ -816,38 +804,22 @@ def test_running_event_loop_performs_zero_dns_timeout_retries(monkeypatch: pytes
         raise _make_tagged_dns_timeout("relay.example")
 
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", _timeout_connect)
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
-    )
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()))
 
     async def _invoke_on_loop() -> None:
-        req = urllib.request.Request("https://relay.example/v1/push", data=b"{}", method="POST")
         with pytest.raises(urllib.error.URLError):
-            open_credentialed_url(req, timeout=15.0)
+            open_credentialed_url(urllib.request.Request("https://relay.example/v1/push", data=b"{}", method="POST"), timeout=15.0)
 
     asyncio.run(_invoke_on_loop())
-    assert calls["n"] == 1
-    assert slept == []
+    assert calls["n"] == 1 and slept == []
 
 
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 @pytest.mark.parametrize(
     ("redirect_code", "redirect_target", "timeout_host"),
-    [
-        (302, "https://hop2.example.test/sink", "hop2.example.test"),
-        (302, "https://relay.example.test/step2", "relay.example.test"),
-        (307, "https://relay.example.test/step2", "relay.example.test"),
-    ],
+    [(302, "https://hop2.example.test/sink", "hop2.example.test"), (302, "https://relay.example.test/step2", "relay.example.test"), (307, "https://relay.example.test/step2", "relay.example.test")],
 )
-def test_redirect_hop_dns_timeout_performs_zero_retries(
-    monkeypatch: pytest.MonkeyPatch,
-    opener_fn,
-    redirect_code: int,
-    redirect_target: str,
-    timeout_host: str,
-) -> None:
+def test_redirect_hop_dns_timeout_performs_zero_retries(monkeypatch: pytest.MonkeyPatch, opener_fn, redirect_code: int, redirect_target: str, timeout_host: str) -> None:
     """Task 3.1(c) + A1-V2-NB-1: Zero retry when Attempt 1 saw a 302/307 redirect (cross-host or same-host) before hitting a DNS TimeoutError."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
@@ -856,37 +828,20 @@ def test_redirect_hop_dns_timeout_performs_zero_retries(
     def _redirect_then_timeout_connect(self) -> None:
         calls.append(self.host)
         if len(calls) == 1:
-            raw_redirect = (
-                f"HTTP/1.1 {redirect_code} Redirect\r\n"
-                f"Location: {redirect_target}\r\n"
-                "Content-Length: 0\r\n"
-                "Connection: close\r\n\r\n"
-            ).encode("ascii")
-            self.sock = _FakeRawHttpSocket(raw_redirect)
+            self.sock = _FakeRawHttpSocket(f"HTTP/1.1 {redirect_code} Redirect\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii"))
             return
         raise _make_tagged_dns_timeout(timeout_host)
 
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", _redirect_then_timeout_connect)
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
-    )
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()))
     req = urllib.request.Request("https://relay.example.test/step1", method="GET")
     with pytest.raises(urllib.error.URLError):
         opener_fn(req, timeout=15.0)
-
-    # Hop 1 redirected (302/307) + hop 2 failed DNS timeout -> _redirect_seen blocks retry (2 hops, 0 retries).
-    assert slept == []
-    assert len(calls) == 2
-
-    # A1-V2-NB-1: _TlsOrLoopbackRedirectHandler sets _redirect_seen=True even when refusing a redirect before super().
+    assert slept == [] and len(calls) == 2
     tls_handler = urllib_security._TlsOrLoopbackRedirectHandler("https://relay.example.test/step1")
     assert tls_handler._redirect_seen is False
     with pytest.raises(urllib.error.URLError, match="redirect refused"):
-        tls_handler.redirect_request(
-            req, io.BytesIO(b""), 302, "Found", {}, "http://evil.example.test/cleartext"
-        )
+        tls_handler.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "http://evil.example.test/cleartext")
     assert tls_handler._redirect_seen is True
 
 
@@ -1608,20 +1563,24 @@ def test_installed_httpx_custom_transport_never_replays_accepted_post(
         "inherited_finalizer_lease_attr", "mutable_class_attr_box_alias", "subrequest_mutable_class_attr",
         "subrequest_mutable_method_default", "subrequest_mutable_method_closure", "cyclic_tuple_list_attr",
         "annotate_func_mutable_default_box", "rebound_immutable_class_counter_box", "rebound_subrequest_class_counter",
+        "plain_user_class_box", "timed_request_get_method_reads_timeout", "hash_side_effect_key_in_set",
+        "late_attached_finalizer_on_box", "nonlocal_closure_counter_box", "method_annotations_dict_alias_box",
     ],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_streaming_body_preprocessor_mutations_never_retry(
     monkeypatch: pytest.MonkeyPatch, mutation_mode: str, opener_fn
 ) -> None:
-    """Codex v18..v32 fail-closed: Stream mutations, sliced memoryviews, custom __dict__ Request subclasses, __del__ finalizers, mutable class state, and closures MUST perform 0 retries and 0 synthetic finalizer runs."""
+    """Codex v18..v35 fail-closed: Request subclasses, user-defined heap classes, sliced memoryviews, __del__ finalizers, custom __hash__, and closures MUST perform 0 retries and preserve exact first-attempt semantics."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     processor_inputs: list[type] = []
     connect_calls = {"n": 0}
     dns_exc = _make_tagged_dns_timeout("relay.example.test")
-    released: list[int] = []
+    gc.collect()
+    _FINALIZER_EVENTS.clear()
     closure_state: list[int] = []
+    nonlocal_count = 0
 
     class _RaisesPicklingErrorAttr:
         def __deepcopy__(self, _memo):
@@ -1636,15 +1595,28 @@ def test_streaming_body_preprocessor_mutations_never_retry(
                 raise TypeError("second deepcopy failed")
             return _CopyOnceThenTypeErrorAttr(self._remaining - 1)
 
-    class _Lease:
-        def __init__(self) -> None:
-            self.number = 7
-
-        def __del__(self) -> None:
-            released.append(getattr(self, "number", -1))
-
-    class _InheritedLease(_Lease):
+    class _PlainUserBox:
         pass
+
+    class _LateFinalizerBox:
+        pass
+
+    class _CountingHashKey:
+        count = 0
+
+        def __hash__(self) -> int:
+            type(self).count += 1
+            return 42
+
+    class _NonlocalCounter:
+        def next(self) -> bytes:
+            nonlocal nonlocal_count
+            nonlocal_count += 1
+            return str(nonlocal_count).encode("ascii")
+
+    class _AnnotatedMethodBox:
+        def f(self) -> None:
+            pass
 
     class _MutableClassBox:
         value = bytearray(b"A")
@@ -1660,6 +1632,10 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         @property  # type: ignore[override]
         def __dict__(self):
             raise TypeError("no dict")
+
+    class _TimedRequest(urllib.request.Request):
+        def get_method(self) -> str:
+            return "POST" if self.timeout else "GET"  # type: ignore[attr-defined]
 
     orig_req_dict_get = vars(urllib.request.Request)["__dict__"].__get__
 
@@ -1723,6 +1699,35 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         r.data = str(r.count).encode("ascii")  # type: ignore[attr-defined]
         return r
 
+    def _attach_hash_key_set(r: urllib.request.Request) -> None:
+        _CountingHashKey.count = 0
+        r.keys = {_CountingHashKey()}  # type: ignore[attr-defined]
+
+    def _attach_late_finalizer_box(r: urllib.request.Request) -> None:
+        vars(_LateFinalizerBox).get("__del__") and delattr(_LateFinalizerBox, "__del__")
+        box = _LateFinalizerBox()
+        box.number = 7  # type: ignore[attr-defined]
+        r.box = box  # type: ignore[attr-defined]
+
+    def _apply_late_finalizer(r: urllib.request.Request) -> urllib.request.Request:
+        _LateFinalizerBox.__del__ = _record_module_finalizer  # type: ignore[attr-defined]
+        return r
+
+    def _attach_nonlocal_counter(r: urllib.request.Request) -> None:
+        nonlocal nonlocal_count
+        nonlocal_count = 0
+        r.box = _NonlocalCounter()  # type: ignore[attr-defined]
+
+    def _attach_annotated_method_box(r: urllib.request.Request) -> None:
+        _AnnotatedMethodBox.f.__annotations__ = {"value": b"A"}
+        r.box = _AnnotatedMethodBox()  # type: ignore[attr-defined]
+        r.meta = _AnnotatedMethodBox.f.__annotations__  # type: ignore[attr-defined]
+
+    def _apply_annotated_method_box(r: urllib.request.Request) -> urllib.request.Request:
+        r.box.f.__annotations__["value"] = b"B"  # type: ignore[attr-defined]
+        r.data = r.meta["value"]  # type: ignore[attr-defined]
+        return r
+
     shared_slice_buf = bytearray(b"AA")
     mode_table: dict[str, tuple[Any, Any, Any]] = {
         "stream_to_bytes": (lambda: io.BytesIO(b"payload"), lambda _r: None, lambda r: (setattr(r, "data", r.data.read()), r)[1]),
@@ -1742,8 +1747,8 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         "computed_copy_dict_request": (lambda: b"payload", lambda _r: None, lambda r: (setattr(r, "data", bytes(r.data) + b"x"), r)[1]),
         "third_access_raising_dict_request": (lambda: b"payload", lambda _r: None, lambda r: r),
         "closure_request_attr": (lambda: b"payload", lambda r: setattr(r, "_cb", lambda v: v), lambda r: r),
-        "finalizer_lease_attr": (lambda: b"payload", lambda r: setattr(r, "lease", _Lease()), lambda r: r),
-        "inherited_finalizer_lease_attr": (lambda: b"payload", lambda r: setattr(r, "lease", _InheritedLease()), lambda r: r),
+        "finalizer_lease_attr": (lambda: b"payload", lambda r: setattr(r, "lease", _ModuleLease()), lambda r: r),
+        "inherited_finalizer_lease_attr": (lambda: b"payload", lambda r: setattr(r, "lease", _InheritedModuleLease()), lambda r: r),
         "mutable_class_attr_box_alias": (lambda: b"A", _attach_mutable_box, _apply_mutable_box),
         "subrequest_mutable_class_attr": (lambda: b"payload", lambda _r: None, lambda r: r),
         "subrequest_mutable_method_default": (lambda: b"payload", lambda _r: None, lambda r: r),
@@ -1752,9 +1757,16 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         "annotate_func_mutable_default_box": (lambda: b"payload", lambda r: setattr(r, "box", _AnnotateFuncMutableDefaultBox()), lambda r: r),
         "rebound_immutable_class_counter_box": (lambda: b"0", lambda r: (setattr(_ReboundCounterBox, "count", 0), setattr(r, "box", _ReboundCounterBox())), _apply_rebound_box_counter),
         "rebound_subrequest_class_counter": (lambda: b"0", lambda _r: setattr(_ReboundCounterSubRequest, "count", 0), _apply_rebound_subreq_counter),
+        "plain_user_class_box": (lambda: b"payload", lambda r: setattr(r, "box", _PlainUserBox()), lambda r: r),
+        "timed_request_get_method_reads_timeout": (lambda: b"payload", lambda _r: None, lambda r: r),
+        "hash_side_effect_key_in_set": (lambda: b"0", _attach_hash_key_set, lambda r: (setattr(r, "data", str(_CountingHashKey.count).encode("ascii")), r)[1]),
+        "late_attached_finalizer_on_box": (lambda: b"payload", _attach_late_finalizer_box, _apply_late_finalizer),
+        "nonlocal_closure_counter_box": (lambda: b"0", _attach_nonlocal_counter, lambda r: (setattr(r, "data", r.box.next()), r)[1]),
+        "method_annotations_dict_alias_box": (lambda: b"A", _attach_annotated_method_box, _apply_annotated_method_box),
     }
     req_cls_by_mode: dict[str, type[urllib.request.Request]] = {
         "opaque_no_dict_request": _OpaqueNoDictRequest,
+        "timed_request_get_method_reads_timeout": _TimedRequest,
         "computed_copy_dict_request": _ComputedCopyDictRequest,
         "third_access_raising_dict_request": _ThirdAccessRaisingDictRequest,
         "subrequest_mutable_class_attr": _MutableClassAttrRequest,
@@ -1779,15 +1791,24 @@ def test_streaming_body_preprocessor_mutations_never_retry(
     )
 
     if mutation_mode not in ("stream_to_bytes", "bytes_to_inplace_stream", "bytes_to_cloned_stream", "non_contiguous_memoryview", "shared_backing_writable_slices", "offset_sliced_memoryview"):
-        monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED)))
-        ok_req = req_cls("https://relay.example.test/v1/push", data=b"payload", method="POST")
+        ok_wire: list[bytes] = []
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED, ok_wire)))
+        ok_init = body_fn()
+        ok_req = req_cls("https://relay.example.test/v1/push", data=ok_init, method="POST")
         attach_fn(ok_req)
         with opener_fn(ok_req, timeout=15.0) as ok_resp:
             assert ok_resp.status == 202
         gc.collect()
-        assert released == []
+        assert _FINALIZER_EVENTS == []
+        if mutation_mode in ("hash_side_effect_key_in_set", "nonlocal_closure_counter_box"):
+            assert b"".join(ok_wire).split(b"\r\n\r\n", 1)[1] == b"1"
+        elif mutation_mode == "method_annotations_dict_alias_box":
+            assert b"".join(ok_wire).split(b"\r\n\r\n", 1)[1] == b"B"
         del ok_req
-        released.clear()
+        gc.collect()
+        if mutation_mode in ("finalizer_lease_attr", "inherited_finalizer_lease_attr", "late_attached_finalizer_on_box"):
+            assert _FINALIZER_EVENTS == [7]
+        _FINALIZER_EVENTS.clear()
         processor_inputs.clear()
 
     def _timeout_connect(self) -> None:
@@ -1798,16 +1819,19 @@ def test_streaming_body_preprocessor_mutations_never_retry(
     initial_body = body_fn()
     req = req_cls("https://relay.example.test/v1/push", data=initial_body, headers={"Content-Length": str(len(initial_body) if not isinstance(initial_body, io.BytesIO) else 7)}, method="POST")
     attach_fn(req)
-    with pytest.raises(urllib.error.URLError) as exc_info:
-        opener_fn(req, timeout=15.0)
-    gc.collect()
-    assert released == []
-    assert exc_info.value.reason is dns_exc
-    assert connect_calls["n"] == 1
-    assert len(processor_inputs) == 1
-    assert slept == []
-    if mutation_mode == "computed_copy_dict_request":
-        assert req.data == b"payloadx"
+    try:
+        with pytest.raises(urllib.error.URLError) as exc_info:
+            opener_fn(req, timeout=15.0)
+        gc.collect()
+        assert _FINALIZER_EVENTS == []
+        assert exc_info.value.reason is dns_exc
+        assert connect_calls["n"] == 1 and len(processor_inputs) == 1 and slept == []
+        if mutation_mode == "computed_copy_dict_request":
+            assert req.data == b"payloadx"
+    finally:
+        req = None  # type: ignore[assignment]
+        gc.collect()
+        _FINALIZER_EVENTS.clear()
 
 
 def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]]:
@@ -1857,11 +1881,7 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
         req.value = b"B"
         req.data = req.meta["value"]
 
-    class _PlainBox:
-        pass
-
-    class _ConstTupleBox:
-        TAG = (b"A", b"B")
+    const_tuple = (b"A", b"B")
 
     def _ns_box_then_vars_init(req):
         req.box = types.SimpleNamespace(value=b"A")
@@ -1871,17 +1891,12 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
         box = types.SimpleNamespace(value=b"A")
         req.meta, req.box, req.data = vars(box), box, b"A"
 
-    def _plain_box_vars_init(req):
-        box = _PlainBox()
-        box.value = b"A"
-        req.meta, req.box, req.data = vars(box), box, b"A"
+    def _ns_const_tuple_init(req):
+        req.box = types.SimpleNamespace(tag=const_tuple)
+        req.tag_ref, req.data = req.box.tag, b"A"
 
-    def _const_tuple_box_init(req):
-        req.box = _ConstTupleBox()
-        req.tag_ref, req.data = req.box.TAG, b"A"
-
-    def _const_tuple_box_apply(req):
-        assert req.tag_ref is req.box.TAG and req.tag_ref is _ConstTupleBox.TAG
+    def _ns_const_tuple_apply(req):
+        assert req.tag_ref is req.box.tag and req.tag_ref is const_tuple
         req.data = req.tag_ref[1]
 
     def _box_vars_apply(req):
@@ -1901,8 +1916,7 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
         "request_vars_ref": (_vars_ref_init, _vars_ref_apply, lambda body: body == b"B"),
         "simplenamespace_box_then_vars": (_ns_box_then_vars_init, _box_vars_apply, lambda body: body == b"B"),
         "simplenamespace_vars_then_box": (_ns_vars_then_box_init, _box_vars_apply, lambda body: body == b"B"),
-        "plain_class_vars_alias": (_plain_box_vars_init, _box_vars_apply, lambda body: body == b"B"),
-        "plain_class_immutable_const_tuple_alias": (_const_tuple_box_init, _const_tuple_box_apply, lambda body: body == b"B"),
+        "simplenamespace_immutable_const_tuple_alias": (_ns_const_tuple_init, _ns_const_tuple_apply, lambda body: body == b"B"),
     }
 
 
@@ -1912,8 +1926,8 @@ def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]
     [
         "gzip_bytes", "guarded_gzip_attr", "guarded_json_envelope", "inplace_bytearray", "typed_uint16_memoryview",
         "shared_dict_refs", "shared_bytearray_buffer", "readonly_view_mutable_backing", "self_request_ref",
-        "request_vars_ref", "simplenamespace_box_then_vars", "simplenamespace_vars_then_box", "plain_class_vars_alias",
-        "plain_class_immutable_const_tuple_alias",
+        "request_vars_ref", "simplenamespace_box_then_vars", "simplenamespace_vars_then_box",
+        "simplenamespace_immutable_const_tuple_alias",
     ],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])

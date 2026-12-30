@@ -152,31 +152,41 @@ class _AttemptBoundaryTracker(urllib.request.BaseHandler):
     handler_order: ClassVar[Any] = float("-inf")
 
     def __init__(self, original_url: str) -> None:
+        self._armed = False
+        self._bound_request: urllib.request.Request | None = None
         self._expected_url = original_url
         self._expected_method = ""
         self._active_wire_request: urllib.request.Request | None = None
         self._requests_started = 0
         self._response_received = False
 
-    def bind_attempt_request(self, request: urllib.request.Request) -> None:
-        self._expected_url = request.full_url
-        self._expected_method = request.get_method()
-        self._active_wire_request = request
+    def arm_attempt(self, request: urllib.request.Request) -> None:
+        self._armed = True
+        self._bound_request = request
+        self._expected_url = ""
+        self._expected_method = ""
+        self._active_wire_request = None
         self._requests_started = 0
         self._response_received = False
 
     def record_sanitized_wire_request(self, request: urllib.request.Request) -> None:
+        if not self._armed:
+            return
         if (
             self._requests_started == 1
             and not self._response_received
+            and self._bound_request is not None
             and request.full_url == self._expected_url
             and request.get_method() == self._expected_method
         ):
             self._active_wire_request = request
+        else:
+            self._active_wire_request = None
 
     def matches_active_wire_request(self, request: urllib.request.Request) -> bool:
         return (
-            self._requests_started == 1
+            self._armed
+            and self._requests_started == 1
             and not self._response_received
             and request is self._active_wire_request
             and request.full_url == self._expected_url
@@ -184,17 +194,28 @@ class _AttemptBoundaryTracker(urllib.request.BaseHandler):
         )
 
     def clear_attempt_references(self) -> None:
+        self._armed = False
+        self._bound_request = None
         self._active_wire_request = None
 
     def passed_preconnect_boundary(self) -> bool:
-        return self._response_received or self._requests_started != 1
+        return not self._armed or self._response_received or self._requests_started != 1
 
     def _on_request(self, request: urllib.request.Request):
+        if not self._armed:
+            return request
         self._requests_started += 1
+        if self._requests_started == 1 and request is self._bound_request:
+            self._expected_url = request.full_url
+            self._expected_method = request.get_method()
+            self._active_wire_request = request
+        else:
+            self._active_wire_request = None
         return request
 
     def _on_response(self, _request: urllib.request.Request, response):
-        self._response_received = True
+        if self._armed:
+            self._response_received = True
         return response
 
     http_request = _on_request
@@ -537,8 +558,8 @@ def _is_pre_connect_dns_timeout_for_host(exc: urllib.error.URLError, expected_ho
 
 
 def _is_replayable_request(request: urllib.request.Request) -> bool:
-    data = request.data
-    return data is None or isinstance(data, (bytes, bytearray, memoryview))
+    live_vars = _resolve_live_request_dict(request)
+    return live_vars is not None and _extract_passive_replayable_url(live_vars) is not None
 
 
 def _clear_host_dns_timeout_negative_cache(host: str) -> None:
@@ -552,30 +573,25 @@ _REQ_SELF_SENTINEL = object()
 _REQ_VARS_SENTINEL = object()
 _REQ_SELF_SENTINEL_ID = id(_REQ_SELF_SENTINEL)
 _REQ_VARS_SENTINEL_ID = id(_REQ_VARS_SENTINEL)
-
-
-class _EmptyHeap:
-    pass
-
-
-_EMPTY_HEAP_BASICSIZE = _EmptyHeap.__basicsize__
 _REQUEST_BASICSIZE = urllib.request.Request.__basicsize__
-_REQUEST_RAW_DICT_GET = vars(urllib.request.Request)["__dict__"].__get__
+_REQUEST_RAW_DICT_DESCR = vars(urllib.request.Request)["__dict__"]
+_REQUEST_RAW_DICT_GET = _REQUEST_RAW_DICT_DESCR.__get__
 _SIMPLENAMESPACE_RAW_DICT_GET = vars(types.SimpleNamespace)["__dict__"].__get__
-_FORBIDDEN_ATTR_HOOKS = frozenset({"__getattribute__", "__getattr__", "__setattr__", "__delattr__", "__del__"})
-_FORBIDDEN_COPY_HOOKS = frozenset(
-    {"__copy__", "__deepcopy__", "__getstate__", "__setstate__", "__reduce__", "__reduce_ex__"}
-)
 _ATOMIC_IMMUTABLE_TYPES = frozenset({type(None), bool, int, float, complex, str, bytes, range})
+_REPLAYABLE_DATA_EXACT_TYPES = frozenset({type(None), bytes, bytearray, memoryview})
 _ITERABLE_CONTAINER_TYPES = (list, tuple, set, frozenset)
 _SEQUENCE_EXACT_TYPES = (list, tuple)
 _SET_EXACT_TYPES = (set, frozenset)
 _BUFFER_LEAF_EXACT_TYPES = (bytearray, array.array)
 _MEMORYVIEW_BACKING_EXACT_TYPES = (bytes, bytearray, array.array)
-
-
 _ClassMroMembers = tuple[tuple[type, tuple[tuple[str, Any], ...]], ...]
-_ClassMroSnapshotEntry = tuple[type, tuple[type, ...], _ClassMroMembers]
+
+
+def _snapshot_class_mro(cls: type, allowed_roots: tuple[type, ...]) -> _ClassMroMembers:
+    return tuple((base, tuple(vars(base).items())) for base in cls.__mro__ if base not in allowed_roots)
+
+
+_ORIG_STDLIB_REQUEST_MRO_SNAPSHOT = _snapshot_class_mro(urllib.request.Request, (object,))
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,14 +599,9 @@ class _RequestAttemptSnapshot:
     """Pristine pre-Attempt-1 Request object-graph snapshot restored before DNS retry."""
 
     can_restore: bool
-    request_cls: type | None = None
     target_vars: dict[str, Any] | None = None
     saved_vars: dict[str, Any] | None = None
-    class_snapshots: tuple[_ClassMroSnapshotEntry, ...] = ()
-
-
-def _snapshot_class_mro(cls: type, allowed_roots: tuple[type, ...]) -> _ClassMroMembers:
-    return tuple((base, tuple(vars(base).items())) for base in cls.__mro__ if base not in allowed_roots)
+    request_mro_snapshot: _ClassMroMembers = ()
 
 
 def _class_mro_matches_snapshot(
@@ -608,152 +619,68 @@ def _class_mro_matches_snapshot(
         if len(cur_items) != len(exp_items):
             return False
         for (cur_k, cur_v), (exp_k, exp_v) in zip(cur_items, exp_items):
-            if cur_k != exp_k or cur_v is not exp_v:
+            if cur_k is not exp_k or cur_v is not exp_v:
                 return False
     return True
 
 
-def _all_class_snapshots_match(entries: tuple[_ClassMroSnapshotEntry, ...]) -> bool:
+def _stdlib_request_class_is_unmodified(expected: _ClassMroMembers = _ORIG_STDLIB_REQUEST_MRO_SNAPSHOT) -> bool:
+    req_cls = urllib.request.Request
     try:
-        return all(_class_mro_matches_snapshot(cls, roots, expected) for cls, roots, expected in entries)
-    except Exception:  # health: allow BLE001 -- fail closed if dynamic MRO or class namespace inspection raises
+        return (
+            type(req_cls) is type
+            and req_cls.__mro__ == (req_cls, object)
+            and req_cls.__basicsize__ == _REQUEST_BASICSIZE
+            and req_cls.__itemsize__ == 0
+            and req_cls.__hash__ is object.__hash__
+            and req_cls.__eq__ is object.__eq__
+            and vars(req_cls).get("__dict__") is _REQUEST_RAW_DICT_DESCR
+            and _class_mro_matches_snapshot(req_cls, (object,), expected)
+        )
+    except Exception:  # health: allow BLE001 -- fail closed if stdlib Request class inspection raises
         return False
-
-
-def _is_deeply_atomic_immutable(val: Any, _depth: int = 0) -> bool:
-    if _depth > 16:
-        return False
-    val_type = type(val)
-    if val_type in _ATOMIC_IMMUTABLE_TYPES:
-        return True
-    if val_type in (tuple, frozenset):
-        return all(_is_deeply_atomic_immutable(item, _depth + 1) for item in val)
-    return False
-
-
-def _function_has_no_mutable_state(fn: types.FunctionType, owner_cls: type) -> bool:
-    if vars(fn) or fn.__kwdefaults__ is not None:
-        return False
-    if fn.__defaults__ is not None and not _is_deeply_atomic_immutable(fn.__defaults__):
-        return False
-    for cell in fn.__closure__ or ():
-        try:
-            cell_val = cell.cell_contents
-        except ValueError:
-            return False
-        if cell_val is not owner_cls and not _is_deeply_atomic_immutable(cell_val):
-            return False
-    return True
-
-
-def _member_allows_clean_dict_storage(base: type, attr: str, val: Any) -> bool:
-    if attr in ("__dict__", "__weakref__"):
-        return isinstance(val, types.GetSetDescriptorType) and getattr(val, "__objclass__", None) is base
-    if isinstance(val, (types.FunctionType, staticmethod, classmethod)):
-        fn = val.__func__ if isinstance(val, (staticmethod, classmethod)) else val
-        return isinstance(fn, types.FunctionType) and _function_has_no_mutable_state(fn, base)
-    return _is_deeply_atomic_immutable(val)
-
-
-def _class_has_clean_dict_storage(
-    cls: type,
-    *,
-    expected_basicsize: int,
-    allowed_roots: tuple[type, ...],
-    forbid_copy_hooks: bool,
-) -> bool:
-    if type(cls) is not type or cls.__basicsize__ != expected_basicsize or cls.__itemsize__ != 0:
-        return False
-    for base in cls.__mro__:
-        if base in allowed_roots:
-            continue
-        base_vars = vars(base)
-        if base_vars.get("__slots__") or (_FORBIDDEN_ATTR_HOOKS & base_vars.keys()):
-            return False
-        if forbid_copy_hooks and (_FORBIDDEN_COPY_HOOKS & base_vars.keys()):
-            return False
-        if not all(_member_allows_clean_dict_storage(base, attr, val) for attr, val in base_vars.items()):
-            return False
-    return True
 
 
 def _resolve_live_request_dict(request: urllib.request.Request) -> dict[str, Any] | None:
+    if type(request) is not urllib.request.Request or not _stdlib_request_class_is_unmodified():
+        return None
     try:
-        req_cls = type(request)
-        if not issubclass(req_cls, urllib.request.Request):
-            return None
-        if not _class_has_clean_dict_storage(
-            req_cls,
-            expected_basicsize=_REQUEST_BASICSIZE,
-            allowed_roots=(urllib.request.Request, object),
-            forbid_copy_hooks=False,
-        ):
-            return None
         live_vars = _REQUEST_RAW_DICT_GET(request)
         if type(live_vars) is not dict or vars(request) is not live_vars:
             return None
         return live_vars
-    except Exception:  # health: allow BLE001 -- custom Request subclasses can raise arbitrary errors during dict inspection
+    except Exception:  # health: allow BLE001 -- fail closed if raw instance dictionary inspection raises
         return None
 
 
-def _resolve_cloneable_instance_dict(obj: Any) -> tuple[dict[str, Any], Any] | None:
-    cls = type(obj)
-    if cls is types.SimpleNamespace:
-        raw_dict = _SIMPLENAMESPACE_RAW_DICT_GET(obj)
-        return (raw_dict, None) if (type(raw_dict) is dict and vars(obj) is raw_dict) else None
-    if (
-        cls.__module__ == "builtins"
-        or issubclass(cls, (BaseException, type))
-        or len(cls.__mro__) < 2
-        or not _class_has_clean_dict_storage(
-            cls,
-            expected_basicsize=_EMPTY_HEAP_BASICSIZE,
-            allowed_roots=(object,),
-            forbid_copy_hooks=True,
-        )
-    ):
+def _extract_passive_replayable_url(live_vars: dict[str, Any]) -> str | None:
+    raw_data = live_vars.get("_data", None)
+    if type(raw_data) not in _REPLAYABLE_DATA_EXACT_TYPES:
         return None
-    dict_descr = vars(cls.__mro__[-2]).get("__dict__")
-    if not isinstance(dict_descr, types.GetSetDescriptorType):
+    raw_url = live_vars.get("_full_url")
+    fragment = live_vars.get("fragment")
+    raw_method = live_vars.get("method")
+    if type(raw_url) is not str:
         return None
-    raw_dict = dict_descr.__get__(obj)
-    if type(raw_dict) is not dict or vars(obj) is not raw_dict:
+    if fragment is not None and type(fragment) is not str:
         return None
-    return raw_dict, dict_descr
+    if raw_method is not None and type(raw_method) is not str:
+        return None
+    return f"{raw_url}#{fragment}" if fragment else raw_url
 
 
-def _preseed_single_instance(
-    obj: Any,
-    raw_dict: dict[str, Any],
-    dict_descr: Any,
-    memo: dict[int, Any],
-    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
-    plain_classes: dict[type, None],
-) -> None:
-    cls = type(obj)
-    if cls is not types.SimpleNamespace:
-        plain_classes[cls] = None
-    cloned_inst = types.SimpleNamespace() if cls is types.SimpleNamespace else object.__new__(cls)
-    memo[id(obj)] = cloned_inst
-    dict_id = id(raw_dict)
-    if dict_id in memo:
-        existing = memo[dict_id]
-        if dict_descr is None or type(existing) is not dict:
-            raise TypeError("unsupported shared instance __dict__")
-        dict_descr.__set__(cloned_inst, existing)
-        return
-    cloned_dict = _SIMPLENAMESPACE_RAW_DICT_GET(cloned_inst) if dict_descr is None else dict_descr.__get__(cloned_inst)
-    memo[dict_id] = cloned_dict
-    pairs.append((raw_dict, cloned_dict))
+def _resolve_simplenamespace_dict(obj: Any) -> dict[str, Any] | None:
+    if type(obj) is not types.SimpleNamespace:
+        return None
+    raw_dict = _SIMPLENAMESPACE_RAW_DICT_GET(obj)
+    return raw_dict if (type(raw_dict) is dict and vars(obj) is raw_dict) else None
 
 
-def _preseed_graph_instances(
+def _preseed_graph_namespaces(
     obj: Any,
     memo: dict[int, Any],
     seen: set[int],
     pairs: list[tuple[dict[str, Any], dict[str, Any]]],
-    plain_classes: dict[type, None],
 ) -> None:
     obj_id = id(obj)
     if obj_id in seen or obj_id in memo:
@@ -764,29 +691,35 @@ def _preseed_graph_instances(
     if obj_type is dict:
         seen.add(obj_id)
         for key, val in obj.items():
-            _preseed_graph_instances(key, memo, seen, pairs, plain_classes)
-            _preseed_graph_instances(val, memo, seen, pairs, plain_classes)
+            _preseed_graph_namespaces(key, memo, seen, pairs)
+            _preseed_graph_namespaces(val, memo, seen, pairs)
         return
     if obj_type in _ITERABLE_CONTAINER_TYPES:
         seen.add(obj_id)
         for item in obj:
-            _preseed_graph_instances(item, memo, seen, pairs, plain_classes)
+            _preseed_graph_namespaces(item, memo, seen, pairs)
         return
     if obj_type is memoryview:
         seen.add(obj_id)
-        _preseed_graph_instances(obj.obj, memo, seen, pairs, plain_classes)
+        _preseed_graph_namespaces(obj.obj, memo, seen, pairs)
         return
-    inst_info = _resolve_cloneable_instance_dict(obj)
-    if inst_info is None:
+    raw_dict = _resolve_simplenamespace_dict(obj)
+    if raw_dict is None:
         return
     seen.add(obj_id)
-    raw_dict, dict_descr = inst_info
-    _preseed_single_instance(obj, raw_dict, dict_descr, memo, pairs, plain_classes)
-    if id(raw_dict) not in seen:
-        seen.add(id(raw_dict))
+    dict_id = id(raw_dict)
+    if dict_id in memo:
+        raise TypeError("unsupported shared SimpleNamespace __dict__")
+    cloned_ns = types.SimpleNamespace()
+    cloned_dict = _SIMPLENAMESPACE_RAW_DICT_GET(cloned_ns)
+    memo[obj_id] = cloned_ns
+    memo[dict_id] = cloned_dict
+    pairs.append((raw_dict, cloned_dict))
+    if dict_id not in seen:
+        seen.add(dict_id)
         for key, val in raw_dict.items():
-            _preseed_graph_instances(key, memo, seen, pairs, plain_classes)
-            _preseed_graph_instances(val, memo, seen, pairs, plain_classes)
+            _preseed_graph_namespaces(key, memo, seen, pairs)
+            _preseed_graph_namespaces(val, memo, seen, pairs)
 
 
 def _cast_memoryview_layout(
@@ -882,34 +815,31 @@ def _clone_set_node(obj: set[Any], ctx: _GraphCloneContext) -> set[Any]:
     return cloned
 
 
-def _clone_tuple_node(obj: tuple[Any, ...], ctx: _GraphCloneContext) -> tuple[Any, ...]:
+def _clone_immutable_collection_node(
+    obj: tuple[Any, ...] | frozenset[Any],
+    container_cls: type,
+    ctx: _GraphCloneContext,
+) -> Any:
     obj_id = id(obj)
     if obj_id in ctx.in_progress:
-        raise ValueError("cyclic tuple in request graph")
+        raise ValueError(f"cyclic {container_cls.__name__} in request graph")
     ctx.in_progress.add(obj_id)
     try:
         orig_items = list(obj)
         elems = [_clone_graph_node(item, ctx) for item in orig_items]
     finally:
         ctx.in_progress.discard(obj_id)
-    cloned = obj if all(c is o for c, o in zip(elems, orig_items)) else tuple(elems)
+    cloned = obj if all(c is o for c, o in zip(elems, orig_items)) else container_cls(elems)
     ctx.memo[obj_id] = cloned
     return cloned
+
+
+def _clone_tuple_node(obj: tuple[Any, ...], ctx: _GraphCloneContext) -> tuple[Any, ...]:
+    return _clone_immutable_collection_node(obj, tuple, ctx)
 
 
 def _clone_frozenset_node(obj: frozenset[Any], ctx: _GraphCloneContext) -> frozenset[Any]:
-    obj_id = id(obj)
-    if obj_id in ctx.in_progress:
-        raise ValueError("cyclic frozenset in request graph")
-    ctx.in_progress.add(obj_id)
-    try:
-        orig_items = list(obj)
-        elems = [_clone_graph_node(item, ctx) for item in orig_items]
-    finally:
-        ctx.in_progress.discard(obj_id)
-    cloned = obj if all(c is o for c, o in zip(elems, orig_items)) else frozenset(elems)
-    ctx.memo[obj_id] = cloned
-    return cloned
+    return _clone_immutable_collection_node(obj, frozenset, ctx)
 
 
 _EXACT_TYPE_CLONERS: dict[type, Callable[[Any, _GraphCloneContext], Any]] = {
@@ -985,11 +915,11 @@ def _verify_pair_children(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> No
     if obj_type in _BUFFER_LEAF_EXACT_TYPES:
         _verify_buffer_leaf_pair(orig, clone)
         return
-    orig_info = _resolve_cloneable_instance_dict(orig)
-    clone_info = _resolve_cloneable_instance_dict(clone)
-    if orig_info is None or clone_info is None:
+    orig_dict = _resolve_simplenamespace_dict(orig)
+    clone_dict = _resolve_simplenamespace_dict(clone)
+    if orig_dict is None or clone_dict is None:
         raise ValueError("unexpected instance in cloned graph")
-    _verify_cloned_pair(orig_info[0], clone_info[0], ctx)
+    _verify_cloned_pair(orig_dict, clone_dict, ctx)
 
 
 def _verify_cloned_pair(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> None:
@@ -1022,15 +952,14 @@ def _verify_cloned_pair(orig: Any, clone: Any, ctx: _GraphVerifyContext) -> None
 def _clone_request_vars_graph(
     raw_vars: dict[str, Any],
     memo_seed: dict[int, Any],
-) -> tuple[dict[str, Any], tuple[type, ...]]:
+) -> dict[str, Any]:
     clone_ctx = _GraphCloneContext(memo=dict(memo_seed), in_progress=set())
     seen: set[int] = set()
-    inst_dict_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    plain_classes: dict[type, None] = {}
+    ns_dict_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for key, val in raw_vars.items():
-        _preseed_graph_instances(key, clone_ctx.memo, seen, inst_dict_pairs, plain_classes)
-        _preseed_graph_instances(val, clone_ctx.memo, seen, inst_dict_pairs, plain_classes)
-    for orig_dict, cloned_dict in inst_dict_pairs:
+        _preseed_graph_namespaces(key, clone_ctx.memo, seen, ns_dict_pairs)
+        _preseed_graph_namespaces(val, clone_ctx.memo, seen, ns_dict_pairs)
+    for orig_dict, cloned_dict in ns_dict_pairs:
         for key, val in orig_dict.items():
             cloned_dict[_clone_graph_node(key, clone_ctx)] = _clone_graph_node(val, clone_ctx)
     cloned_root = {_clone_graph_node(k, clone_ctx): _clone_graph_node(v, clone_ctx) for k, v in raw_vars.items()}
@@ -1040,31 +969,27 @@ def _clone_request_vars_graph(
     for (ok, ov), (ck, cv) in zip(raw_vars.items(), cloned_root.items()):
         _verify_cloned_pair(ok, ck, verify_ctx)
         _verify_cloned_pair(ov, cv, verify_ctx)
-    return cloned_root, tuple(plain_classes)
+    return cloned_root
 
 
-def _capture_request_attempt_snapshot(request: urllib.request.Request) -> _RequestAttemptSnapshot:
-    live_vars = _resolve_live_request_dict(request)
-    if live_vars is None:
+def _capture_request_attempt_snapshot(
+    request: urllib.request.Request,
+    live_vars: dict[str, Any] | None = None,
+) -> _RequestAttemptSnapshot:
+    resolved_vars = _resolve_live_request_dict(request) if live_vars is None else live_vars
+    if resolved_vars is None or _extract_passive_replayable_url(resolved_vars) is None:
         return _RequestAttemptSnapshot(can_restore=False)
     try:
-        req_cls = type(request)
-        memo_seed = {id(request): _REQ_SELF_SENTINEL, id(live_vars): _REQ_VARS_SENTINEL}
-        cloned_vars, plain_classes = _clone_request_vars_graph(live_vars, memo_seed)
-        req_roots = (urllib.request.Request, object)
-        plain_roots = (object,)
-        class_snapshots: tuple[_ClassMroSnapshotEntry, ...] = (
-            (req_cls, req_roots, _snapshot_class_mro(req_cls, req_roots)),
-            *((cls, plain_roots, _snapshot_class_mro(cls, plain_roots)) for cls in plain_classes),
-        )
+        req_mro = _snapshot_class_mro(urllib.request.Request, (object,))
+        memo_seed = {id(request): _REQ_SELF_SENTINEL, id(resolved_vars): _REQ_VARS_SENTINEL}
+        cloned_vars = _clone_request_vars_graph(resolved_vars, memo_seed)
     except Exception:  # health: allow BLE001 -- custom Request attributes fail closed when graph is outside supported algebra
         return _RequestAttemptSnapshot(can_restore=False)
     return _RequestAttemptSnapshot(
         can_restore=True,
-        request_cls=req_cls,
-        target_vars=live_vars,
+        target_vars=resolved_vars,
         saved_vars=cloned_vars,
-        class_snapshots=class_snapshots,
+        request_mro_snapshot=req_mro,
     )
 
 
@@ -1076,10 +1001,9 @@ def _can_commit_restored_request_vars(
     return (
         snapshot is not None
         and snapshot.can_restore
-        and snapshot.request_cls is not None
-        and type(request) is snapshot.request_cls
+        and type(request) is urllib.request.Request
+        and _stdlib_request_class_is_unmodified(snapshot.request_mro_snapshot)
         and _resolve_live_request_dict(request) is target_vars
-        and _all_class_snapshots_match(snapshot.class_snapshots)
     )
 
 
@@ -1097,7 +1021,7 @@ def _prepare_restored_request_vars(
     live_vars = snapshot.target_vars
     try:
         memo_seed = {_REQ_SELF_SENTINEL_ID: request, _REQ_VARS_SENTINEL_ID: live_vars}
-        restored_vars, _ = _clone_request_vars_graph(snapshot.saved_vars, memo_seed)
+        restored_vars = _clone_request_vars_graph(snapshot.saved_vars, memo_seed)
     except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if second-pass graph reconstruction fails
         return None
     return live_vars, restored_vars
@@ -1144,40 +1068,50 @@ def _compute_post_backoff_retry_timeout(
     return True, timeout
 
 
-def _open_with(opener, request: urllib.request.Request, timeout: float):
-    """Open ``request`` with a cloned opener, carrying its ``addheaders`` on the first hop only."""
-    initial_replayable = _is_replayable_request(request)
-    for name, value in getattr(opener, "_hermes_initial_addheaders", ()):
-        if not request.has_header(name):
-            request.add_header(name, value)
-
+def _resolve_retry_preconnect_context(
+    opener: Any,
+    request: urllib.request.Request,
+    timeout: Any,
+) -> tuple[_AttemptBoundaryTracker, Any, str, bool, float | None, _RequestAttemptSnapshot] | None:
+    if type(request) is not urllib.request.Request:
+        return None
+    live_vars = _resolve_live_request_dict(request)
+    passive_url = _extract_passive_replayable_url(live_vars) if live_vars is not None else None
     is_bool_timeout = isinstance(timeout, bool)
     is_numeric_timeout = isinstance(timeout, (int, float)) and not is_bool_timeout
     has_numeric_timeout = is_numeric_timeout and timeout > 0
-    deadline = (_urllib_clock() + float(timeout)) if has_numeric_timeout else None
+    if passive_url is None or is_bool_timeout or (is_numeric_timeout and not has_numeric_timeout):
+        return None
     try:
-        scheme, expected_host, _port = url_origin(request.full_url)
+        scheme, expected_host, _port = url_origin(passive_url)
     except ValueError:
-        scheme, expected_host = "", ""
-
+        return None
     tracker = _find_opener_attempt_tracker(opener)
     stock_handler = _find_winning_stock_transport_handler(opener, scheme)
-    can_snapshot_for_retry = (
-        initial_replayable
-        and not is_bool_timeout
-        and not (is_numeric_timeout and not has_numeric_timeout)
-        and bool(expected_host)
-        and tracker is not None
-        and stock_handler is not None
-        and not _on_running_event_loop()
-    )
-    request_snapshot = _capture_request_attempt_snapshot(request) if can_snapshot_for_retry else None
+    if not expected_host or tracker is None or stock_handler is None or _on_running_event_loop():
+        return None
+    snapshot = _capture_request_attempt_snapshot(request, live_vars)
+    if not snapshot.can_restore:
+        return None
+    deadline = (_urllib_clock() + float(timeout)) if has_numeric_timeout else None
+    return tracker, stock_handler, expected_host, has_numeric_timeout, deadline, snapshot
+
+
+def _open_with(opener, request: urllib.request.Request, timeout: float):
+    """Open ``request`` with a cloned opener, carrying its ``addheaders`` on the first hop only."""
+    for name, value in getattr(opener, "_hermes_initial_addheaders", ()):
+        if not request.has_header(name):
+            request.add_header(name, value)
+    retry_ctx = _resolve_retry_preconnect_context(opener, request, timeout)
+    if retry_ctx is None:
+        return opener.open(request, timeout=timeout)
+
+    tracker, stock_handler, expected_host, has_numeric_timeout, deadline, request_snapshot = retry_ctx
     attempt = 0
     current_timeout = timeout
     try:
         while True:
-            if tracker is not None:
-                tracker.bind_attempt_request(request)
+            tracker.arm_attempt(request)
             state = _StockPreconnectState()
             try:
                 return _run_tracked_open_attempt(
@@ -1191,19 +1125,14 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
             except urllib.error.HTTPError:
                 raise
             except urllib.error.URLError as exc:
-                eligible = (
-                    attempt < _DNS_TIMEOUT_RETRY_MAX_ATTEMPTS
-                    and not is_bool_timeout
-                    and not (is_numeric_timeout and not has_numeric_timeout)
-                    and _is_eligible_for_dns_retry(
-                        opener,
-                        tracker,
-                        state,
-                        request,
-                        exc,
-                        expected_host,
-                        request_snapshot=request_snapshot,
-                    )
+                eligible = attempt < _DNS_TIMEOUT_RETRY_MAX_ATTEMPTS and _is_eligible_for_dns_retry(
+                    opener,
+                    tracker,
+                    state,
+                    request,
+                    exc,
+                    expected_host,
+                    request_snapshot=request_snapshot,
                 )
                 state.preconnect_reason = None
                 if not eligible:
@@ -1227,8 +1156,7 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 current_timeout = retry_timeout
     finally:
         request_snapshot = None
-        if tracker is not None:
-            tracker.clear_attempt_references()
+        tracker.clear_attempt_references()
 
 
 __all__ = [
