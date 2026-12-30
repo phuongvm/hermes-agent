@@ -1004,10 +1004,40 @@ def _collect_forbidden_external_ids(
     return frozenset(forbidden), tuple(held_refs)
 
 
+def _is_purely_atomic_immutable(obj: Any) -> bool:
+    stack: list[Any] = [obj]
+    visited: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        ctid = id(type(cur))
+        if ctid in _ATOMIC_IMMUTABLE_TYPE_IDS:
+            continue
+        if ctid not in _IMMUTABLE_COLLECTION_TYPE_IDS:
+            return False
+        cid = id(cur)
+        if cid in visited:
+            return False
+        visited.add(cid)
+        stack.extend(cur)
+    return True
+
+
+def _record_graph_target_and_holder(
+    node: Any,
+    ids: set[int],
+    refs: list[Any],
+    holders: set[int],
+) -> None:
+    nid = id(node)
+    holders.add(nid)
+    if nid not in ids:
+        ids.add(nid)
+        refs.append(node)
+
+
 def _collect_reconstructed_graph_nodes(
     request: urllib.request.Request,
     raw_vars: dict[str, Any],
-    cloned_vars: dict[str, Any] | None = None,
 ) -> tuple[frozenset[int], tuple[Any, ...], frozenset[int]]:
     req_id, vars_id = id(request), id(raw_vars)
     ids: set[int] = {vars_id}
@@ -1024,66 +1054,45 @@ def _collect_reconstructed_graph_nodes(
         ctid = id(cur_type)
         if ctid in _ATOMIC_IMMUTABLE_TYPE_IDS:
             continue
+        if ctid in _IMMUTABLE_COLLECTION_TYPE_IDS and _is_purely_atomic_immutable(cur):
+            seen.add(cid)
+            continue
         seen.add(cid)
-        if ctid in _RECONSTRUCTED_GRAPH_TYPE_IDS:
-            ids.add(cid)
-            refs.append(cur)
+        if ctid in _RECONSTRUCTED_GRAPH_TYPE_IDS or ctid in _IMMUTABLE_COLLECTION_TYPE_IDS:
+            _record_graph_target_and_holder(cur, ids, refs, holders)
         if cur_type is dict:
-            holders.add(cid)
             stack.extend(cur.keys())
             stack.extend(cur.values())
         elif ctid in _ITERABLE_CONTAINER_TYPE_IDS:
-            holders.add(cid)
             stack.extend(cur)
         elif cur_type is memoryview:
-            holders.add(cid)
-            holders.update(id(r) for r in gc.get_referents(cur))
+            for mref in gc.get_referents(cur):
+                if id(type(mref)) not in _ATOMIC_IMMUTABLE_TYPE_IDS:
+                    _record_graph_target_and_holder(mref, ids, refs, holders)
             if cur.obj is not None:
                 stack.append(cur.obj)
         elif cur_type is types.SimpleNamespace:
-            holders.add(cid)
             ns_dict = _resolve_simplenamespace_dict(cur)
             if ns_dict is not None:
-                holders.add(id(ns_dict))
+                _record_graph_target_and_holder(ns_dict, ids, refs, holders)
                 stack.append(ns_dict)
-    if cloned_vars is not None:
-        _record_rebuilt_tuples(raw_vars, cloned_vars, ids, refs)
     return frozenset(ids), tuple(refs), frozenset(holders)
 
 
-def _record_rebuilt_tuples(
-    raw_vars: dict[str, Any],
-    cloned_vars: dict[str, Any],
-    ids: set[int],
-    refs: list[Any],
-) -> None:
-    visited: set[int] = set()
-    pairs: list[tuple[Any, Any]] = [
-        item for (ok, ov), (ck, cv) in zip(raw_vars.items(), cloned_vars.items()) for item in ((ok, ck), (ov, cv))
-    ]
-    while pairs:
-        orig, clone = pairs.pop()
-        oid = id(orig)
-        if oid in visited:
-            continue
-        orig_type = type(orig)
-        otid = id(orig_type)
-        if otid in _ATOMIC_IMMUTABLE_TYPE_IDS:
-            continue
-        visited.add(oid)
-        if orig_type is tuple and orig is not clone and oid not in ids:
-            ids.add(oid)
-            refs.append(orig)
-        if orig_type is dict and type(clone) is dict:
-            for (ok, ov), (ck, cv) in zip(orig.items(), clone.items()):
-                pairs.append((ok, ck))
-                pairs.append((ov, cv))
-        elif otid in _SEQUENCE_EXACT_TYPE_IDS and type(clone) is orig_type:
-            pairs.extend(zip(orig, clone))
-        elif orig_type is types.SimpleNamespace and type(clone) is types.SimpleNamespace:
-            od, cd = _resolve_simplenamespace_dict(orig), _resolve_simplenamespace_dict(clone)
-            if od is not None and cd is not None:
-                pairs.append((od, cd))
+def _dedup_object_refs(first: tuple[Any, ...], second: tuple[Any, ...]) -> tuple[Any, ...]:
+    seen_ids: set[int] = set()
+    merged: list[Any] = []
+    for item in first:
+        iid = id(item)
+        if iid not in seen_ids:
+            seen_ids.add(iid)
+            merged.append(item)
+    for item in second:
+        iid = id(item)
+        if iid not in seen_ids:
+            seen_ids.add(iid)
+            merged.append(item)
+    return tuple(merged)
 
 
 def _has_live_weakrefs(target: Any) -> bool:
@@ -1430,7 +1439,7 @@ def _capture_request_attempt_snapshot(
         memo_seed = {id(request): _REQ_SELF_SENTINEL, id(resolved_vars): _REQ_VARS_SENTINEL}
         cloned_vars = _clone_request_vars_graph(resolved_vars, memo_seed, forbidden_ids)
         del held_refs
-        orig_ids, orig_refs, orig_holders = _collect_reconstructed_graph_nodes(request, resolved_vars, cloned_vars)
+        orig_ids, orig_refs, orig_holders = _collect_reconstructed_graph_nodes(request, resolved_vars)
         if _graph_has_external_referrers(orig_refs, orig_holders | frozenset({id(orig_refs)})):
             return _RequestAttemptSnapshot(can_restore=False)
     except Exception:  # health: allow BLE001 -- custom Request attributes fail closed when graph is outside supported algebra
@@ -1476,14 +1485,22 @@ def _prepare_restored_request_vars(
     live_vars = snapshot.target_vars
     try:
         post_forbidden, post_refs = _collect_forbidden_external_ids(opener)
-        disjoint = snapshot.orig_graph_ids.isdisjoint(post_forbidden)
+        cur_ids, cur_refs, cur_holders = _collect_reconstructed_graph_nodes(request, live_vars)
+        disjoint = (snapshot.orig_graph_ids | cur_ids).isdisjoint(post_forbidden)
         del post_refs
         if not disjoint:
+            del cur_refs
             return None
-        _, cur_refs, cur_holders = _collect_reconstructed_graph_nodes(request, live_vars)
+        post_targets = _dedup_object_refs(snapshot.orig_graph_refs, cur_refs)
         del cur_refs
-        post_allowed = snapshot.orig_holder_ids | cur_holders | frozenset({id(snapshot), id(snapshot.orig_graph_refs)})
-        if _graph_has_external_referrers(snapshot.orig_graph_refs, post_allowed):
+        post_allowed = (
+            snapshot.orig_holder_ids
+            | cur_holders
+            | frozenset({id(snapshot), id(snapshot.orig_graph_refs), id(post_targets)})
+        )
+        has_ext = _graph_has_external_referrers(post_targets, post_allowed)
+        del post_targets
+        if has_ext:
             return None
         memo_seed = {_REQ_SELF_SENTINEL_ID: request, _REQ_VARS_SENTINEL_ID: live_vars}
         restored_vars = _clone_request_vars_graph(snapshot.saved_vars, memo_seed, frozenset())

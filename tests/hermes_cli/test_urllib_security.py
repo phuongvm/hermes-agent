@@ -483,18 +483,10 @@ def test_resolved_https_context_defers_to_the_platform_store(monkeypatch, tmp_pa
 
 
 def test_resolved_https_context_installs_the_platform_verifier():
-    """Resolving trust for a Hermes opener must put truststore in force.
-
-    A stdlib urllib request is the call path certifi never covered (the
-    llama.cpp engine download among them), so the install has to happen here
-    and not only on the httpx side.
-    """
-    import ssl
-
+    """Resolving trust for a Hermes opener must put truststore in force."""
     from hermes_cli import urllib_security
 
     urllib_security._resolved_https_context()
-
     assert ssl.SSLContext.__module__.startswith("truststore")
 
 
@@ -502,31 +494,11 @@ def test_installed_https_context_is_preserved(monkeypatch):
     from hermes_cli import urllib_security
 
     context = ssl.create_default_context()
-    installed = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=context)
-    )
-    monkeypatch.setattr(urllib.request, "_opener", installed)
-
-    def unexpected_context_resolution():
-        raise AssertionError("installed TLS policy must remain authoritative")
-
-    monkeypatch.setattr(
-        urllib_security,
-        "_resolved_https_context",
-        unexpected_context_resolution,
-    )
-
-    opener = urllib_security._secure_opener_from_installed_policy(
-        "https://models.example.test/catalog"
-    )
-
-    https_handlers = [
-        handler
-        for handler in opener.handlers
-        if isinstance(handler, urllib.request.HTTPSHandler)
-    ]
-    assert len(https_handlers) == 1
-    assert getattr(https_handlers[0], "_context", None) is context
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.HTTPSHandler(context=context)))
+    monkeypatch.setattr(urllib_security, "_resolved_https_context", lambda: (_ for _ in ()).throw(AssertionError("installed TLS policy must remain authoritative")))
+    opener = urllib_security._secure_opener_from_installed_policy("https://models.example.test/catalog")
+    https_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+    assert len(https_handlers) == 1 and getattr(https_handlers[0], "_context", None) is context
 
 
 def test_tls_or_loopback_opener_refuses_a_plaintext_remote_url_before_opening_it(monkeypatch):
@@ -1760,6 +1732,26 @@ def _build_indirect_mutable_tuple_case(cvar: contextvars.ContextVar[Any], *, pre
     return req, b"B", type("_TupleProc", (urllib.request.BaseHandler,), {"handler_order": 100, "https_request": lambda self, r: (_apply(self, r), r)[1]})()
 
 
+def _build_attempt1_wrapped_headers_case(cvar: contextvars.ContextVar[Any], *, via_cvar: bool, wrap_kind: str) -> tuple[urllib.request.Request, bytes, urllib.request.BaseHandler]:
+    cvar.set(None)
+    holder_mod = types.ModuleType("holder")
+    holder_mod.wrapper = None  # type: ignore[attr-defined]
+    req = urllib.request.Request("https://relay.example.test/v1/push", data=b"init", method="POST")
+
+    def _apply(_self: Any, r: urllib.request.Request) -> None:
+        saved = cvar.get() if via_cvar else holder_mod.wrapper
+        if saved is None:
+            saved = (r.headers,) if wrap_kind == "tuple" else ([r.headers] if wrap_kind == "list" else {"h": r.headers})
+            r.wrapper = saved  # type: ignore[attr-defined]
+            cvar.set(saved) if via_cvar else setattr(holder_mod, "wrapper", saved)
+        hdrs = saved["h"] if wrap_kind == "dict" else saved[0]
+        r.add_header("X-probe", "B")
+        r.data = hdrs.get("X-probe", "A").encode("ascii")
+        r.remove_header("X-probe")
+
+    return req, b"B", type("_WrapProc", (urllib.request.BaseHandler,), {"handler_order": 100, "https_request": lambda self, r: (_apply(self, r), r)[1]})()
+
+
 @pytest.mark.parametrize("case_kind", [
     "counting_metaclass_hash_box", "unhashable_metaclass_bytes_body", "colliding_non_str_vars_key",
     "spoofed_bytes_eq_metaclass_nonlocal_counter", "spoofed_bytes_eq_metaclass_method_annotations_alias",
@@ -1770,6 +1762,8 @@ def _build_indirect_mutable_tuple_case(cvar: contextvars.ContextVar[Any], *, pre
     "contextvar_prebound_headers_get_lookup", "contextvar_attempt1_headers_get_lookup",
     "module_attr_prebound_headers_get_lookup", "module_attr_attempt1_headers_get_lookup",
     "contextvar_prebound_mutable_tuple_alias", "contextvar_attempt1_mutable_tuple_alias",
+    "cvar_attempt1_tuple_wrap_headers", "cvar_attempt1_list_wrap_headers", "cvar_attempt1_dict_wrap_headers",
+    "mod_attempt1_tuple_wrap_headers", "mod_attempt1_list_wrap_headers", "mod_attempt1_dict_wrap_headers",
 ])
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(monkeypatch: pytest.MonkeyPatch, case_kind: str, opener_fn) -> None:
@@ -1869,8 +1863,14 @@ def test_metaclass_dunders_and_dict_key_collisions_stay_passive_and_never_retry(
         "module_attr_attempt1_headers_get_lookup": lambda: _build_indirect_headers_get_case(cvar, via_cvar=False, prebound=False),
         "contextvar_prebound_mutable_tuple_alias": lambda: _build_indirect_mutable_tuple_case(cvar, prebound=True),
         "contextvar_attempt1_mutable_tuple_alias": lambda: _build_indirect_mutable_tuple_case(cvar, prebound=False),
+        "cvar_attempt1_tuple_wrap_headers": lambda: _build_attempt1_wrapped_headers_case(cvar, via_cvar=True, wrap_kind="tuple"),
+        "cvar_attempt1_list_wrap_headers": lambda: _build_attempt1_wrapped_headers_case(cvar, via_cvar=True, wrap_kind="list"),
+        "cvar_attempt1_dict_wrap_headers": lambda: _build_attempt1_wrapped_headers_case(cvar, via_cvar=True, wrap_kind="dict"),
+        "mod_attempt1_tuple_wrap_headers": lambda: _build_attempt1_wrapped_headers_case(cvar, via_cvar=False, wrap_kind="tuple"),
+        "mod_attempt1_list_wrap_headers": lambda: _build_attempt1_wrapped_headers_case(cvar, via_cvar=False, wrap_kind="list"),
+        "mod_attempt1_dict_wrap_headers": lambda: _build_attempt1_wrapped_headers_case(cvar, via_cvar=False, wrap_kind="dict"),
     }
-    attempt1_only_cases = ("stash_on_first_attempt_handler_dict", "attempt1_stashed_builtin_dict_get_lookup", "contextvar_attempt1_headers_get_lookup", "module_attr_attempt1_headers_get_lookup", "contextvar_attempt1_mutable_tuple_alias")
+    attempt1_only_cases = ("stash_on_first_attempt_handler_dict", "attempt1_stashed_builtin_dict_get_lookup", "contextvar_attempt1_headers_get_lookup", "module_attr_attempt1_headers_get_lookup", "contextvar_attempt1_mutable_tuple_alias", "cvar_attempt1_tuple_wrap_headers", "cvar_attempt1_list_wrap_headers", "cvar_attempt1_dict_wrap_headers", "mod_attempt1_tuple_wrap_headers", "mod_attempt1_list_wrap_headers", "mod_attempt1_dict_wrap_headers")
 
     def _install_case() -> tuple[urllib.request.Request, bytes]:
         req_obj, exp, proc = builders[case_kind]()
