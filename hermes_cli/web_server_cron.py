@@ -3,10 +3,15 @@ gateway forwarding.
 """
 
 import asyncio
+from collections import OrderedDict
 import contextlib
+import copy
 import logging
 import inspect
+import os
 import re
+import threading
+import time
 from fastapi import HTTPException
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -249,21 +254,119 @@ def _cron_store_scope(home: Path):
         reset_hermes_home_override(token)
 
 
+_CRON_LIST_JOBS_TTL_S = 5.0
+_CRON_LIST_JOBS_CACHE_MAX_ENTRIES = 128
+_CRON_LIST_JOBS_CACHE_LOCK = threading.Lock()
+_CRON_LIST_JOBS_CACHE: OrderedDict[
+    tuple[str, str, tuple[Any, ...], tuple[tuple[str, Any], ...]],
+    tuple[float, tuple[Any, ...], list[dict[str, Any]]],
+] = OrderedDict()
+_CRON_LIST_JOBS_GEN = 0
+_CRON_READONLY_FUNCS = frozenset({"list_jobs", "get_job", "resolve_job_ref"})
+
+
+def _cron_file_stat_sig(path: Path) -> Optional[tuple[int, int, int, int]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
+
+
+def _cron_list_jobs_stat_sig(resolved_home: Path) -> tuple[Any, ...]:
+    from cron import executions as cron_executions
+    from cron import jobs as cron_jobs
+
+    cron_dir = resolved_home / "cron"
+    jobs_file = cron_dir / "jobs.json"
+    exec_db = cron_executions.EXECUTIONS_FILE or (cron_dir / "executions.db")
+    exec_wal = Path(f"{exec_db}-wal")
+    return (
+        _cron_file_stat_sig(jobs_file),
+        _cron_file_stat_sig(exec_db),
+        _cron_file_stat_sig(exec_wal),
+        _cron_file_stat_sig(cron_dir / "ticker_heartbeat"),
+        _cron_file_stat_sig(resolved_home / "config.yaml"),
+        os.environ.get("HERMES_CONFIG_BACKEND", ""),
+        id(cron_jobs.list_jobs),
+    )
+
+
+def _invalidate_cron_list_jobs_cache(
+    target_profile: Optional[str] = None, *, home: Optional[Path] = None
+) -> None:
+    global _CRON_LIST_JOBS_GEN
+    resolved_str: Optional[str] = None
+    if home is not None:
+        resolved_str = str(Path(home).expanduser().resolve())
+    elif target_profile is not None:
+        try:
+            _name, prof_home = _cron_profile_home(target_profile)
+            resolved_str = str(Path(prof_home).expanduser().resolve())
+        except Exception:
+            resolved_str = None
+
+    with _CRON_LIST_JOBS_CACHE_LOCK:
+        _CRON_LIST_JOBS_GEN += 1
+        if resolved_str is None:
+            _CRON_LIST_JOBS_CACHE.clear()
+        else:
+            for key in [k for k in _CRON_LIST_JOBS_CACHE if k[0] == resolved_str]:
+                _CRON_LIST_JOBS_CACHE.pop(key, None)
+
+
 def _call_cron_for_profile(target_profile: Optional[str], func_name: str, *args, **kwargs):
     """Run a cron.jobs helper against the selected profile's cron directory."""
     profile_name, home = _cron_profile_home(target_profile)
-    with _cron_store_scope(home) as cron_jobs:
-        if func_name == "create_paused_draft":
-            result = create_paused_draft(*args, **kwargs)
-        elif func_name == "create_job":
-            from cron.scheduler import create_job_with_scheduler_registration
-            result = create_job_with_scheduler_registration(*args, **kwargs)
-        else:
-            result = getattr(cron_jobs, func_name)(*args, **kwargs)
-        heartbeat_age = cron_jobs.get_ticker_heartbeat_age()
-        external = isinstance(result, (list, dict)) and bool(result) and _uses_external_scheduler(heartbeat_age)
+    resolved_home = Path(home).expanduser().resolve()
+
+    cache_key: Optional[tuple[str, str, tuple[Any, ...], tuple[tuple[str, Any], ...]]] = None
+    stat_sig: Optional[tuple[Any, ...]] = None
+    start_gen = 0
+    if func_name == "list_jobs":
+        try:
+            kw_key = tuple(sorted(kwargs.items()))
+            hash((args, kw_key))
+            cache_key = (str(resolved_home), profile_name, args, kw_key)
+        except TypeError:
+            cache_key = None
+        if cache_key is not None:
+            stat_sig = _cron_list_jobs_stat_sig(resolved_home)
+            now_mono = time.monotonic()
+            with _CRON_LIST_JOBS_CACHE_LOCK:
+                start_gen = _CRON_LIST_JOBS_GEN
+                cached = _CRON_LIST_JOBS_CACHE.get(cache_key)
+                if cached is not None:
+                    cached_at, cached_sig, cached_jobs = cached
+                    if (now_mono - cached_at) < _CRON_LIST_JOBS_TTL_S and cached_sig == stat_sig:
+                        _CRON_LIST_JOBS_CACHE.move_to_end(cache_key)
+                        return copy.deepcopy(cached_jobs)
+
+    try:
+        with _cron_store_scope(home) as cron_jobs:
+            if func_name == "create_paused_draft":
+                result = create_paused_draft(*args, **kwargs)
+            elif func_name == "create_job":
+                from cron.scheduler import create_job_with_scheduler_registration
+                result = create_job_with_scheduler_registration(*args, **kwargs)
+            else:
+                result = getattr(cron_jobs, func_name)(*args, **kwargs)
+            heartbeat_age = cron_jobs.get_ticker_heartbeat_age()
+            external = isinstance(result, (list, dict)) and bool(result) and _uses_external_scheduler(heartbeat_age)
+    finally:
+        if func_name not in _CRON_READONLY_FUNCS:
+            _invalidate_cron_list_jobs_cache(home=resolved_home)
+
     if isinstance(result, list):
-        return [_annotate_cron_job(j, profile_name, home, heartbeat_age, external) for j in result]
+        annotated = [_annotate_cron_job(j, profile_name, home, heartbeat_age, external) for j in result]
+        if func_name == "list_jobs" and cache_key is not None and stat_sig is not None:
+            with _CRON_LIST_JOBS_CACHE_LOCK:
+                if _CRON_LIST_JOBS_GEN == start_gen:
+                    _CRON_LIST_JOBS_CACHE[cache_key] = (time.monotonic(), stat_sig, copy.deepcopy(annotated))
+                    _CRON_LIST_JOBS_CACHE.move_to_end(cache_key)
+                    while len(_CRON_LIST_JOBS_CACHE) > _CRON_LIST_JOBS_CACHE_MAX_ENTRIES:
+                        _CRON_LIST_JOBS_CACHE.popitem(last=False)
+        return annotated
     if isinstance(result, dict):
         return _annotate_cron_job(result, profile_name, home, heartbeat_age, external)
     return result
@@ -283,7 +386,10 @@ def _notify_cron_provider_for_profile(target_profile: Optional[str]) -> None:
 
 def _mutate_cron_for_profile(target_profile: Optional[str], func_name: str, *args, **kwargs):
     """Apply a cron store mutation and reconcile its scheduler provider."""
-    result = _call_cron_for_profile(target_profile, func_name, *args, **kwargs)
+    try:
+        result = _call_cron_for_profile(target_profile, func_name, *args, **kwargs)
+    finally:
+        _invalidate_cron_list_jobs_cache(target_profile)
     if result:
         _notify_cron_provider_for_profile(target_profile)
     return result

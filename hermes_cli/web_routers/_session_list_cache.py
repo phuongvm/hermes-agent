@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import sqlite3
 import threading
+import time
 from collections import OrderedDict
 from contextlib import closing
 from pathlib import Path
@@ -21,8 +22,9 @@ from hermes_cli.sqlite_safe_read import connect_tracked
 from storage_errors import is_sqlite_lock_error
 
 _STATE_FP_MAX_ENTRIES = 256
+_STATE_FP_WAL_COALESCE_S = 2.0
 _STATE_FP_LOCK = threading.Lock()
-_STATE_FP_MEMO: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
+_STATE_FP_MEMO: OrderedDict[str, tuple[Any, Any, float]] = OrderedDict()
 _STATE_FP_GEN = 0
 
 _PROFILE_PR_MAX_ENTRIES = 128
@@ -73,7 +75,11 @@ def _probe_state_db_revision(db_path: Path, raw_fp: Any) -> tuple[bool, Any]:
 
 
 def _sidebar_state_db_fingerprint(db_path: Path) -> Any:
-    """Return a revision-backed fingerprint for ``state.db``; falls back to raw stat/WAL tuple."""
+    """Return a revision-backed fingerprint for ``state.db``; falls back to raw stat/WAL tuple.
+
+    WAL-only stat changes (``main_fp`` unchanged) are coalesced for ``_STATE_FP_WAL_COALESCE_S``
+    (2.0s monotonic) so continuous heartbeat/turn WAL appends do not trigger a SQLite open per poll.
+    """
     from hermes_cli.web_routers import profiles as profiles_routes
 
     raw_fp = profiles_routes._sidebar_db_fingerprint(db_path)
@@ -82,18 +88,30 @@ def _sidebar_state_db_fingerprint(db_path: Path) -> Any:
         return raw_fp
 
     key = str(db_path)
+    now_mono = time.monotonic()
     with _STATE_FP_LOCK:
         start_gen = _STATE_FP_GEN
         cached = _STATE_FP_MEMO.get(key)
-        if cached is not None and cached[0] == raw_fp:
-            _STATE_FP_MEMO.move_to_end(key)
-            return cached[1]
+        if cached is not None:
+            cached_raw_fp, cached_state_fp, last_probe_mono = cached
+            if cached_raw_fp == raw_fp:
+                _STATE_FP_MEMO.move_to_end(key)
+                return cached_state_fp
+            if (
+                isinstance(cached_raw_fp, tuple)
+                and cached_raw_fp
+                and cached_raw_fp[0] == main_fp
+                and (now_mono - last_probe_mono) < _STATE_FP_WAL_COALESCE_S
+            ):
+                _STATE_FP_MEMO.move_to_end(key)
+                return cached_state_fp
 
     should_memoize, state_fp = _probe_state_db_revision(db_path, raw_fp)
     if should_memoize:
+        probed_mono = time.monotonic()
         with _STATE_FP_LOCK:
             if _STATE_FP_GEN == start_gen:
-                _STATE_FP_MEMO[key] = (raw_fp, state_fp)
+                _STATE_FP_MEMO[key] = (raw_fp, state_fp, probed_mono)
                 _STATE_FP_MEMO.move_to_end(key)
                 while len(_STATE_FP_MEMO) > _STATE_FP_MAX_ENTRIES:
                     _STATE_FP_MEMO.popitem(last=False)

@@ -97,6 +97,34 @@ class StateDbStatusResult(TypedDict):
     storage_component: dict[str, str]
 
 
+class _StateDbProbeFlight:
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Optional[StateDbStatusResult] = None
+        self.error: Optional[BaseException] = None
+
+
+_STATE_DB_PROBE_CACHE_MAX_ENTRIES = 256
+_state_db_probe_lock = threading.Lock()
+_state_db_probe_cache: dict[tuple[str, float], tuple[float, StateDbStatusResult]] = {}
+_state_db_probe_flights: dict[tuple[str, float], _StateDbProbeFlight] = {}
+_state_db_probe_gen = 0
+
+
+def _reset_state_db_status_cache(hermes_home: Optional[Path] = None) -> None:
+    global _state_db_probe_gen
+    with _state_db_probe_lock:
+        _state_db_probe_gen += 1
+        if hermes_home is None:
+            _state_db_probe_cache.clear()
+        else:
+            target_db = str(Path(hermes_home).expanduser().resolve(strict=False) / "state.db")
+            for key in [k for k in _state_db_probe_cache if k[0] == target_db]:
+                _state_db_probe_cache.pop(key, None)
+
+
 def _probe_sqlite_master(conn: sqlite3.Connection) -> dict[str, str]:
     try:
         conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
@@ -107,41 +135,15 @@ def _probe_sqlite_master(conn: sqlite3.Connection) -> dict[str, str]:
         return {"status": "degraded"}
 
 
-def probe_state_db_status(
-    db_path: Path,
+def _probe_state_db_status_uncached(
+    path: Path,
     *,
-    active_window_s: float = _STATUS_ACTIVE_SESSION_WINDOW_S,
-    now: float | None = None,
+    active_window_s: float,
+    wall_now: float,
 ) -> StateDbStatusResult:
-    """Single-pass read-only inspection of state.db for /api/status.
+    from persistence.sqlite._state.health import note_storage_error
 
-    Opens at most one SQLite connection (mode=ro, query_only=1) and extracts:
-    1. storage readiness (sqlite_master probe matching gateway.readiness._probe_state_db),
-    2. active session count via idx_sessions_effective_activity without scanning messages,
-    3. deferred FTS rebuild progress from state_meta.
-
-    Never creates state.db or sidecars if missing. Never runs expensive PRAGMA quick_check.
-    """
-    path = Path(db_path)
-    if not path.is_file():
-        return {
-            "active_sessions": 0,
-            "fts_rebuild": None,
-            "storage_component": {"status": "ok"},
-        }
-
-    from persistence.sqlite._state.health import STORAGE_CORRUPT, note_storage_error, storage_state
-
-    if storage_state(path) == STORAGE_CORRUPT:
-        return {
-            "active_sessions": 0,
-            "fts_rebuild": None,
-            "storage_component": {"status": "degraded", "reason": "corrupt"},
-        }
-
-    wall_now = time.time() if now is None else float(now)
     cutoff = wall_now - max(0.0, float(active_window_s))
-
     try:
         with closing(sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=1.5)) as conn:
             conn.execute("PRAGMA query_only = ON")
@@ -221,6 +223,94 @@ def probe_state_db_status(
             "fts_rebuild": None,
             "storage_component": {"status": "degraded"},
         }
+
+
+def probe_state_db_status(
+    db_path: Path,
+    *,
+    active_window_s: float = _STATUS_ACTIVE_SESSION_WINDOW_S,
+    now: float | None = None,
+) -> StateDbStatusResult:
+    """Single-pass read-only inspection of state.db for /api/status.
+
+    Opens at most one SQLite connection (mode=ro, query_only=1) and extracts:
+    1. storage readiness (sqlite_master probe matching gateway.readiness._probe_state_db),
+    2. active session count via idx_sessions_effective_activity without scanning messages,
+    3. deferred FTS rebuild progress from state_meta.
+
+    When ``now is None``, caches healthy snapshots for ``_STATUS_ACTIVE_SESSIONS_TTL`` (10s)
+    and coalesces concurrent in-flight probes per ``(db_path, active_window_s)``.
+    Never creates state.db or sidecars if missing. Never runs expensive PRAGMA quick_check.
+    """
+    path = Path(db_path)
+    if not path.is_file():
+        return {
+            "active_sessions": 0,
+            "fts_rebuild": None,
+            "storage_component": {"status": "ok"},
+        }
+
+    from persistence.sqlite._state.health import STORAGE_CORRUPT, storage_state
+
+    if storage_state(path) == STORAGE_CORRUPT:
+        return {
+            "active_sessions": 0,
+            "fts_rebuild": None,
+            "storage_component": {"status": "degraded", "reason": "corrupt"},
+        }
+
+    if now is not None:
+        return _probe_state_db_status_uncached(
+            path, active_window_s=active_window_s, wall_now=float(now)
+        )
+
+    cache_key = (str(path.expanduser().resolve(strict=False)), float(active_window_s))
+    start_gen = 0
+    with _state_db_probe_lock:
+        cached = _state_db_probe_cache.get(cache_key)
+        if cached is not None and (time.monotonic() - cached[0]) < _STATUS_ACTIVE_SESSIONS_TTL:
+            return copy.deepcopy(cached[1])
+        flight = _state_db_probe_flights.get(cache_key)
+        if flight is not None:
+            is_leader = False
+        else:
+            flight = _StateDbProbeFlight()
+            _state_db_probe_flights[cache_key] = flight
+            start_gen = _state_db_probe_gen
+            is_leader = True
+
+    if not is_leader:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        assert flight.result is not None
+        return copy.deepcopy(flight.result)
+
+    try:
+        res = _probe_state_db_status_uncached(
+            path, active_window_s=active_window_s, wall_now=time.time()
+        )
+    except BaseException as exc:
+        with _state_db_probe_lock:
+            if _state_db_probe_flights.get(cache_key) is flight:
+                _state_db_probe_flights.pop(cache_key, None)
+            flight.error = exc
+            flight.event.set()
+        raise
+
+    with _state_db_probe_lock:
+        if _state_db_probe_flights.get(cache_key) is flight:
+            _state_db_probe_flights.pop(cache_key, None)
+        if _state_db_probe_gen == start_gen and res["storage_component"].get("status") == "ok":
+            if (
+                len(_state_db_probe_cache) >= _STATE_DB_PROBE_CACHE_MAX_ENTRIES
+                and cache_key not in _state_db_probe_cache
+            ):
+                _state_db_probe_cache.pop(next(iter(_state_db_probe_cache)), None)
+            _state_db_probe_cache[cache_key] = (time.monotonic(), copy.deepcopy(res))
+        flight.result = copy.deepcopy(res)
+        flight.event.set()
+    return res
 
 
 def _fresh_count(db_path: Path) -> int | None:
@@ -1075,6 +1165,7 @@ class StatusSnapshotProvider:
             }
 
     def invalidate(self, hermes_home: Optional[Path] = None) -> None:
+        _reset_state_db_status_cache(hermes_home)
         with self._entries_lock:
             if hermes_home is None:
                 entries = list(self._entries.values())
@@ -1289,6 +1380,7 @@ STATUS_SNAPSHOT_PROVIDER = StatusSnapshotProvider()
 
 
 def _reset_status_snapshot_cache() -> None:
+    _reset_state_db_status_cache()
     STATUS_SNAPSHOT_PROVIDER.invalidate()
     _reset_config_derived_cache()
     try:

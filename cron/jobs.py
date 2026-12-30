@@ -1377,12 +1377,32 @@ def get_ticker_last_error() -> Optional[str]:
 
 # --- Job CRUD Operations ---
 
+_PARSE_JOBS_PERMISSION_RETRIES = 5
+_PARSE_JOBS_RETRY_MIN_DELAY_S = 0.010
+_PARSE_JOBS_RETRY_MAX_DELAY_S = 0.050
+
+
+def _parse_jobs_retry_delay(attempt: int) -> float:
+    """Bounded 10-50ms backoff for transient Windows jobs.json sharing/replace locks (1-based)."""
+    return min(_PARSE_JOBS_RETRY_MIN_DELAY_S * (2 ** (attempt - 1)), _PARSE_JOBS_RETRY_MAX_DELAY_S)
+
+
 def _parse_jobs_file(jobs_file: Path) -> tuple[Any, bool]:
     """Tolerant jobs.json parse -> ``(data, used_strict_fallback)``: utf-8-sig absorbs a BOM, strict
-    failure retries with ``strict=False``. IO/fallback errors propagate (caller decides repair vs
-    bail)."""
-    with open(jobs_file, "r", encoding="utf-8-sig") as f:
-        raw = f.read()
+    failure retries with ``strict=False``. Transient ``PermissionError`` (Windows atomic replace or
+    AV handle contention) is retried up to 5 times with 10-50ms backoff. Other IO/fallback errors
+    propagate (caller decides repair vs bail)."""
+    raw: Optional[str] = None
+    for attempt in range(_PARSE_JOBS_PERMISSION_RETRIES + 1):
+        try:
+            with open(jobs_file, "r", encoding="utf-8-sig") as f:
+                raw = f.read()
+            break
+        except PermissionError:
+            if attempt >= _PARSE_JOBS_PERMISSION_RETRIES:
+                raise
+            time.sleep(_parse_jobs_retry_delay(attempt + 1))
+    assert raw is not None
     try:
         return json.loads(raw), False
     except json.JSONDecodeError:

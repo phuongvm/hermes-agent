@@ -52,6 +52,14 @@ class TestR1SidebarWalNoiseFingerprint:
         default_home: Path = isolated_profiles["default"]
         db_path = default_home / "state.db"
 
+        from hermes_cli.web_routers import _session_list_cache
+
+        real_mono = _session_list_cache.time.monotonic
+        mono_offset = [0.0]
+        monkeypatch.setattr(
+            _session_list_cache.time, "monotonic", lambda: real_mono() + mono_offset[0]
+        )
+
         reads = 0
         real_read = profiles_routes._read_profile_db
 
@@ -96,7 +104,8 @@ class TestR1SidebarWalNoiseFingerprint:
             raw_after = profiles_routes._sidebar_db_fingerprint(db_path)
             assert raw_after != raw_before, "WAL file stat must have changed"
 
-            # Sidebar poll must NOT re-scan state.db on non-session WAL noise
+            # Sidebar poll must NOT re-scan state.db on non-session WAL noise (even past 2.0s WAL coalesce)
+            mono_offset[0] += 2.5
             second = dashboard_client.get(
                 "/api/profiles/sessions/sidebar",
                 params={"recents_profile": "default", "recents_limit": 20},
@@ -121,8 +130,9 @@ class TestR1SidebarWalNoiseFingerprint:
             assert sqlite_opens == 0, "memoized raw_fp must perform 0 SQLite opens"
             monkeypatch.setattr(sqlite3, "connect", real_connect)
 
-            # Real session mutation (rename / new session) bumps sessions_list_revision -> invalidates immediately
+            # Real session mutation (rename / new session) bumps sessions_list_revision -> invalidates past 2.0s WAL coalesce
             store.sessions.set_title("r1-s1", "Renamed")
+            mono_offset[0] += 2.5
             third = dashboard_client.get(
                 "/api/profiles/sessions/sidebar",
                 params={"recents_profile": "default", "recents_limit": 20},
@@ -214,6 +224,14 @@ class TestR2PrUrlHitsRevisionCache:
         pr_11 = _json.dumps({"output": "https://github.com/org/repo/pull/11"})
         pr_77 = _json.dumps({"output": "https://github.com/org/repo/pull/77"})
 
+        from hermes_cli.web_routers import _session_list_cache
+
+        real_mono = _session_list_cache.time.monotonic
+        mono_offset = [0.0]
+        monkeypatch.setattr(
+            _session_list_cache.time, "monotonic", lambda: real_mono() + mono_offset[0]
+        )
+
         opened: list[str] = []
         real_read = profiles_routes._read_profile_db
 
@@ -256,6 +274,7 @@ class TestR2PrUrlHitsRevisionCache:
                     "VALUES ('hb-pr', 4321, 10.0, 20.0, 'default', 'localhost')"
                 )
             )
+            mono_offset[0] += 2.5
             r2 = dashboard_client.post("/api/profiles/sessions/pull-requests", json={"ids": wanted})
             assert r2.status_code == 200
             assert r2.json()["pull_requests"] == {
@@ -267,6 +286,7 @@ class TestR2PrUrlHitsRevisionCache:
             seed_messages(
                 default_store, "pr-idle", {"role": "tool", "content": pr_77, "tool_call_id": "t2"}
             )
+            mono_offset[0] += 2.5
             r3 = dashboard_client.post("/api/profiles/sessions/pull-requests", json={"ids": wanted})
             assert r3.status_code == 200
             assert r3.json()["pull_requests"] == {
