@@ -45,7 +45,7 @@ def compute_handoff_execution_posture(
 
     verdict = bm.parse_formal_verdict(env.body)
     outcome = bm.parse_task_outcome(env.body)
-    if verdict == "REJECTED: SCOPE_DRIFT":
+    if verdict == "REJECTED: SCOPE_DRIFT" or outcome == "BLOCKED":
         return "escalation_stop"
     if not correlation_owned or env.safety_mode not in WORKTREE_WRITE_SAFETY_MODES:
         return "terminal_or_relay"
@@ -55,7 +55,7 @@ def compute_handoff_execution_posture(
         return "terminal_or_relay"
     if env.workflow_round >= env.max_rounds:
         return "escalation_stop"
-    if verdict in {"CHANGES_REQUESTED", "REJECTED"} or outcome in {"PARTIAL", "BLOCKED"}:
+    if verdict in {"CHANGES_REQUESTED", "REJECTED"} or outcome == "PARTIAL":
         return "authorized_worktree_apply"
     return "terminal_or_relay"
 

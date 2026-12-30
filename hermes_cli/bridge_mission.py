@@ -37,10 +37,13 @@ MACHINE_ORIGIN_MARKERS: tuple[str, ...] = (
 
 DEFAULT_ROUNDS_PER_PHASE = 3
 HARD_MAX_MISSION_ROUNDS = 12
+MIN_REOPEN_REASON_NON_WS_CHARS = 10
 OBJECTIVE_PROJECTION_MAX_CHARS = 2000
 REDACTED_TOKEN = "<REDACTED_TOKEN>"
 
 _TRUTHY_STRINGS: frozenset[str] = frozenset({"true", "1", "yes", "on"})
+_SHA256_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_WHITESPACE_RE = re.compile(r"\s+")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)(?!<REDACTED_TOKEN>)[A-Za-z0-9._~+/=-]+")
 _KEY_KV_RE = re.compile(
     r"""(?i)((?:AGY_BRIDGE_TOKEN(?:_[A-Z0-9_]+)?|API_SERVER_KEY|HERMES_API_KEY_[A-Z0-9_]+|BW_SESSION)\s*[:=]\s*)"""
@@ -571,12 +574,93 @@ def _is_mission_correlation(entry: Mapping[str, Any]) -> bool:
     return entry.get("mission_phases_total") is not None or entry.get("mission_phase_index") is not None
 
 
+def _has_reopen_correlation_fields(entry: Mapping[str, Any]) -> bool:
+    return (
+        _is_truthy_flag(entry.get("mission_reopen_phase"))
+        or entry.get("mission_reopen_reason") is not None
+        or entry.get("mission_reopen_evidence_sha256") is not None
+    )
+
+
+def _validate_and_apply_phase_reopen(
+    mission: dict[str, Any],
+    target_phase: dict[str, Any],
+    cid: str,
+    reason: Any,
+    evidence_sha256: Any,
+    ts: float,
+) -> tuple[str, str | None]:
+    """Validate controlled phase reopen invariants and mutate `target_phase` in place inside CAS."""
+    st = str(mission.get("status") or "")
+    if st != "active":
+        if st == "budget_exhausted":
+            raise MissionError(
+                "mission_round_budget_exhausted",
+                f"Mission {mission.get('mission_id')} round budget exhausted "
+                f"({mission.get('rounds_used')}/{mission.get('max_mission_rounds')}).",
+            )
+        raise MissionError(
+            "mission_closed_awaiting_principal",
+            f"Mission {mission.get('mission_id')} is {st}; awaiting newer human_principal message.",
+        )
+
+    rounds_used = int(mission.get("rounds_used") or 0)
+    max_rounds = int(mission.get("max_mission_rounds") or DEFAULT_ROUNDS_PER_PHASE)
+    if rounds_used >= max_rounds:
+        raise MissionError(
+            "mission_round_budget_exhausted",
+            f"Mission {mission.get('mission_id')} round budget exhausted ({rounds_used}/{max_rounds}).",
+        )
+
+    if str(target_phase.get("status") or "pending") != "closed":
+        raise MissionError(
+            "mission_phase_not_closed",
+            f"Phase {target_phase.get('index')} of mission {mission.get('mission_id')} is not closed.",
+        )
+
+    if not isinstance(reason, str) or len(_WHITESPACE_RE.sub("", reason)) < MIN_REOPEN_REASON_NON_WS_CHARS:
+        raise MissionError(
+            "invalid_reopen_reason",
+            f"Phase reopen requires a reason of at least {MIN_REOPEN_REASON_NON_WS_CHARS} non-whitespace characters.",
+        )
+    scrubbed_reason = scrub_mission_secrets(reason.strip())
+
+    norm_sha: str | None = None
+    if evidence_sha256 is not None:
+        if not isinstance(evidence_sha256, str) or not _SHA256_HEX64_RE.fullmatch(evidence_sha256):
+            raise MissionError(
+                "invalid_reopen_evidence_sha256",
+                "Phase reopen evidence_sha256 must be a 64-character hexadecimal SHA-256 digest.",
+            )
+        norm_sha = evidence_sha256.lower()
+
+    reopen_history = list(target_phase.get("reopen_history") or [])
+    reopen_history.append(
+        {
+            "prior_closed_by_correlation_id": target_phase.get("closed_by_correlation_id"),
+            "prior_outcome": target_phase.get("outcome"),
+            "prior_verdict": target_phase.get("verdict"),
+            "reopened_by_correlation_id": cid,
+            "reopened_at": ts,
+            "reason": scrubbed_reason,
+            "evidence_sha256": norm_sha,
+        }
+    )
+    target_phase["reopen_history"] = reopen_history
+    target_phase["status"] = "pending"
+    target_phase["outcome"] = None
+    target_phase["verdict"] = None
+    target_phase["closed_by_correlation_id"] = None
+    return scrubbed_reason, norm_sha
+
+
 def _bind_correlation_into_mission(
     mission: dict[str, Any],
     cid: str,
     entry: dict[str, Any],
     *,
     ts: float,
+    raise_on_error: bool = False,
 ) -> bool:
     """Bind one unbound mission correlation into `mission`; mutates `mission` and `entry` in place."""
     bound_map = dict(mission.get("bound_correlations") or {})
@@ -590,13 +674,45 @@ def _bind_correlation_into_mission(
     raw_idx = entry.get("mission_phase_index")
     phase_idx = int(raw_idx) if raw_idx is not None else 1
     if phase_idx < 1 or phase_idx > phases_total:
+        if raise_on_error:
+            raise MissionError("invalid_mission_phase", f"phase_index {phase_idx} outside [1, {phases_total}]")
         entry["mission_state"] = "rejected"
         entry["anchor_error"] = "invalid_mission_phase"
         return False
 
     phases = mission["phases"]
     target_phase = phases[phase_idx - 1]
-    if str(target_phase.get("status") or "pending") == "closed":
+    reopen_flag = _is_truthy_flag(entry.get("mission_reopen_phase"))
+    raw_reopen_reason = entry.get("mission_reopen_reason")
+    raw_reopen_sha = entry.get("mission_reopen_evidence_sha256")
+    reopen_meta: tuple[str, str | None] | None = None
+    if reopen_flag or raw_reopen_reason is not None or raw_reopen_sha is not None:
+        try:
+            if not reopen_flag:
+                raise MissionError(
+                    "invalid_arguments",
+                    "reopen_reason and reopen_evidence_sha256 require reopen_phase=True.",
+                )
+            reopen_meta = _validate_and_apply_phase_reopen(
+                mission,
+                target_phase,
+                cid,
+                raw_reopen_reason,
+                raw_reopen_sha,
+                ts,
+            )
+        except MissionError as exc:
+            if raise_on_error:
+                raise
+            entry["mission_state"] = "rejected"
+            entry["anchor_error"] = exc.code
+            return False
+    elif str(target_phase.get("status") or "pending") == "closed":
+        if raise_on_error:
+            raise MissionError(
+                "mission_phase_closed",
+                f"Phase {phase_idx} of mission {mission['mission_id']} is already closed.",
+            )
         entry["mission_state"] = "rejected"
         entry["anchor_error"] = "mission_phase_closed"
         return False
@@ -607,7 +723,7 @@ def _bind_correlation_into_mission(
 
     next_round = int(mission.get("rounds_used") or 0) + 1
     mission["rounds_used"] = next_round
-    bound_map[cid] = {
+    bound_entry: dict[str, Any] = {
         "phase_index": phase_idx,
         "round": next_round,
         "bound_at": ts,
@@ -621,6 +737,12 @@ def _bind_correlation_into_mission(
         ),
         "workflow_round": int(entry.get("workflow_round") or 1),
     }
+    if reopen_meta is not None:
+        bound_entry["reopen_phase"] = True
+        bound_entry["reopen_reason"] = reopen_meta[0]
+        if reopen_meta[1] is not None:
+            bound_entry["reopen_evidence_sha256"] = reopen_meta[1]
+    bound_map[cid] = bound_entry
     mission["bound_correlations"] = bound_map
     if next_round > int(mission.get("max_mission_rounds") or DEFAULT_ROUNDS_PER_PHASE):
         mission["status"] = "budget_exhausted"
@@ -671,8 +793,27 @@ def reconcile(
         candidates = [
             cid for cid in ordered_mission_cids if corrs[cid].get("mission_state") not in {"bound", "rejected"}
         ]
-        if not candidates:
+        remaining_candidates: list[str] = []
+        for cid in candidates:
+            if _has_reopen_correlation_fields(corrs[cid]):
+                err_code = (
+                    "mission_not_found"
+                    if _is_truthy_flag(corrs[cid].get("mission_reopen_phase"))
+                    else "invalid_arguments"
+                )
+                corrs[cid]["mission_state"] = "rejected"
+                corrs[cid]["anchor_error"] = err_code
+                corr_mutated = True
+            else:
+                remaining_candidates.append(cid)
+        if not remaining_candidates:
+            if corr_mutated and corr_doc is not None:
+                updated_corr_doc = dict(corr_doc)
+                updated_corr_doc["updated_at"] = ts
+                updated_corr_doc["correlations"] = corrs
+                _write_json_atomic(corr_path, updated_corr_doc)
             return None
+        candidates = remaining_candidates
         if principal is None:
             for cid in candidates:
                 if (
@@ -705,6 +846,11 @@ def reconcile(
                 mission["status_reason"] = None
                 mission["principal_gate_db_id"] = int(principal.db_id)
                 mutated = True
+        elif mission is not None and mission.get("status") == "active" and principal is not None:
+            prev_gate = int(mission.get("principal_gate_db_id") or mission.get("origin_message_db_id") or 0)
+            if int(principal.db_id) > prev_gate:
+                mission["principal_gate_db_id"] = int(principal.db_id)
+                mutated = True
 
         bound_now = set((mission or {}).get("bound_correlations", {}).keys())
         unbound_cids = [
@@ -722,6 +868,25 @@ def reconcile(
                 and corrs[cid].get("mission_id")
             )
         ]
+
+        if mission is None or mission.get("status") != "active":
+            kept_unbound: list[str] = []
+            for cid in unbound_cids:
+                if _has_reopen_correlation_fields(corrs[cid]):
+                    if not _is_truthy_flag(corrs[cid].get("mission_reopen_phase")):
+                        err_code = "invalid_arguments"
+                    elif mission is None:
+                        err_code = "mission_not_found"
+                    elif mission.get("status") == "budget_exhausted":
+                        err_code = "mission_round_budget_exhausted"
+                    else:
+                        err_code = "mission_closed_awaiting_principal"
+                    corrs[cid]["mission_state"] = "rejected"
+                    corrs[cid]["anchor_error"] = err_code
+                    corr_mutated = True
+                else:
+                    kept_unbound.append(cid)
+            unbound_cids = kept_unbound
 
         if mission is not None and mission.get("status") in {"complete", "budget_exhausted", "abandoned"} and unbound_cids:
             gate_id = int(mission.get("principal_gate_db_id") or mission.get("origin_message_db_id") or 0)
@@ -935,7 +1100,7 @@ def _strip_fenced_code_blocks(text: str) -> str:
     fence_char = ""
     fence_len = 0
     for line in text.splitlines(keepends=True):
-        lstripped = line.rstrip("\r\n").lstrip(" \t")
+        lstripped = line.rstrip("\r\n").lstrip(" \t\ufeff")
         in_fence, fence_char, fence_len = _fence_transition(lstripped, fence_char, fence_len)
         if not in_fence:
             out.append(line)
@@ -1110,10 +1275,10 @@ def _check_token_tail(
 
 
 def _parse_outcome_value(val: str, *, allow_bullet: bool) -> str | None:
-    s = val.lstrip(" \t")
+    s = val.lstrip(" \t\ufeff")
     if allow_bullet and len(s) >= 2 and s[0] in "-*" and s[1] in " \t":
-        s = s[2:].lstrip(" \t")
-    s = s.lstrip("`*")
+        s = s[2:].lstrip(" \t\ufeff")
+    s = s.lstrip("`*\ufeff")
     if not s:
         return None
     low = s[:8].lower()
@@ -1132,10 +1297,10 @@ def _parse_verdict_value(
     allow_bullet: bool,
     strict_standalone_tail: bool = False,
 ) -> str | None:
-    s = val.lstrip(" \t")
+    s = val.lstrip(" \t\ufeff")
     if allow_bullet and len(s) >= 2 and s[0] in "-*" and s[1] in " \t":
-        s = s[2:].lstrip(" \t")
-    s = s.lstrip("`*")
+        s = s[2:].lstrip(" \t\ufeff")
+    s = s.lstrip("`*\ufeff")
     if not s:
         return None
     low = s[:18].lower()
@@ -1190,7 +1355,7 @@ def _scan_labeled_field(
 
     for raw_line in body.split("\n"):
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-        lstripped = line.lstrip(" \t")
+        lstripped = line.lstrip(" \t\ufeff")
         if not fence_char:
             if not lstripped:
                 if pending:
@@ -1207,7 +1372,7 @@ def _scan_labeled_field(
             pending = False
             blanks = 0
             continue
-        if _has_indented_code_prefix(line):
+        if _has_indented_code_prefix(line.replace("\ufeff", "")):
             pending = False
             blanks = 0
             continue
@@ -1270,23 +1435,25 @@ def _evaluate_phase_closure(
     verdict: str | None = None,
     *,
     approved_scope_tier: str | None = None,
-) -> tuple[bool, bool]:
-    """Return `(phase_closes, escalates_scope_drift)` per Decision 9 + Commander H13."""
+) -> tuple[bool, str | None]:
+    """Return `(phase_closes, escalation_reason)` per Decision 9, Commander H13, and D3 BLOCKED escalation."""
     del phase_label
     if verdict == "REJECTED: SCOPE_DRIFT":
-        return False, True
+        return False, "rejected_scope_drift"
+    if outcome == "BLOCKED":
+        return False, "phase_blocked"
     if outcome != "COMPLETE":
-        return False, False
+        return False, None
     if verdict == "CHANGES_REQUESTED":
-        return False, False
+        return False, None
     if verdict == "REJECTED":
         # H13: advisory OPERATIONAL_TASK closes on COMPLETE + content REJECTED (without SCOPE_DRIFT)
         # so multi-phase PR reviews advance to Phase 2; BUGFIX_TRACK_B and ARCHITECTURE_OPENSPEC_TRACK_A
         # stay pending for bounded remediation like CHANGES_REQUESTED.
         if approved_scope_tier == "OPERATIONAL_TASK":
-            return True, False
-        return False, False
-    return True, False
+            return True, None
+        return False, None
+    return True, None
 
 
 def render_status_line(
@@ -1321,7 +1488,7 @@ def _apply_reply_transition_in_memory(
     verdict: str | None,
 ) -> tuple[bool, str]:
     """Apply reply phase/status transition onto `mission` copy; returns `(phase_closed, next_status)`."""
-    phase_closes, is_scope_drift = _evaluate_phase_closure(
+    phase_closes, escalation_reason = _evaluate_phase_closure(
         outcome=outcome,
         verdict=verdict,
         approved_scope_tier=mission.get("approved_scope_tier"),
@@ -1334,9 +1501,9 @@ def _apply_reply_transition_in_memory(
         target_phase["status"] = "closed"
         target_phase["closed_by_correlation_id"] = correlation_id
 
-    if is_scope_drift:
+    if escalation_reason is not None:
         mission["status"] = "awaiting_principal"
-        mission["status_reason"] = "rejected_scope_drift"
+        mission["status_reason"] = escalation_reason
     else:
         all_closed = all(str(p.get("status")) == "closed" for p in phases)
         if all_closed:
@@ -1360,6 +1527,9 @@ def bind_request(
     phase_label: str | None = None,
     phase_objective: str | None = None,
     workflow_round: int = 1,
+    reopen_phase: bool = False,
+    reopen_reason: str | None = None,
+    reopen_evidence_sha256: str | None = None,
     hermes_home: Path | str | None = None,
     now: float | None = None,
 ) -> MissionView:
@@ -1397,32 +1567,39 @@ def bind_request(
         if not isinstance(phase_index, int) or isinstance(phase_index, bool) or not (1 <= phase_index <= phases_total):
             raise MissionError("invalid_mission_phase", f"phase_index {phase_index} outside [1, {phases_total}]")
 
+        reopen_flag = _is_truthy_flag(reopen_phase)
+        has_reopen_args = reopen_flag or reopen_reason is not None or reopen_evidence_sha256 is not None
         phases = mission["phases"]
         target_phase = phases[phase_index - 1]
-        if str(target_phase.get("status") or "pending") == "closed":
-            projected_view = _mission_to_view(mission, int(doc.get("revision") or 0))
-            nxt = projected_view.next_pending()
-            nxt_hint = f" Next pending phase: {nxt[0]} ({nxt[1]})." if nxt else ""
-            raise MissionError(
-                "mission_phase_closed",
-                f"Phase {phase_index} of mission {mission['mission_id']} is already closed.{nxt_hint}",
-            )
+        if not has_reopen_args:
+            if str(target_phase.get("status") or "pending") == "closed":
+                projected_view = _mission_to_view(mission, int(doc.get("revision") or 0))
+                nxt = projected_view.next_pending()
+                nxt_hint = f" Next pending phase: {nxt[0]} ({nxt[1]})." if nxt else ""
+                raise MissionError(
+                    "mission_phase_closed",
+                    f"Phase {phase_index} of mission {mission['mission_id']} is already closed.{nxt_hint}",
+                )
 
-        rounds_used = int(mission.get("rounds_used") or 0)
-        max_rounds = int(mission.get("max_mission_rounds") or DEFAULT_ROUNDS_PER_PHASE)
-        if rounds_used >= max_rounds:
-            raise MissionError(
-                "mission_round_budget_exhausted",
-                f"Mission {mission['mission_id']} round budget exhausted ({rounds_used}/{max_rounds}).",
-            )
+            rounds_used = int(mission.get("rounds_used") or 0)
+            max_rounds = int(mission.get("max_mission_rounds") or DEFAULT_ROUNDS_PER_PHASE)
+            if rounds_used >= max_rounds:
+                raise MissionError(
+                    "mission_round_budget_exhausted",
+                    f"Mission {mission['mission_id']} round budget exhausted ({rounds_used}/{max_rounds}).",
+                )
 
-        entry = {
+        entry: dict[str, Any] = {
             "mission_phase_index": phase_index,
             "mission_phase_label": phase_label,
             "mission_phase_objective": phase_objective,
             "workflow_round": workflow_round,
         }
-        _bind_correlation_into_mission(mission, clean_cid, entry, ts=ts)
+        if has_reopen_args:
+            entry["mission_reopen_phase"] = reopen_flag
+            entry["mission_reopen_reason"] = reopen_reason
+            entry["mission_reopen_evidence_sha256"] = reopen_evidence_sha256
+        _bind_correlation_into_mission(mission, clean_cid, entry, ts=ts, raise_on_error=True)
         doc["mission"] = mission
         return doc, mission
 
@@ -1558,6 +1735,7 @@ def confirm_reply(
     correlation_id: str,
     *,
     idempotency_key: str,
+    latest_principal_db_id: int | None = None,
     hermes_home: Path | str | None = None,
     now: float | None = None,
 ) -> MissionView | None:
@@ -1591,6 +1769,11 @@ def confirm_reply(
         rec["confirmed_at"] = ts
         reply_records[record_key] = rec
         mission["reply_records"] = reply_records
+
+        if latest_principal_db_id is not None:
+            prev_gate = int(mission.get("principal_gate_db_id") or mission.get("origin_message_db_id") or 0)
+            if int(latest_principal_db_id) > prev_gate:
+                mission["principal_gate_db_id"] = int(latest_principal_db_id)
 
         _apply_reply_transition_in_memory(
             mission,
@@ -1695,7 +1878,12 @@ def render_mission_reply_directive(
     nxt_pending = snapshot.next_pending()
     if snapshot.should_escalate() or same_phase_wt_ceiling:
         if snapshot.status == "awaiting_principal":
-            esc_reason = "REJECTED: SCOPE_DRIFT requires Human Principal direction"
+            if snapshot.verdict == "REJECTED: SCOPE_DRIFT":
+                esc_reason = "REJECTED: SCOPE_DRIFT requires Human Principal direction"
+            elif snapshot.outcome == "BLOCKED":
+                esc_reason = "phase outcome BLOCKED requires Human Principal direction"
+            else:
+                esc_reason = "mission escalation requires Human Principal direction"
         elif same_phase_wt_ceiling and not snapshot.should_escalate():
             esc_reason = f"per-correlation round ceiling reached ({workflow_round}/{max_rounds})"
         else:

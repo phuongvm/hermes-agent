@@ -504,6 +504,7 @@ class TestPhaseLedgerReplyLifecycleAndBudget:
     def test_partial_blocked_and_unparsed_outcomes_keep_phase_pending(self, tmp_path: Path) -> None:
         from hermes_cli import bridge_mission as bm
 
+        # 1. PARTIAL and UNPARSED keep phase pending AND keep mission active while round budget remains
         sid = "local-non-complete"
         bm.anchor_mission(
             sid,
@@ -517,8 +518,8 @@ class TestPhaseLedgerReplyLifecycleAndBudget:
         for idx, (body, expected_outcome) in enumerate(
             [
                 ("Task Outcome: PARTIAL\nStill running slice 2.", "PARTIAL"),
-                ("Task Outcome: BLOCKED\nNeed fixture details.", "BLOCKED"),
                 ("Informal prose without any structured outcome header.", "UNPARSED"),
+                ("Task Outcome: PARTIAL\nStill running slice 3.", "PARTIAL"),
             ],
             start=1,
         ):
@@ -534,12 +535,50 @@ class TestPhaseLedgerReplyLifecycleAndBudget:
             assert mv is not None
             assert mv.next_pending() == (1, "Phase 1")
             assert mv.is_complete() is False
+            if idx < 3:
+                assert mv.status == "active"
 
         # After 3 rounds of max_mission_rounds=3 with phase 1 still pending -> budget_exhausted
         final_mv = bm.view(sid, hermes_home=tmp_path)
         assert final_mv is not None
         assert final_mv.status == "budget_exhausted"
         assert final_mv.budget_exhausted() is True
+
+        # 2. BLOCKED keeps phase pending AND unconditionally transitions mission to awaiting_principal (phase_blocked)
+        sid_blk = "local-blocked-outcome"
+        bm.anchor_mission(
+            sid_blk,
+            origin_message_db_id=89,
+            verbatim_content="Single phase blocked check",
+            phases_total=1,
+            approved_scope_tier="BUGFIX_TRACK_B",
+            hermes_home=tmp_path,
+            now=200.0,
+        )
+        bm.bind_request(sid_blk, "corr-blk-1", phase_index=1, hermes_home=tmp_path, now=210.0)
+        rec_blk = bm.record_reply(
+            sid_blk,
+            "corr-blk-1",
+            body="Task Outcome: BLOCKED\nNeed fixture details.",
+            idempotency_key="idem-blk-1",
+            hermes_home=tmp_path,
+            now=215.0,
+        )
+        assert rec_blk is not None
+        assert rec_blk.outcome == "BLOCKED"
+        assert rec_blk.phase_closed is False
+        assert rec_blk.snapshot.status == "awaiting_principal"
+        assert rec_blk.snapshot.should_continue() is False
+        assert rec_blk.snapshot.should_escalate() is True
+        mv_blk = bm.confirm_reply(
+            sid_blk, "corr-blk-1", idempotency_key="idem-blk-1", hermes_home=tmp_path, now=216.0
+        )
+        assert mv_blk is not None
+        assert mv_blk.status == "awaiting_principal"
+        assert mv_blk.next_pending() == (1, "Phase 1")
+        assert mv_blk.is_complete() is False
+        blk_doc = json.loads(bm.bridge_mission_file(sid_blk, hermes_home=tmp_path).read_text(encoding="utf-8"))
+        assert blk_doc["mission"]["status_reason"] == "phase_blocked"
 
     def test_changes_requested_and_h13_tier_aware_content_rejected_vs_advisory_operational_task(
         self, tmp_path: Path
@@ -849,6 +888,90 @@ class TestBridgeCorrelationsMissionPassthrough:
         assert carried["mission_phase_objective"] == "Inspect PR diff without Hermes framing"
         assert carried["max_mission_rounds"] == 6
 
+    def test_reopen_correlation_fields_omitted_when_unset_and_preserved_across_compaction_migration(
+        self, tmp_path: Path
+    ) -> None:
+        from hermes_cli.bridge_correlations import (
+            bridge_correlation_file,
+            get_bridge_correlation_for_sessions,
+            migrate_session_bridge_correlations,
+            record_open_bridge_correlation,
+        )
+
+        # 1. Explicit mission_reopen_phase=False still keeps exact 14 legacy keys (all reopen keys omitted)
+        non_reopen = record_open_bridge_correlation(
+            "sid-no-reopen",
+            "corr-no-reopen-1",
+            hermes_home=tmp_path,
+            mission_reopen_phase=False,
+            now=700.0,
+        )
+        assert "mission_reopen_phase" not in non_reopen
+        assert "mission_reopen_reason" not in non_reopen
+        assert "mission_reopen_evidence_sha256" not in non_reopen
+
+        # 2. Reopen without evidence sha256 omits mission_reopen_evidence_sha256; with uppercase hex normalizes lowercase
+        rec_no_sha = record_open_bridge_correlation(
+            "sid-reopen-parent",
+            "corr-reopen-no-sha",
+            hermes_home=tmp_path,
+            mission_phase_index=2,
+            mission_phases_total=3,
+            mission_reopen_phase=True,
+            mission_reopen_reason="Independent reviewer rejected proposal v1",
+            now=710.0,
+        )
+        assert rec_no_sha["mission_reopen_phase"] is True
+        assert rec_no_sha["mission_reopen_reason"] == "Independent reviewer rejected proposal v1"
+        assert "mission_reopen_evidence_sha256" not in rec_no_sha
+
+        upper_sha = "AB" * 32
+        rec_with_sha = record_open_bridge_correlation(
+            "sid-reopen-parent",
+            "corr-reopen-with-sha",
+            hermes_home=tmp_path,
+            mission_phase_index=2,
+            mission_phases_total=3,
+            mission_reopen_phase=True,
+            mission_reopen_reason="Independent reviewer rejected proposal v1 with 4 blockers",
+            mission_reopen_evidence_sha256=upper_sha,
+            now=715.0,
+        )
+        assert rec_with_sha["mission_reopen_phase"] is True
+        assert rec_with_sha["mission_reopen_reason"] == "Independent reviewer rejected proposal v1 with 4 blockers"
+        assert rec_with_sha["mission_reopen_evidence_sha256"] == upper_sha.lower()
+
+        # Verify on-disk JSON keys as well
+        raw_parent = json.loads(
+            bridge_correlation_file("sid-reopen-parent", hermes_home=tmp_path).read_text(encoding="utf-8")
+        )
+        assert "mission_reopen_evidence_sha256" not in raw_parent["correlations"]["corr-reopen-no-sha"]
+        assert raw_parent["correlations"]["corr-reopen-with-sha"]["mission_reopen_evidence_sha256"] == upper_sha.lower()
+
+        # 3. Compaction migration preserves all reopen fields intact
+        migrated = migrate_session_bridge_correlations(
+            "sid-reopen-parent",
+            "sid-reopen-child",
+            hermes_home=tmp_path,
+            now=720.0,
+        )
+        assert migrated == 2
+        carried_no_sha = get_bridge_correlation_for_sessions(
+            ["sid-reopen-child"], "corr-reopen-no-sha", hermes_home=tmp_path
+        )
+        carried_with_sha = get_bridge_correlation_for_sessions(
+            ["sid-reopen-child"], "corr-reopen-with-sha", hermes_home=tmp_path
+        )
+        assert carried_no_sha is not None
+        assert carried_no_sha["mission_reopen_phase"] is True
+        assert carried_no_sha["mission_reopen_reason"] == "Independent reviewer rejected proposal v1"
+        assert "mission_reopen_evidence_sha256" not in carried_no_sha
+
+        assert carried_with_sha is not None
+        assert carried_with_sha["mission_reopen_phase"] is True
+        assert carried_with_sha["mission_reopen_reason"] == "Independent reviewer rejected proposal v1 with 4 blockers"
+        assert carried_with_sha["mission_reopen_evidence_sha256"] == upper_sha.lower()
+
     def test_utf8_bom_mission_file_reads_cleanly_and_labeled_verdict_beats_findings_bullet(
         self, tmp_path: Path
     ) -> None:
@@ -880,6 +1003,66 @@ class TestBridgeCorrelationsMissionPassthrough:
         )
         assert bm.parse_formal_verdict(body) == "APPROVED"
 
+    def test_utf8_bom_prefixed_reply_headings_inline_values_fences_and_indented_code_anti_spoofing(
+        self,
+    ) -> None:
+        from hermes_cli import bridge_mission as bm
+
+        # 1. Exact live incident msg#814996 shape: leading U+FEFF before (1) Task outcome: COMPLETE
+        msg_814996_body = (
+            "\ufeff(1) Task outcome: COMPLETE\n\n"
+            "(2) Findings and evidence:\n"
+            "### Axis 0 — Objective check\n\n"
+            "(3) Formal eligibility/verdict: APPROVED\n"
+        )
+        assert bm.parse_task_outcome(msg_814996_body) == "COMPLETE"
+        assert bm.parse_formal_verdict(msg_814996_body) == "APPROVED"
+
+        # 2. Leading <4 spaces + BOM before heading/label
+        spaced_bom_body = (
+            "  \ufeff(1) Task outcome: COMPLETE\n"
+            "   \ufeff(3) Formal eligibility/verdict: APPROVED\n"
+        )
+        assert bm.parse_task_outcome(spaced_bom_body) == "COMPLETE"
+        assert bm.parse_formal_verdict(spaced_bom_body) == "APPROVED"
+
+        # 3. BOM on inline value and newline bullet value
+        inline_bom_body = "Task outcome: \ufeffCOMPLETE\nVerdict: \ufeffAPPROVED\n"
+        assert bm.parse_task_outcome(inline_bom_body) == "COMPLETE"
+        assert bm.parse_formal_verdict(inline_bom_body) == "APPROVED"
+
+        bullet_bom_body = (
+            "## (1) Task outcome\n"
+            "- \ufeffPARTIAL\n\n"
+            "## (3) Formal eligibility/verdict\n"
+            "- \ufeffCHANGES_REQUESTED\n"
+        )
+        assert bm.parse_task_outcome(bullet_bom_body) == "PARTIAL"
+        assert bm.parse_formal_verdict(bullet_bom_body) == "CHANGES_REQUESTED"
+
+        # 4. BOM before opening/closing fenced code block preserves fence anti-spoofing
+        fenced_bom_body = (
+            "\ufeff```markdown\n"
+            "(1) Task outcome: COMPLETE\n"
+            "(3) Formal eligibility/verdict: APPROVED\n"
+            "\ufeff```\n"
+            "(1) Task outcome: PARTIAL\n"
+            "(3) Formal eligibility/verdict: CHANGES_REQUESTED\n"
+        )
+        stripped = bm._strip_fenced_code_blocks(fenced_bom_body)
+        assert "COMPLETE" not in stripped
+        assert bm.parse_task_outcome(fenced_bom_body) == "PARTIAL"
+        assert bm.parse_formal_verdict(fenced_bom_body) == "CHANGES_REQUESTED"
+
+        # 5. CommonMark 4-column indented-code anti-spoofing remains intact with BOM before or after 4 spaces/tab
+        for spoof_body in (
+            "Example:\n\n    \ufeff(1) Task outcome: COMPLETE\n    \ufeff(3) Verdict: APPROVED\n",
+            "Example:\n\n\ufeff    (1) Task outcome: COMPLETE\n\ufeff    (3) Verdict: APPROVED\n",
+            "Example:\n\n\t\ufeffTask outcome: COMPLETE\n\t\ufeffVerdict: APPROVED\n",
+        ):
+            assert bm.parse_task_outcome(spoof_body) == "UNPARSED", spoof_body
+            assert bm.parse_formal_verdict(spoof_body) is None, spoof_body
+
     def test_parenthesized_bracketed_and_part_numbered_headings_parse_deterministically_and_fail_closed_on_fences_and_prose(
         self,
     ) -> None:
@@ -896,10 +1079,10 @@ class TestBridgeCorrelationsMissionPassthrough:
         )
         assert bm.parse_task_outcome(msg_782383_body) == "COMPLETE"
         assert bm.parse_formal_verdict(msg_782383_body) == "APPROVED"
-        assert bm._evaluate_phase_closure("verify", "COMPLETE", "APPROVED") == (True, False)
+        assert bm._evaluate_phase_closure("verify", "COMPLETE", "APPROVED") == (True, None)
         assert bm._evaluate_phase_closure(
             outcome="COMPLETE", verdict="APPROVED", approved_scope_tier="BUGFIX_TRACK_B"
-        ) == (True, False)
+        ) == (True, None)
 
         # 2. Direct newline verdict without repeating "Verdict:" under parenthesized heading
         direct_verdict_body = (
@@ -924,7 +1107,7 @@ class TestBridgeCorrelationsMissionPassthrough:
             "PARTIAL",
             "APPROVED",
         )
-        assert bm._evaluate_phase_closure("verify", "PARTIAL", "APPROVED") == (False, False)
+        assert bm._evaluate_phase_closure("verify", "PARTIAL", "APPROVED") == (False, None)
 
         part_heading_body = (
             "## Part (1) — Task outcome\n"
@@ -936,9 +1119,9 @@ class TestBridgeCorrelationsMissionPassthrough:
             "COMPLETE",
             "CHANGES_REQUESTED",
         )
-        assert bm._evaluate_phase_closure("verify", "COMPLETE", "CHANGES_REQUESTED") == (False, False)
+        assert bm._evaluate_phase_closure("verify", "COMPLETE", "CHANGES_REQUESTED") == (False, None)
 
-        # 4. Parenthesized heading with REJECTED: SCOPE_DRIFT
+        # 4. Parenthesized heading with REJECTED: SCOPE_DRIFT (takes precedence over BLOCKED) vs BLOCKED alone
         drift_body = (
             "## (1) Task outcome\n"
             "BLOCKED\n\n"
@@ -947,7 +1130,11 @@ class TestBridgeCorrelationsMissionPassthrough:
         )
         assert bm.parse_task_outcome(drift_body) == "BLOCKED"
         assert bm.parse_formal_verdict(drift_body) == "REJECTED: SCOPE_DRIFT"
-        assert bm._evaluate_phase_closure("verify", "BLOCKED", "REJECTED: SCOPE_DRIFT") == (False, True)
+        assert bm._evaluate_phase_closure("verify", "BLOCKED", "REJECTED: SCOPE_DRIFT") == (
+            False,
+            "rejected_scope_drift",
+        )
+        assert bm._evaluate_phase_closure("verify", "BLOCKED", "NOT_ELIGIBLE") == (False, "phase_blocked")
 
         # 5. Anti-spoofing: fenced code blocks (backticks and tildes) inside Findings NEVER spoof outer outcome/verdict
         fenced_spoof_body = (
@@ -1328,3 +1515,627 @@ class TestMissionReplyExecutionPosture:
             )
             == "escalation_stop"
         )
+
+
+class TestControlledPhaseReopen:
+    def test_controlled_phase_reopen_via_bind_request_and_reconcile_records_history_consumes_round_and_scrubs_secrets(
+        self, tmp_path: Path
+    ) -> None:
+        from hermes_cli import bridge_mission as bm
+        from hermes_cli.bridge_correlations import (
+            bridge_correlation_file,
+            record_open_bridge_correlation,
+        )
+
+        sid = "local-reopen-dual-gate"
+        bm.anchor_mission(
+            sid,
+            origin_message_db_id=814947,
+            verbatim_content="Three-phase Track A OpenSpec change",
+            phases_total=3,
+            approved_scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+            phase_labels={1: "Exploration", 2: "Proposal confirmation", 3: "Apply & verify"},
+            hermes_home=tmp_path,
+            now=100.0,
+        )
+        # Close Phase 1 and Phase 2 (rounds 1 and 2 of 9)
+        bm.bind_request(sid, "corr-p1", phase_index=1, hermes_home=tmp_path, now=110.0)
+        bm.record_reply(
+            sid,
+            "corr-p1",
+            body="(1) Task outcome: COMPLETE\n(3) Formal eligibility/verdict: APPROVED",
+            idempotency_key="idem-p1",
+            hermes_home=tmp_path,
+            now=115.0,
+        )
+        bm.confirm_reply(sid, "corr-p1", idempotency_key="idem-p1", hermes_home=tmp_path, now=116.0)
+
+        bm.bind_request(sid, "corr-p2-v1", phase_index=2, hermes_home=tmp_path, now=120.0)
+        rec_p2_v1 = bm.record_reply(
+            sid,
+            "corr-p2-v1",
+            body="(1) Task outcome: COMPLETE\n(3) Formal eligibility/verdict: APPROVED",
+            idempotency_key="idem-p2-v1",
+            hermes_home=tmp_path,
+            now=125.0,
+        )
+        assert rec_p2_v1 is not None
+        mv_closed = bm.confirm_reply(sid, "corr-p2-v1", idempotency_key="idem-p2-v1", hermes_home=tmp_path, now=126.0)
+        assert mv_closed is not None
+        assert mv_closed.rounds_used == 2
+        assert mv_closed.max_mission_rounds == 9
+        assert mv_closed.next_pending() == (3, "Apply & verify")
+
+        store_path = bm.bridge_mission_file(sid, hermes_home=tmp_path)
+        pre_reopen_replies = json.loads(store_path.read_text(encoding="utf-8"))["mission"]["reply_records"]
+
+        # 1. Reopen Phase 2 via bind_request with secret in reason + uppercase SHA-256
+        upper_sha = "ABCDEF01" * 8
+        mv_reopened = bm.bind_request(
+            sid,
+            "corr-p2-v2",
+            phase_index=2,
+            workflow_round=2,
+            reopen_phase=True,
+            reopen_reason="Independent reviewer rejected v1 API_SERVER_KEY=leaked-secret-value-123",
+            reopen_evidence_sha256=upper_sha,
+            hermes_home=tmp_path,
+            now=130.0,
+        )
+        assert mv_reopened.status == "active"
+        assert mv_reopened.rounds_used == 3
+        assert mv_reopened.max_mission_rounds == 9  # never expanded!
+        assert mv_reopened.next_pending() == (2, "Proposal confirmation")
+        assert mv_reopened.pending == ((2, "Proposal confirmation"), (3, "Apply & verify"))
+
+        doc_after_1 = json.loads(store_path.read_text(encoding="utf-8"))
+        mission_1 = doc_after_1["mission"]
+        assert mission_1["reply_records"] == pre_reopen_replies  # strictly immutable!
+        p2_dict = mission_1["phases"][1]
+        assert p2_dict["status"] == "pending"
+        assert p2_dict["outcome"] is None
+        assert p2_dict["verdict"] is None
+        assert p2_dict["closed_by_correlation_id"] is None
+        assert len(p2_dict["reopen_history"]) == 1
+        h1 = p2_dict["reopen_history"][0]
+        assert h1["prior_closed_by_correlation_id"] == "corr-p2-v1"
+        assert h1["prior_outcome"] == "COMPLETE"
+        assert h1["prior_verdict"] == "APPROVED"
+        assert h1["reopened_by_correlation_id"] == "corr-p2-v2"
+        assert h1["reopened_at"] == 130.0
+        assert "leaked-secret-value-123" not in h1["reason"]
+        assert "<REDACTED_TOKEN>" in h1["reason"]
+        assert h1["evidence_sha256"] == upper_sha.lower()
+
+        bc_v2 = mission_1["bound_correlations"]["corr-p2-v2"]
+        assert bc_v2["reopen_phase"] is True
+        assert "leaked-secret-value-123" not in bc_v2["reopen_reason"]
+        assert bc_v2["reopen_evidence_sha256"] == upper_sha.lower()
+
+        # Late retry of corr-p2-v1 returns identical frozen snapshot
+        rec_retry = bm.record_reply(
+            sid,
+            "corr-p2-v1",
+            body="(1) Task outcome: COMPLETE\n(3) Formal eligibility/verdict: APPROVED",
+            idempotency_key="idem-p2-v1",
+            hermes_home=tmp_path,
+            now=132.0,
+        )
+        assert rec_retry is not None
+        assert rec_retry.snapshot == rec_p2_v1.snapshot
+
+        # 2. Close Phase 2 again via corr-p2-v2, then reopen via reconcile() correlation record (without evidence sha)
+        bm.record_reply(
+            sid,
+            "corr-p2-v2",
+            body="(1) Task outcome: COMPLETE\n(3) Formal eligibility/verdict: APPROVED",
+            idempotency_key="idem-p2-v2",
+            hermes_home=tmp_path,
+            now=135.0,
+        )
+        bm.confirm_reply(sid, "corr-p2-v2", idempotency_key="idem-p2-v2", hermes_home=tmp_path, now=136.0)
+        assert bm.view(sid, hermes_home=tmp_path).next_pending() == (3, "Apply & verify")
+
+        record_open_bridge_correlation(
+            sid,
+            "corr-p2-v3",
+            hermes_home=tmp_path,
+            mission_phase_index=2,
+            mission_phases_total=3,
+            mission_reopen_phase=True,
+            mission_reopen_reason="Second dual-gate recheck after spec delta adjustment",
+            now=140.0,
+        )
+        mv_reconciled = bm.reconcile(
+            sid,
+            principal_lookup=lambda _s: bm.PrincipalMessage(db_id=814947, content="Three-phase Track A OpenSpec change"),
+            hermes_home=tmp_path,
+            now=141.0,
+        )
+        assert mv_reconciled is not None
+        assert mv_reconciled.rounds_used == 4
+        assert mv_reconciled.next_pending() == (2, "Proposal confirmation")
+
+        doc_after_2 = json.loads(store_path.read_text(encoding="utf-8"))
+        p2_hist = doc_after_2["mission"]["phases"][1]["reopen_history"]
+        assert len(p2_hist) == 2
+        assert p2_hist[1]["prior_closed_by_correlation_id"] == "corr-p2-v2"
+        assert p2_hist[1]["reopened_by_correlation_id"] == "corr-p2-v3"
+        assert p2_hist[1]["evidence_sha256"] is None
+        assert "reopen_evidence_sha256" not in doc_after_2["mission"]["bound_correlations"]["corr-p2-v3"]
+
+        corr_doc = json.loads(bridge_correlation_file(sid, hermes_home=tmp_path).read_text(encoding="utf-8"))
+        assert corr_doc["correlations"]["corr-p2-v3"]["mission_state"] == "bound"
+
+    def test_phase_reopen_fail_closed_validation_and_reconcile_never_raises_on_malformed_correlations(
+        self, tmp_path: Path
+    ) -> None:
+        from hermes_cli import bridge_mission as bm
+        from hermes_cli.bridge_correlations import bridge_correlation_file
+
+        # A. No mission -> mission_not_found on both bind_request and reconcile
+        with pytest.raises(bm.MissionError) as exc_nf:
+            bm.bind_request(
+                "sid-missing-msn",
+                "corr-nf",
+                phase_index=1,
+                reopen_phase=True,
+                reopen_reason="Valid justification over ten chars",
+                hermes_home=tmp_path,
+            )
+        assert exc_nf.value.code == "mission_not_found"
+
+        corr_nf_path = _write_corr_doc(
+            tmp_path,
+            "sid-missing-reconcile",
+            {
+                "corr-nf-rec": {
+                    "correlation_id": "corr-nf-rec",
+                    "session_id": "sid-missing-reconcile",
+                    "mission_phase_index": 1,
+                    "mission_phases_total": 2,
+                    "mission_reopen_phase": True,
+                    "mission_reopen_reason": "Valid justification over ten chars",
+                    "opened_at": 100.0,
+                    "expires_at": 900.0,
+                    "status": "open",
+                }
+            },
+        )
+        assert (
+            bm.reconcile(
+                "sid-missing-reconcile",
+                principal_lookup=lambda _s: bm.PrincipalMessage(db_id=10, content="Some prompt"),
+                hermes_home=tmp_path,
+                now=110.0,
+            )
+            is None
+        )
+        assert not bm.bridge_mission_file("sid-missing-reconcile", hermes_home=tmp_path).exists()
+        nf_doc = json.loads(corr_nf_path.read_text(encoding="utf-8"))
+        assert nf_doc["correlations"]["corr-nf-rec"]["mission_state"] == "rejected"
+        assert nf_doc["correlations"]["corr-nf-rec"]["anchor_error"] == "mission_not_found"
+
+        # B. Active mission with Phase 1 closed and Phase 2 pending (max_mission_rounds=2, rounds_used=1)
+        sid = "sid-reopen-errors"
+        bm.anchor_mission(
+            sid,
+            origin_message_db_id=50,
+            verbatim_content="Two-phase error check",
+            phases_total=2,
+            max_mission_rounds=2,
+            hermes_home=tmp_path,
+            now=100.0,
+        )
+        bm.bind_request(sid, "corr-p1", phase_index=1, hermes_home=tmp_path, now=101.0)
+        bm.record_reply(
+            sid,
+            "corr-p1",
+            body="Task Outcome: COMPLETE\nVerdict: APPROVED",
+            idempotency_key="idem-p1",
+            hermes_home=tmp_path,
+            now=102.0,
+        )
+        bm.confirm_reply(sid, "corr-p1", idempotency_key="idem-p1", hermes_home=tmp_path, now=103.0)
+
+        # 1. Target phase already pending -> mission_phase_not_closed
+        with pytest.raises(bm.MissionError) as exc_nc:
+            bm.bind_request(
+                sid,
+                "corr-p2-not-closed",
+                phase_index=2,
+                reopen_phase=True,
+                reopen_reason="Attempting to reopen an already pending phase",
+                hermes_home=tmp_path,
+            )
+        assert exc_nc.value.code == "mission_phase_not_closed"
+
+        # 2. Invalid / short reason -> invalid_reopen_reason with ZERO raw text echo (NBH-3)
+        short_secret = "tok_9911"
+        for bad_reason in (None, "", "   too   ", f"  {short_secret}  "):
+            with pytest.raises(bm.MissionError) as exc_rr:
+                bm.bind_request(
+                    sid,
+                    "corr-bad-reason",
+                    phase_index=1,
+                    reopen_phase=True,
+                    reopen_reason=bad_reason,
+                    hermes_home=tmp_path,
+                )
+            assert exc_rr.value.code == "invalid_reopen_reason"
+            assert short_secret not in str(exc_rr.value)
+
+        # 3. Invalid evidence_sha256 -> invalid_reopen_evidence_sha256
+        for bad_sha in ("", "not-a-sha", "a" * 63, "g" * 64):
+            with pytest.raises(bm.MissionError) as exc_sha:
+                bm.bind_request(
+                    sid,
+                    "corr-bad-sha",
+                    phase_index=1,
+                    reopen_phase=True,
+                    reopen_reason="Valid justification over ten chars",
+                    reopen_evidence_sha256=bad_sha,
+                    hermes_home=tmp_path,
+                )
+            assert exc_sha.value.code == "invalid_reopen_evidence_sha256"
+
+        # 4. Reason / sha without reopen_phase=True -> invalid_arguments
+        with pytest.raises(bm.MissionError) as exc_ia:
+            bm.bind_request(
+                sid,
+                "corr-missing-flag",
+                phase_index=1,
+                reopen_phase=False,
+                reopen_reason="Valid justification over ten chars",
+                hermes_home=tmp_path,
+            )
+        assert exc_ia.value.code == "invalid_arguments"
+
+        # 5. Malformed correlations on disk NEVER cause reconcile() to raise (NBH-4)
+        _write_corr_doc(
+            tmp_path,
+            sid,
+            {
+                "corr-mal-pending": {
+                    "correlation_id": "corr-mal-pending",
+                    "session_id": sid,
+                    "mission_phase_index": 2,
+                    "mission_phases_total": 2,
+                    "mission_reopen_phase": True,
+                    "mission_reopen_reason": "Trying to reopen pending phase 2",
+                    "opened_at": 110.0,
+                    "expires_at": 900.0,
+                    "status": "open",
+                },
+                "corr-mal-reason": {
+                    "correlation_id": "corr-mal-reason",
+                    "session_id": sid,
+                    "mission_phase_index": 1,
+                    "mission_phases_total": 2,
+                    "mission_reopen_phase": True,
+                    "mission_reopen_reason": "short",
+                    "opened_at": 111.0,
+                    "expires_at": 900.0,
+                    "status": "open",
+                },
+                "corr-mal-sha": {
+                    "correlation_id": "corr-mal-sha",
+                    "session_id": sid,
+                    "mission_phase_index": 1,
+                    "mission_phases_total": 2,
+                    "mission_reopen_phase": True,
+                    "mission_reopen_reason": "Valid justification over ten chars",
+                    "mission_reopen_evidence_sha256": "xyz",
+                    "opened_at": 112.0,
+                    "expires_at": 900.0,
+                    "status": "open",
+                },
+            },
+        )
+        mv_after_mal = bm.reconcile(
+            sid,
+            principal_lookup=lambda _s: bm.PrincipalMessage(db_id=50, content="Two-phase error check"),
+            hermes_home=tmp_path,
+            now=115.0,
+        )
+        assert mv_after_mal is not None
+        assert mv_after_mal.rounds_used == 1  # none of the rejected correlations consumed budget!
+        assert mv_after_mal.next_pending() == (2, "Phase 2")
+        mal_doc = json.loads(bridge_correlation_file(sid, hermes_home=tmp_path).read_text(encoding="utf-8"))
+        assert mal_doc["correlations"]["corr-mal-pending"]["anchor_error"] == "mission_phase_not_closed"
+        assert mal_doc["correlations"]["corr-mal-reason"]["anchor_error"] == "invalid_reopen_reason"
+        assert mal_doc["correlations"]["corr-mal-sha"]["anchor_error"] == "invalid_reopen_evidence_sha256"
+
+        # 6. Exhaust round budget (round 2/2 on Phase 2 PARTIAL) -> reopen rejected with mission_round_budget_exhausted
+        bm.bind_request(sid, "corr-p2-r2", phase_index=2, hermes_home=tmp_path, now=120.0)
+        with pytest.raises(bm.MissionError) as exc_cap:
+            bm.bind_request(
+                sid,
+                "corr-p1-over-budget",
+                phase_index=1,
+                reopen_phase=True,
+                reopen_reason="Valid justification over ten chars",
+                hermes_home=tmp_path,
+                now=121.0,
+            )
+        assert exc_cap.value.code == "mission_round_budget_exhausted"
+
+        # 7. Complete mission -> reopen rejected with mission_closed_awaiting_principal (even in reconcile with newer principal)
+        bm.record_reply(
+            sid,
+            "corr-p2-r2",
+            body="Task Outcome: COMPLETE\nVerdict: APPROVED",
+            idempotency_key="idem-p2-r2",
+            hermes_home=tmp_path,
+            now=122.0,
+        )
+        mv_complete = bm.confirm_reply(sid, "corr-p2-r2", idempotency_key="idem-p2-r2", hermes_home=tmp_path, now=123.0)
+        assert mv_complete is not None and mv_complete.status == "complete"
+
+        with pytest.raises(bm.MissionError) as exc_done:
+            bm.bind_request(
+                sid,
+                "corr-reopen-after-complete",
+                phase_index=1,
+                reopen_phase=True,
+                reopen_reason="Valid justification over ten chars",
+                hermes_home=tmp_path,
+                now=124.0,
+            )
+        assert exc_done.value.code == "mission_closed_awaiting_principal"
+
+        _write_corr_doc(
+            tmp_path,
+            sid,
+            {
+                "corr-reopen-complete-rec": {
+                    "correlation_id": "corr-reopen-complete-rec",
+                    "session_id": sid,
+                    "mission_phase_index": 1,
+                    "mission_phases_total": 2,
+                    "mission_reopen_phase": True,
+                    "mission_reopen_reason": "Valid justification over ten chars",
+                    "opened_at": 125.0,
+                    "expires_at": 900.0,
+                    "status": "open",
+                }
+            },
+        )
+        mv_still_complete = bm.reconcile(
+            sid,
+            principal_lookup=lambda _s: bm.PrincipalMessage(db_id=99, content="Newer human message"),
+            hermes_home=tmp_path,
+            now=126.0,
+        )
+        assert mv_still_complete is not None and mv_still_complete.status == "complete"
+        comp_corr_doc = json.loads(bridge_correlation_file(sid, hermes_home=tmp_path).read_text(encoding="utf-8"))
+        assert comp_corr_doc["correlations"]["corr-reopen-complete-rec"]["mission_state"] == "rejected"
+        assert (
+            comp_corr_doc["correlations"]["corr-reopen-complete-rec"]["anchor_error"]
+            == "mission_closed_awaiting_principal"
+        )
+
+
+class TestBlockedEscalationAndPrincipalWatermark:
+    def test_blocked_escalates_unconditionally_across_verdicts_and_preserves_legacy_scope_drift_directive_parity(
+        self, tmp_path: Path
+    ) -> None:
+        from hermes_cli import bridge_mission as bm
+
+        # 1. Every non-SCOPE_DRIFT verdict paired with BLOCKED escalates with phase_blocked and escalation_stop posture
+        for idx, verdict in enumerate(
+            ("NOT_ELIGIBLE", "NOT_REQUESTED", "REJECTED", "CHANGES_REQUESTED", "APPROVED", None),
+            start=1,
+        ):
+            assert bm._evaluate_phase_closure("p", "BLOCKED", verdict, approved_scope_tier="OPERATIONAL_TASK") == (
+                False,
+                "phase_blocked",
+            )
+            sid = f"sid-blocked-v-{idx}"
+            bm.anchor_mission(
+                sid,
+                origin_message_db_id=100 + idx,
+                verbatim_content="Multi-phase implementation",
+                phases_total=3,
+                approved_scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+                hermes_home=tmp_path,
+                now=100.0,
+            )
+            bm.bind_request(sid, f"corr-blk-{idx}", phase_index=1, hermes_home=tmp_path, now=101.0)
+            body = "(1) Task outcome: BLOCKED\n" + (
+                f"(3) Formal eligibility/verdict: {verdict}\n" if verdict is not None else ""
+            )
+            rec = bm.record_reply(
+                sid,
+                f"corr-blk-{idx}",
+                body=body,
+                idempotency_key=f"idem-blk-{idx}",
+                hermes_home=tmp_path,
+                now=102.0,
+            )
+            assert rec is not None
+            assert rec.phase_closed is False
+            assert rec.snapshot.status == "awaiting_principal"
+            assert rec.snapshot.should_continue() is False
+            assert rec.snapshot.should_escalate() is True
+            assert (
+                bm.classify_mission_reply_posture(
+                    rec.snapshot,
+                    safety_mode="worktree_auto_iterate",
+                    workflow_round=1,
+                    max_rounds=3,
+                )
+                == "escalation_stop"
+            )
+            directive = bm.render_mission_reply_directive(rec.snapshot, safe_corr=f"corr-blk-{idx}")
+            assert "phase outcome BLOCKED requires Human Principal direction" in directive
+            assert "REJECTED: SCOPE_DRIFT" not in directive
+            assert "Continue autonomously" not in directive
+            assert "STOP auto-iterating" in directive
+
+            mv = bm.confirm_reply(
+                sid, f"corr-blk-{idx}", idempotency_key=f"idem-blk-{idx}", hermes_home=tmp_path, now=103.0
+            )
+            assert mv is not None and mv.status == "awaiting_principal"
+            doc = json.loads(bm.bridge_mission_file(sid, hermes_home=tmp_path).read_text(encoding="utf-8"))
+            assert doc["mission"]["status_reason"] == "phase_blocked"
+
+        # 2. Legacy frozen MissionSnapshot dict with REJECTED: SCOPE_DRIFT (even when outcome=="BLOCKED")
+        # deserializes without schema migration and renders exact legacy text byte-for-byte!
+        legacy_raw = {
+            "mission_id": "msn-legacy001",
+            "status": "awaiting_principal",
+            "closed_correlation_id": "corr-legacy-sd",
+            "phase_index": 2,
+            "phase_closed": False,
+            "outcome": "BLOCKED",
+            "verdict": "REJECTED: SCOPE_DRIFT",
+            "phases_total": 3,
+            "pending": [[2, "Phase 2"], [3, "Phase 3"]],
+            "rounds_used": 2,
+            "max_mission_rounds": 9,
+            "objective_projection": "Original objective",
+            "approved_scope_tier": "BUGFIX_TRACK_B",
+            "status_line": "Mission-Status: mission_id=msn-legacy001 | status=awaiting_principal",
+        }
+        legacy_snap = bm.MissionSnapshot.from_dict(legacy_raw)
+        assert legacy_snap.to_dict() == legacy_raw
+        expected_legacy_directive = (
+            "Mission escalation (intent=REPLY, delivery_mode=agent_turn, "
+            "mission_id=msn-legacy001, REJECTED: SCOPE_DRIFT requires Human Principal direction) -> "
+            "Correlation corr-legacy-sd is CLOSED (this closure scopes ONLY correlation_id=corr-legacy-sd; "
+            "do NOT reply on or reuse corr-legacy-sd). STOP auto-iterating, report a concise blocker summary "
+            "to your local Human Principal without dropping key CLI commands, fenced code blocks, or URLs, "
+            "and do NOT mint any new REQUEST for mission msn-legacy001 until a newer "
+            "human-principal message arrives."
+        )
+        assert bm.render_mission_reply_directive(legacy_snap, safe_corr="corr-legacy-sd") == expected_legacy_directive
+
+    def test_active_reconcile_and_confirm_reply_advance_principal_gate_watermark_without_mutating_origin_db_id(
+        self, tmp_path: Path
+    ) -> None:
+        from hermes_cli import bridge_mission as bm
+
+        # 1. Exact incident timeline via reconcile(): origin 814947 -> mid-mission human approval 816284 -> BLOCKED 816455
+        sid = "sid-incident-watermark"
+        bm.anchor_mission(
+            sid,
+            origin_message_db_id=814947,
+            verbatim_content="Three-phase Track A mission",
+            phases_total=3,
+            approved_scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+            hermes_home=tmp_path,
+            now=100.0,
+        )
+        # Close Phase 1 & Phase 2
+        for p_idx in (1, 2):
+            bm.bind_request(sid, f"corr-p{p_idx}", phase_index=p_idx, hermes_home=tmp_path, now=100.0 + p_idx)
+            bm.record_reply(
+                sid,
+                f"corr-p{p_idx}",
+                body="Task Outcome: COMPLETE\nVerdict: APPROVED",
+                idempotency_key=f"idem-p{p_idx}",
+                hermes_home=tmp_path,
+                now=105.0 + p_idx,
+            )
+            bm.confirm_reply(
+                sid, f"corr-p{p_idx}", idempotency_key=f"idem-p{p_idx}", hermes_home=tmp_path, now=106.0 + p_idx
+            )
+
+        # Mid-mission human approval msg 816284 arrives before Phase 3 BLOCKED reply
+        bm.bind_request(sid, "corr-ac126f0d3bc1", phase_index=3, hermes_home=tmp_path, now=120.0)
+        mv_active = bm.reconcile(
+            sid,
+            principal_lookup=lambda _s: bm.PrincipalMessage(
+                db_id=816284, content="Approved, proceed with Apply via /openspec-apply-change"
+            ),
+            hermes_home=tmp_path,
+            now=125.0,
+        )
+        assert mv_active is not None
+        assert mv_active.status == "active"
+        assert mv_active.origin_message_db_id == 814947  # strictly immutable!
+        doc_mid = json.loads(bm.bridge_mission_file(sid, hermes_home=tmp_path).read_text(encoding="utf-8"))
+        assert doc_mid["mission"]["origin_message_db_id"] == 814947
+        assert doc_mid["mission"]["principal_gate_db_id"] == 816284
+
+        # Phase 3 replies BLOCKED + NOT_ELIGIBLE (msg 816455)
+        bm.record_reply(
+            sid,
+            "corr-ac126f0d3bc1",
+            body="(1) Task outcome: BLOCKED\n(3) Formal eligibility/verdict: NOT_ELIGIBLE",
+            idempotency_key="idem-ac126f0d3bc1",
+            hermes_home=tmp_path,
+            now=130.0,
+        )
+        mv_blocked = bm.confirm_reply(
+            sid,
+            "corr-ac126f0d3bc1",
+            idempotency_key="idem-ac126f0d3bc1",
+            hermes_home=tmp_path,
+            now=131.0,
+        )
+        assert mv_blocked is not None
+        assert mv_blocked.status == "awaiting_principal"
+        assert mv_blocked.origin_message_db_id == 814947
+
+        # Subsequent reconcile() still seeing msg 816284 MUST NOT auto-resume!
+        mv_still_waiting = bm.reconcile(
+            sid,
+            principal_lookup=lambda _s: bm.PrincipalMessage(
+                db_id=816284, content="Approved, proceed with Apply via /openspec-apply-change"
+            ),
+            hermes_home=tmp_path,
+            now=135.0,
+        )
+        assert mv_still_waiting is not None
+        assert mv_still_waiting.status == "awaiting_principal"
+
+        # Strictly newer human-principal message 816500 (> 816284) resumes mission to active
+        mv_resumed = bm.reconcile(
+            sid,
+            principal_lookup=lambda _s: bm.PrincipalMessage(db_id=816500, content="Proceed with Option A"),
+            hermes_home=tmp_path,
+            now=140.0,
+        )
+        assert mv_resumed is not None
+        assert mv_resumed.status == "active"
+        assert mv_resumed.origin_message_db_id == 814947
+
+        # 2. Direct confirm_reply(..., latest_principal_db_id=...) helper surface also advances principal_gate_db_id
+        sid_direct = "sid-confirm-watermark"
+        bm.anchor_mission(
+            sid_direct,
+            origin_message_db_id=1000,
+            verbatim_content="Direct confirm watermark check",
+            phases_total=2,
+            hermes_home=tmp_path,
+            now=200.0,
+        )
+        bm.bind_request(sid_direct, "corr-d1", phase_index=1, hermes_home=tmp_path, now=201.0)
+        bm.record_reply(
+            sid_direct,
+            "corr-d1",
+            body="(1) Task outcome: BLOCKED\n(3) Formal eligibility/verdict: NOT_ELIGIBLE",
+            idempotency_key="idem-d1",
+            hermes_home=tmp_path,
+            now=202.0,
+        )
+        bm.confirm_reply(
+            sid_direct,
+            "corr-d1",
+            idempotency_key="idem-d1",
+            latest_principal_db_id=1050,
+            hermes_home=tmp_path,
+            now=203.0,
+        )
+        doc_direct = json.loads(bm.bridge_mission_file(sid_direct, hermes_home=tmp_path).read_text(encoding="utf-8"))
+        assert doc_direct["mission"]["origin_message_db_id"] == 1000
+        assert doc_direct["mission"]["principal_gate_db_id"] == 1050
+        mv_direct_wait = bm.reconcile(
+            sid_direct,
+            principal_lookup=lambda _s: bm.PrincipalMessage(db_id=1050, content="Prior mid-mission approval"),
+            hermes_home=tmp_path,
+            now=204.0,
+        )
+        assert mv_direct_wait is not None and mv_direct_wait.status == "awaiting_principal"

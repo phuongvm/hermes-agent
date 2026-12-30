@@ -728,3 +728,426 @@ class TestHandoffProvenanceAndExecutionPosture:
                 assert "Mission phase continuation" not in rendered
         finally:
             close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_utf8_bom_prefixed_reply_closes_phase_without_mutating_envelope_body_and_replays_byte_identically(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        app, _adapter, authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        profile_dir = Path(authority.persistence.scope.profile_dir)
+        principal_text = "Explore in Phase 1, then verify proposal in Phase 2."
+
+        try:
+            _append_user_message(authority, desktop_sid, principal_text)
+            record_open_bridge_correlation(
+                desktop_sid,
+                "corr-e745de0e29eb",
+                hermes_home=profile_dir,
+                target_node="agent4070",
+                target_session="af6ff0ac-1d63-460a-b633-228ca68bb5a4",
+                summary="Phase 1 exploration",
+                commander_objective=principal_text,
+                scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+                mission_phase_index=1,
+                mission_phases_total=2,
+                mission_phase_label="Exploration",
+            )
+
+            bom_body = (
+                "\ufeff(1) Task outcome: COMPLETE\n\n"
+                "(2) Findings and evidence:\n"
+                "Recon complete.\n\n"
+                "(3) Formal eligibility/verdict: APPROVED\n"
+            )
+            bom_reply = _valid_envelope(
+                idempotency_key="69e49530-cad0-4740-ac71-8b50eec37fa2",
+                correlation_id="corr-e745de0e29eb",
+                intent="REPLY",
+                hop_count=2,
+                summary="Phase 1 complete",
+                body=bom_body,
+            )
+
+            async with TestClient(TestServer(app)) as client:
+                r1 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=bom_reply,
+                    headers=_auth_headers(),
+                )
+                assert r1.status == 202
+                b1 = await r1.json()
+                assert b1["replayed"] is False
+
+                mv = bm.view(desktop_sid, hermes_home=profile_dir)
+                assert mv is not None
+                assert mv.next_pending() == (2, "Phase 2")
+
+                rows = list_session_admissions(_db(authority), session_id=desktop_sid, pending_only=False)
+                assert len(rows) == 1
+                rendered = rows[0]["payload"]["text"]
+                assert "state=CLOSED, outcome=COMPLETE" in rendered
+                # Envelope body stored in SessionAuthority was NOT mutated (leading BOM preserved for replay digest parity)
+                assert "\n\ufeff(1) Task outcome: COMPLETE\n" in rendered
+
+                # Bump revision via Phase 2 REQUEST and verify retry of BOM payload replays byte-identically (HTTP 202, not 409)
+                record_open_bridge_correlation(
+                    desktop_sid,
+                    "corr-p2-next",
+                    hermes_home=profile_dir,
+                    summary="Phase 2 review",
+                    commander_objective=principal_text,
+                    scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+                    mission_phase_index=2,
+                    mission_phases_total=2,
+                )
+                bm.reconcile(desktop_sid, principal_lookup=None, hermes_home=profile_dir)
+
+                r_retry = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=bom_reply,
+                    headers=_auth_headers(),
+                )
+                assert r_retry.status == 202
+                b_retry = await r_retry.json()
+                assert b_retry["replayed"] is True
+                assert b_retry["admission_id"] == b1["admission_id"]
+        finally:
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_controlled_phase_reopen_preserves_prior_closing_reply_byte_identical_http_replay(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        app, _adapter, authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        profile_dir = Path(authority.persistence.scope.profile_dir)
+        principal_text = "Explore in Phase 1, approve proposal in Phase 2, implement in Phase 3."
+
+        try:
+            _append_user_message(authority, desktop_sid, principal_text)
+            record_open_bridge_correlation(
+                desktop_sid,
+                "corr-p1-done",
+                hermes_home=profile_dir,
+                summary="Phase 1 exploration",
+                commander_objective=principal_text,
+                scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+                mission_phase_index=1,
+                mission_phases_total=3,
+                mission_phase_label="Exploration",
+            )
+            record_open_bridge_correlation(
+                desktop_sid,
+                "corr-6e4b5fa0cef1",
+                hermes_home=profile_dir,
+                summary="Phase 2 proposal v1",
+                commander_objective=principal_text,
+                scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+                mission_phase_index=2,
+                mission_phases_total=3,
+                mission_phase_label="Proposal confirmation",
+            )
+
+            p2_v1_reply = _valid_envelope(
+                idempotency_key="idem-6e4b5fa0cef1",
+                correlation_id="corr-6e4b5fa0cef1",
+                intent="REPLY",
+                hop_count=2,
+                summary="Proposal v1 approved",
+                body="(1) Task outcome: COMPLETE\n\n(2) Findings: Looks good.\n\n(3) Formal eligibility/verdict: APPROVED",
+            )
+
+            async with TestClient(TestServer(app)) as client:
+                # Close Phase 1 and Phase 2 (v1)
+                r_p1 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(
+                        idempotency_key="idem-p1-done",
+                        correlation_id="corr-p1-done",
+                        intent="REPLY",
+                        hop_count=2,
+                        body="(1) Task outcome: COMPLETE\n(3) Formal eligibility/verdict: APPROVED",
+                    ),
+                    headers=_auth_headers(),
+                )
+                assert r_p1.status == 202
+
+                r_p2_v1 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=p2_v1_reply,
+                    headers=_auth_headers(),
+                )
+                assert r_p2_v1.status == 202
+                b_p2_v1 = await r_p2_v1.json()
+                assert b_p2_v1["replayed"] is False
+                assert bm.view(desktop_sid, hermes_home=profile_dir).next_pending() == (3, "Phase 3")
+
+                # Reopen Phase 2 via correlation record (mimicking notify_antigravity.py --reopen-phase)
+                record_open_bridge_correlation(
+                    desktop_sid,
+                    "corr-p2-v2",
+                    hermes_home=profile_dir,
+                    summary="Phase 2 proposal v2 re-review",
+                    commander_objective=principal_text,
+                    scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+                    mission_phase_index=2,
+                    mission_phases_total=3,
+                    mission_reopen_phase=True,
+                    mission_reopen_reason="Independent reviewer deleg_2fecdf4c rejected proposal v1",
+                    mission_reopen_evidence_sha256="a1" * 32,
+                )
+
+                # Admit Phase 2 v2 REPLY (which triggers reconcile -> reopens Phase 2 -> closes Phase 2 on v2)
+                r_p2_v2 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(
+                        idempotency_key="idem-p2-v2",
+                        correlation_id="corr-p2-v2",
+                        intent="REPLY",
+                        hop_count=2,
+                        summary="Proposal v2 approved",
+                        body="(1) Task outcome: COMPLETE\n(3) Formal eligibility/verdict: APPROVED",
+                    ),
+                    headers=_auth_headers(),
+                )
+                assert r_p2_v2.status == 202
+                mv_after = bm.view(desktop_sid, hermes_home=profile_dir)
+                assert mv_after is not None
+                assert mv_after.rounds_used == 3
+                assert mv_after.next_pending() == (3, "Phase 3")
+
+                # Late HTTP retry of original corr-6e4b5fa0cef1 MUST replay byte-identically (HTTP 202, replayed: True)
+                r_v1_retry = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=p2_v1_reply,
+                    headers=_auth_headers(),
+                )
+                assert r_v1_retry.status == 202
+                b_v1_retry = await r_v1_retry.json()
+                assert b_v1_retry["replayed"] is True
+                assert b_v1_retry["admission_id"] == b_p2_v1["admission_id"]
+        finally:
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_mission_blocked_reply_after_mid_mission_human_approval_renders_phase_blocked_escalation_and_advances_watermark(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        app, _adapter, authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        profile_dir = Path(authority.persistence.scope.profile_dir)
+        principal_text = "Explore in Phase 1, propose in Phase 2, apply in Phase 3."
+
+        try:
+            origin_db_id = _append_user_message(authority, desktop_sid, principal_text)
+            record_open_bridge_correlation(
+                desktop_sid,
+                "corr-p1-b",
+                hermes_home=profile_dir,
+                safety_mode="worktree_auto_iterate",
+                summary="Phase 1 exploration",
+                commander_objective=principal_text,
+                scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+                mission_phase_index=1,
+                mission_phases_total=3,
+            )
+
+            async with TestClient(TestServer(app)) as client:
+                r1 = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(
+                        idempotency_key="idem-p1-b",
+                        correlation_id="corr-p1-b",
+                        intent="REPLY",
+                        hop_count=2,
+                        body="(1) Task outcome: COMPLETE\n(3) Formal eligibility/verdict: APPROVED",
+                    ),
+                    headers=_auth_headers(),
+                )
+                assert r1.status == 202
+
+                # Mid-mission human approval arrives before Phase 2 BLOCKED reply
+                mid_approval_db_id = _append_user_message(
+                    authority, desktop_sid, "Approved, proceed with Apply via /openspec-apply-change."
+                )
+                assert mid_approval_db_id > origin_db_id
+
+                record_open_bridge_correlation(
+                    desktop_sid,
+                    "corr-ac126f0d3bc1",
+                    hermes_home=profile_dir,
+                    safety_mode="worktree_auto_iterate",
+                    workflow_round=1,
+                    max_rounds=3,
+                    summary="Phase 2 blocked check",
+                    commander_objective=principal_text,
+                    scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+                    mission_phase_index=2,
+                    mission_phases_total=3,
+                )
+                blocked_payload = _valid_envelope(
+                    idempotency_key="idem-ac126f0d3bc1",
+                    correlation_id="corr-ac126f0d3bc1",
+                    intent="REPLY",
+                    hop_count=2,
+                    safety_mode="worktree_auto_iterate",
+                    summary="Phase 2 blocked on missing deadline seam",
+                    body="(1) Task outcome: BLOCKED\n\n(2) Findings: Missing seam.\n\n(3) Formal eligibility/verdict: NOT_ELIGIBLE",
+                )
+                r_blk = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=blocked_payload,
+                    headers=_auth_headers(),
+                )
+                assert r_blk.status == 202
+                b_blk = await r_blk.json()
+                assert b_blk["replayed"] is False
+
+                # Mission is in awaiting_principal (phase_blocked) with principal_gate_db_id == mid_approval_db_id
+                mv = bm.view(desktop_sid, hermes_home=profile_dir)
+                assert mv is not None
+                assert mv.status == "awaiting_principal"
+                assert mv.origin_message_db_id == origin_db_id
+                doc = json.loads(bm.bridge_mission_file(desktop_sid, hermes_home=profile_dir).read_text(encoding="utf-8"))
+                assert doc["mission"]["status_reason"] == "phase_blocked"
+                assert doc["mission"]["origin_message_db_id"] == origin_db_id
+                assert doc["mission"]["principal_gate_db_id"] == mid_approval_db_id
+
+                rows = list_session_admissions(_db(authority), session_id=desktop_sid, pending_only=False)
+                blk_row = [
+                    r for r in rows if r["payload"]["handoff_provenance_v1"]["correlation_id"] == "corr-ac126f0d3bc1"
+                ][0]
+                assert blk_row["payload"]["handoff_provenance_v1"]["execution_posture"] == "escalation_stop"
+                rendered = blk_row["payload"]["text"]
+                assert "phase outcome BLOCKED requires Human Principal direction" in rendered
+                assert "REJECTED: SCOPE_DRIFT" not in rendered
+                assert "Continue autonomously" not in rendered
+                assert "STOP auto-iterating" in rendered
+
+                # Retry replays byte-identically
+                r_retry = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=blocked_payload,
+                    headers=_auth_headers(),
+                )
+                assert r_retry.status == 202
+                assert (await r_retry.json())["replayed"] is True
+        finally:
+            close_stores_under(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_non_mission_blocked_reply_computes_escalation_stop_posture_while_partial_keeps_authorized_worktree_apply(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from gateway.platforms.api_server_handoff_provenance import compute_handoff_execution_posture
+
+        # 1. Direct posture unit checks across safety modes and non-SCOPE_DRIFT verdicts
+        for safety_mode in ("worktree_write", "worktree_auto_iterate"):
+            for verdict_line in ("", "\nVerdict: NOT_ELIGIBLE", "\nVerdict: CHANGES_REQUESTED", "\nVerdict: REJECTED"):
+                env_blk, _ = handoff_mod.parse_handoff_envelope(
+                    _valid_envelope(
+                        intent="REPLY",
+                        hop_count=2,
+                        safety_mode=safety_mode,
+                        workflow_round=1,
+                        max_rounds=3,
+                        body=f"Task outcome: BLOCKED{verdict_line}",
+                    ),
+                    session_id="sess-q2",
+                )
+                assert (
+                    compute_handoff_execution_posture(env_blk, mission_snapshot=None, correlation_owned=True)
+                    == "escalation_stop"
+                )
+
+            env_partial, _ = handoff_mod.parse_handoff_envelope(
+                _valid_envelope(
+                    intent="REPLY",
+                    hop_count=2,
+                    safety_mode=safety_mode,
+                    workflow_round=1,
+                    max_rounds=3,
+                    body="Task outcome: PARTIAL",
+                ),
+                session_id="sess-q2",
+            )
+            assert (
+                compute_handoff_execution_posture(env_partial, mission_snapshot=None, correlation_owned=True)
+                == "authorized_worktree_apply"
+            )
+
+        # 2. End-to-end HTTP admission check for non-mission owned correlations
+        app, _adapter, authority, _store, _owner, desktop_sid = await _build_handoff_harness(
+            tmp_path, monkeypatch, config_data=ENABLED_CANONICAL_CFG
+        )
+        profile_dir = Path(authority.persistence.scope.profile_dir)
+        try:
+            record_open_bridge_correlation(
+                desktop_sid,
+                "corr-nonmsn-blocked",
+                hermes_home=profile_dir,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=1,
+                max_rounds=3,
+                summary="Non-mission worktree check",
+            )
+            record_open_bridge_correlation(
+                desktop_sid,
+                "corr-nonmsn-partial",
+                hermes_home=profile_dir,
+                safety_mode="worktree_auto_iterate",
+                workflow_round=1,
+                max_rounds=3,
+                summary="Non-mission partial worktree check",
+            )
+
+            async with TestClient(TestServer(app)) as client:
+                r_blk = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(
+                        idempotency_key="idem-nonmsn-blocked",
+                        correlation_id="corr-nonmsn-blocked",
+                        intent="REPLY",
+                        hop_count=2,
+                        safety_mode="worktree_auto_iterate",
+                        body="(1) Task outcome: BLOCKED\n\n(2) Findings: Missing credential.",
+                    ),
+                    headers=_auth_headers(),
+                )
+                assert r_blk.status == 202
+
+                r_part = await client.post(
+                    f"/api/sessions/{desktop_sid}/handoff",
+                    json=_valid_envelope(
+                        idempotency_key="idem-nonmsn-partial",
+                        correlation_id="corr-nonmsn-partial",
+                        intent="REPLY",
+                        hop_count=2,
+                        safety_mode="worktree_auto_iterate",
+                        body="(1) Task outcome: PARTIAL\n\n(2) Findings: Slice 1 green, slice 2 next.",
+                    ),
+                    headers=_auth_headers(),
+                )
+                assert r_part.status == 202
+
+                rows = list_session_admissions(_db(authority), session_id=desktop_sid, pending_only=False)
+                by_corr = {
+                    r["payload"]["handoff_provenance_v1"]["correlation_id"]: r["payload"]["handoff_provenance_v1"]
+                    for r in rows
+                }
+                assert by_corr["corr-nonmsn-blocked"]["execution_posture"] == "escalation_stop"
+                assert by_corr["corr-nonmsn-partial"]["execution_posture"] == "authorized_worktree_apply"
+        finally:
+            close_stores_under(tmp_path)

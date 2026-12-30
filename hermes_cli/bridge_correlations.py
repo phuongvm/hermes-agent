@@ -103,6 +103,9 @@ def record_open_bridge_correlation(
     mission_phase_label: str | None = None,
     mission_phase_objective: str | None = None,
     max_mission_rounds: int | None = None,
+    mission_reopen_phase: bool | None = None,
+    mission_reopen_reason: str | None = None,
+    mission_reopen_evidence_sha256: str | None = None,
     ttl_seconds: int = DEFAULT_BRIDGE_CORRELATION_TTL_S,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -144,6 +147,12 @@ def record_open_bridge_correlation(
         record["mission_phase_objective"] = str(mission_phase_objective)
     if max_mission_rounds is not None:
         record["max_mission_rounds"] = int(max_mission_rounds)
+    if mission_reopen_phase:
+        record["mission_reopen_phase"] = True
+    if mission_reopen_reason is not None:
+        record["mission_reopen_reason"] = str(mission_reopen_reason)
+    if mission_reopen_evidence_sha256 is not None:
+        record["mission_reopen_evidence_sha256"] = str(mission_reopen_evidence_sha256).lower()
     corrs[clean_cid] = record
     _write_doc_atomic(
         corr_path,
@@ -405,8 +414,11 @@ def migrate_session_bridge_correlations(
                     "mission_phase_label",
                     "mission_phase_objective",
                     "max_mission_rounds",
+                    "mission_reopen_phase",
+                    "mission_reopen_reason",
+                    "mission_reopen_evidence_sha256",
                 }
-                and v is None
+                and (v is None or (k == "mission_reopen_phase" and v is False))
             )
         }
         copied["session_id"] = new_sid

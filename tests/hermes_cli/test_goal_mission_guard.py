@@ -355,6 +355,198 @@ class TestMissionGoalAutoArmAndPendingPhaseGuard:
         assert (mgr.state.paused_reason or "").startswith("awaiting_principal_input:")
         assert "Phase 2" in (mgr.state.paused_reason or "")
 
+    def test_live_incident_blocked_after_mid_mission_human_approval_pauses_goal_on_turn_1_and_resumes_only_after_newer_principal(
+        self,
+        isolated_hermes_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import sqlite3
+
+        sid = "local-53c4c8e5b21c27a37be8356b65c0b838ee62b011f45934385de431ea515b162e"
+
+        def _append_at_exact_id(
+            target_id: int,
+            content: str,
+            *,
+            display_kind: str | None = None,
+            display_metadata: dict[str, Any] | None = None,
+        ) -> int:
+            db = goals._get_session_db()
+            assert db is not None
+            if db.sessions.get(sid) is None:
+                db.sessions.create(NewSession(session_id=sid, source="desktop"))
+            state_db_path = isolated_hermes_home / "state.db"
+            with sqlite3.connect(state_db_path) as conn:
+                has_seq = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+                ).fetchone()
+                if has_seq:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('messages', ?)",
+                        (target_id - 1,),
+                    )
+                    conn.commit()
+            actual_id = _ensure_session_and_append_user(
+                sid,
+                content,
+                display_kind=display_kind,
+                display_metadata=display_metadata,
+            )
+            if actual_id != target_id:
+                with sqlite3.connect(state_db_path) as conn:
+                    conn.execute("UPDATE messages SET id = ? WHERE id = ?", (target_id, actual_id))
+                    conn.commit()
+                actual_id = target_id
+            return actual_id
+
+        # 1. Origin human-principal message 814947 anchors 3-phase Track A mission & auto-arms standing goal
+        origin_id = _append_at_exact_id(
+            814947,
+            "Investigate and fix bridge defects across 3 phases (Explore -> Propose -> Apply & Verify).",
+        )
+        assert origin_id == 814947
+        record_open_bridge_correlation(
+            sid,
+            "corr-e745de0e29eb",
+            hermes_home=isolated_hermes_home,
+            scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+            mission_phase_index=1,
+            mission_phases_total=3,
+            mission_phase_label="Exploration",
+        )
+        mgr = GoalManager(session_id=sid, default_max_turns=20)
+        assert mgr.state is not None
+        assert mgr.state.status == "active"
+
+        # Close Phase 1 and Phase 2
+        resolve_bridge_correlation(sid, "corr-e745de0e29eb", hermes_home=isolated_hermes_home)
+        bm.record_reply(
+            sid,
+            "corr-e745de0e29eb",
+            body="(1) Task outcome: COMPLETE\n(3) Formal eligibility/verdict: APPROVED",
+            idempotency_key="idem-p1",
+            hermes_home=isolated_hermes_home,
+        )
+        bm.confirm_reply(sid, "corr-e745de0e29eb", idempotency_key="idem-p1", hermes_home=isolated_hermes_home)
+
+        record_open_bridge_correlation(
+            sid,
+            "corr-6e4b5fa0cef1",
+            hermes_home=isolated_hermes_home,
+            scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+            mission_phase_index=2,
+            mission_phases_total=3,
+            mission_phase_label="Proposal confirmation",
+        )
+        resolve_bridge_correlation(sid, "corr-6e4b5fa0cef1", hermes_home=isolated_hermes_home)
+        bm.reconcile(sid, principal_lookup=mgr._principal_lookup, hermes_home=isolated_hermes_home)
+        bm.record_reply(
+            sid,
+            "corr-6e4b5fa0cef1",
+            body="(1) Task outcome: COMPLETE\n(3) Formal eligibility/verdict: APPROVED",
+            idempotency_key="idem-p2",
+            hermes_home=isolated_hermes_home,
+        )
+        bm.confirm_reply(sid, "corr-6e4b5fa0cef1", idempotency_key="idem-p2", hermes_home=isolated_hermes_home)
+
+        # 2. Mid-mission human approval message 816284 arrives before Phase 3 BLOCKED reply
+        mid_id = _append_at_exact_id(
+            816284,
+            "Approved, proceed with Apply via /openspec-apply-change.",
+        )
+        assert mid_id == 816284
+
+        record_open_bridge_correlation(
+            sid,
+            "corr-ac126f0d3bc1",
+            hermes_home=isolated_hermes_home,
+            scope_tier="ARCHITECTURE_OPENSPEC_TRACK_A",
+            mission_phase_index=3,
+            mission_phases_total=3,
+            mission_phase_label="Phase 3",
+        )
+        # Live admission runs reconcile() prior to record_reply/confirm_reply, advancing principal_gate_db_id to 816284
+        bm.reconcile(sid, principal_lookup=mgr._principal_lookup, hermes_home=isolated_hermes_home)
+
+        # 3. Inbound REPLY message 816455 arrives with BLOCKED + NOT_ELIGIBLE
+        reply_id = _append_at_exact_id(
+            816455,
+            "[HERMES <-> ANTIGRAVITY SESSION BRIDGE HANDOFF]\n"
+            "Intent: REPLY\n\n"
+            "(1) Task outcome: BLOCKED\n\n"
+            "(2) Findings: Missing deadline propagation seam in Hermes Core.\n\n"
+            "(3) Formal eligibility/verdict: NOT_ELIGIBLE",
+        )
+        assert reply_id == 816455
+        resolve_bridge_correlation(sid, "corr-ac126f0d3bc1", hermes_home=isolated_hermes_home)
+        bm.record_reply(
+            sid,
+            "corr-ac126f0d3bc1",
+            body="(1) Task outcome: BLOCKED\n(3) Formal eligibility/verdict: NOT_ELIGIBLE",
+            idempotency_key="idem-ac126f0d3bc1",
+            hermes_home=isolated_hermes_home,
+        )
+        mv_blocked = bm.confirm_reply(
+            sid,
+            "corr-ac126f0d3bc1",
+            idempotency_key="idem-ac126f0d3bc1",
+            hermes_home=isolated_hermes_home,
+        )
+        assert mv_blocked is not None
+        assert mv_blocked.status == "awaiting_principal"
+        assert mv_blocked.origin_message_db_id == 814947
+
+        # 4. Turn-1 evaluate_after_turn MUST pause immediately: 0 judge_goal calls, 0 continuation turns
+        judge_calls = [0]
+
+        def _forbid_judge(*args: Any, **kwargs: Any) -> Any:
+            judge_calls[0] += 1
+            raise AssertionError("judge_goal must not be called when mission enters awaiting_principal")
+
+        monkeypatch.setattr(goals_manager, "judge_goal", _forbid_judge)
+
+        d1 = mgr.evaluate_after_turn(
+            "BLOCKED — Antigravity confirmed missing deadline seam; awaiting Commander option A, B, or C.",
+            turn_had_tool_calls=False,
+        )
+        assert judge_calls[0] == 0
+        assert d1["should_continue"] is False
+        assert d1["status"] == "paused"
+        assert d1["verdict"] == "blocked"
+        assert d1["continuation_prompt"] is None
+        assert mgr.state is not None
+        assert mgr.state.status == "paused"
+        assert mgr.state.turns_used == 1
+        assert mgr.state.consecutive_stagnant_turns == 0
+        assert mgr.state.paused_at_principal_db_id == 816284
+        assert (mgr.state.paused_reason or "").startswith("awaiting_principal_input:")
+
+        # 5. Machine-origin notifications (816472) and existing human msg 816284 MUST NOT auto-resume
+        _append_at_exact_id(
+            816472,
+            "Background notification check",
+            display_kind="internal_notification",
+        )
+        mgr_still_paused = GoalManager(session_id=sid)
+        assert mgr_still_paused.state is not None
+        assert mgr_still_paused.state.status == "paused"
+        assert bm.view(sid, hermes_home=isolated_hermes_home).status == "awaiting_principal"
+
+        # 6. Strictly newer human-principal message (> 816284) auto-resumes both mission and goal to active
+        newer_id = _append_at_exact_id(
+            816500,
+            "Proceed with Option A — implement deadline propagation seam.",
+        )
+        assert newer_id == 816500
+        mgr_resumed = GoalManager(session_id=sid)
+        assert mgr_resumed.state is not None
+        assert mgr_resumed.state.status == "active"
+        assert mgr_resumed.state.paused_reason is None
+        mv_resumed = bm.view(sid, hermes_home=isolated_hermes_home)
+        assert mv_resumed is not None
+        assert mv_resumed.status == "active"
+        assert mv_resumed.origin_message_db_id == 814947
+
 
 class TestPrincipalAbandonmentAndCompactionMigrate:
     def test_explicit_goal_clear_abandons_mission_and_prevents_readoption(
