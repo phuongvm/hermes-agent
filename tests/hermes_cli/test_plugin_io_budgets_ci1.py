@@ -352,7 +352,7 @@ def lint_async_event_loop_purity_ast(
                     isinstance(val, ast.Attribute)
                     and val.attr == "urllib_security"
                     and isinstance(val.value, ast.Name)
-                    and val.value.value.id in env["hermes_cli_pkgs"]
+                    and val.value.id in env["hermes_cli_pkgs"]
                 ):
                     return f"{val.value.id}.urllib_security.{attr}()"
         return None
@@ -1601,6 +1601,12 @@ def test_ci1_repo_wide_async_def_network_and_sqlite_purity():
             "async def bad_tls_url(req):\n"
             "    return us.open_tls_or_loopback_url(req, timeout=5.0)\n",
             "open_tls_or_loopback_url",
+        ),
+        "urllib_security_pkg_attr": (
+            "import hermes_cli.urllib_security\n"
+            "async def bad_pkg_attr(req):\n"
+            "    return hermes_cli.urllib_security.open_credentialed_url(req, timeout=5.0)\n",
+            "hermes_cli.urllib_security.open_credentialed_url",
         ),
         "open_credentialed_bytes": (
             "from hermes_cli.urllib_security import open_credentialed_bytes\n"
