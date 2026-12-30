@@ -1662,8 +1662,8 @@ class TestJobsJsonIdKeyedMap:
         job = create_job(prompt="keep me", schedule="every 1h", name="survivor")
 
         def add_junk():
+            update_job(job["id"], {"next_run_at": (_hermes_now() - timedelta(seconds=5)).isoformat()})
             payload = json.loads(jobs_file.read_text(encoding="utf-8"))
-            payload["jobs"][0]["next_run_at"] = (_hermes_now() - timedelta(seconds=5)).isoformat()
             payload["jobs"] += [None, "i am not a job", 42]
             jobs_file.write_text(json.dumps(payload), encoding="utf-8")
 

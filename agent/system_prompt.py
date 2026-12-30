@@ -386,6 +386,13 @@ def _skills_prompt(agent: Any) -> str:
                                          include_gateway_guides=gateway_guides_in_reach(agent))
 
 
+def _cron_suppresses_workspace_context(agent: Any) -> bool:
+    """True for a cron agent that did not opt into workspace context (``include_workspace_context``).
+    Defence in depth behind the scheduler's ``skip_context_files`` default: a direct
+    ``AIAgent(platform="cron", skip_context_files=False)`` still gets no AGENTS.md / auto_load."""
+    return getattr(agent, "platform", None) == "cron" and getattr(agent, "include_workspace_context", False) is not True
+
+
 def _auto_load_parts(agent: Any) -> list[str]:
     """``skills.auto_load`` blocks, resolved once per agent lifecycle (config, skill files and
     HERMES_IGNORE_RULES are read on the first build only) so the prompt stays byte-stable
@@ -394,7 +401,7 @@ def _auto_load_parts(agent: Any) -> list[str]:
     Same gate as ``_skills_prompt``: nothing without the skills toolset, and nothing for agents that skip
     context files (delegate children, curator/review forks, gateway hygiene agents) — pinned skills are
     operator guidance for the user's session, not payload for every internal fork."""
-    if getattr(agent, "skip_context_files", False) or not any(
+    if getattr(agent, "skip_context_files", False) or _cron_suppresses_workspace_context(agent) or not any(
             name in agent.valid_tool_names for name in ("skills_list", "skill_view", "skill_manage")):
         return []
     if not getattr(agent, "_auto_load_skills_resolved", False):
@@ -843,7 +850,7 @@ def _context_files_part(agent: Any, ctx_len: Optional[int], soul_loaded: bool) -
     IS the user's shell cwd. Desktop launch artifacts skip the session cwd but
     still honor the profile-scoped TERMINAL_CWD; without one, the fallback guard
     can reject Hermes's bundled AGENTS.md."""
-    if agent.skip_context_files:
+    if agent.skip_context_files or _cron_suppresses_workspace_context(agent):
         return []
     launch_artifact = getattr(agent, "_context_cwd_is_launch_artifact", False)
     cwd = resolve_context_cwd(include_session_override=not launch_artifact)

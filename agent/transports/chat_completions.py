@@ -11,8 +11,8 @@ import string
 from typing import Any
 
 from agent.reasoning_effort import (
-    KIMI_K3_EFFORTS, KIMI_K3_OVERRIDES, clamp_chat_reasoning, clamp_effort,
-    kimi_supported_efforts, requested_effort, tokenhub_effort,
+    KIMI_K3_EFFORTS, KIMI_K3_OVERRIDES, OPENAI_COMPAT_WIRE_EFFORTS, clamp_chat_reasoning,
+    clamp_effort, kimi_supported_efforts, requested_effort, tokenhub_effort,
 )
 from agent.message_metadata import DATA_USE, MESSAGE_UID, data_use_requirement
 from agent.message_sanitization import normalize_finish_reason as _normalize_finish_reason
@@ -547,6 +547,22 @@ def _reconcile_chat_tool_ids(sanitized_pairs, *, mistral_tool_ids: bool = False)
     return reconciled
 
 
+def _apply_custom_fallback_reasoning_effort(
+    api_kwargs: dict[str, Any], params: dict[str, Any], reasoning_config: Any, thinking_off: bool, effort: str | None,
+) -> None:
+    """Keep top-level ``reasoning_effort`` on the legacy fallback path for ``custom*`` routes."""
+    if (
+        "reasoning_effort" in api_kwargs
+        or not str(params.get("provider_name") or "").strip().lower().startswith("custom")
+        or not isinstance(reasoning_config, dict)
+    ):
+        return
+    if thinking_off or effort == "none":
+        api_kwargs["reasoning_effort"] = "none"
+    elif effort:
+        api_kwargs["reasoning_effort"] = clamp_effort(effort, OPENAI_COMPAT_WIRE_EFFORTS)
+
+
 class ChatCompletionsTransport(ProviderTransport):
     """Transport for api_mode='chat_completions'."""
 
@@ -630,6 +646,7 @@ class ChatCompletionsTransport(ProviderTransport):
             )
         if params.get("is_tokenhub", False) and not thinking_off:
             api_kwargs["reasoning_effort"] = tokenhub_effort(_e)
+        _apply_custom_fallback_reasoning_effort(api_kwargs, params, reasoning_config, thinking_off, _e)
 
         extra_body: dict[str, Any] = {}
         is_openrouter = params.get("is_openrouter", False)

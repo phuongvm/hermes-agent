@@ -35,7 +35,9 @@ from hermes_constants import get_hermes_home
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_options, validate_schedule_knobs
-from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
+from cron.jobs_tristate import (
+    normalize_catch_up as _normalize_catch_up, normalize_include_workspace_context, normalize_wrap_response,
+)
 from cron.jobs_model_pin import _main_model_pin
 from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_enabled_toolsets, _normalize_failure_deliver,
@@ -44,6 +46,18 @@ from cron.jobs_normalize import (
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
 from cron import extra_fire, jobs_error_text, store_health
+from cron.runtime_state import (
+    job_has_inline_runtime_fields,
+    load_runtime_state,
+    merge_job_record,
+    merge_loaded_jobs,
+    runtime_state_path,
+    save_runtime_state_atomic,
+    split_jobs_for_save,
+    stamp_runtime_pause,
+    stamp_runtime_resume,
+    sync_update_runtime_override,
+)
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -1475,6 +1489,7 @@ def load_jobs() -> list[dict[str, Any]]:
         notes.append(f"Skipping {len(junk)} non-object entr{'y' if len(junk) == 1 else 'ies'} in jobs.json (types: {', '.join(sorted({type(j).__name__ for j in junk}))})")
         jobs = [j for j in jobs if isinstance(j, dict)]
         repair = repair or "non-object entries dropped"
+    repaired_completed_ids: list[str] = []
     for job in jobs:
         # A hand-edited "completed" that is not a non-negative int (null, "2", 1.0, -5, Infinity)
         # would crash every counter reader (None += 1, "2" + 1), render as "None/3" / "2.0/3", or
@@ -1488,6 +1503,16 @@ def load_jobs() -> list[dict[str, Any]]:
             except (TypeError, ValueError, OverflowError):
                 rep["completed"] = 0
             repair = repair or "invalid repeat.completed normalized"
+            repaired_completed_ids.append(str(job.get("id") or ""))
+
+    jobs, migrate_legacy = merge_loaded_jobs(
+        jobs,
+        runtime_state_path(jobs_file),
+        repaired_completed_ids=repaired_completed_ids,
+    )
+    if migrate_legacy and not repair:
+        pre_read_stamp = _migrate_legacy_runtime_inline(jobs_file, jobs, pre_read_stamp)
+
     # Persist even an empty result, or an all-junk store repeats the repair on every tick.
     if repair:
         if not getattr(_jobs_lock_state, "depth", 0):
@@ -1508,20 +1533,53 @@ def load_jobs() -> list[dict[str, Any]]:
     return jobs
 
 
+def _migrate_legacy_runtime_inline(
+    jobs_file: Path,
+    merged_jobs: list[dict[str, Any]],
+    fallback_stamp: Optional[tuple[int, int, int]],
+) -> Optional[tuple[int, int, int]]:
+    """Persist one-time migration of legacy inline runtime fields when sidecar is absent."""
+    with _jobs_lock():
+        if runtime_state_path(jobs_file).exists():
+            return _jobs_file_stamp(jobs_file)
+        with contextlib.suppress(OSError):
+            _save_jobs_unlocked(merged_jobs)
+            return _jobs_file_stamp(jobs_file)
+    return fallback_stamp
+
+
+def _peek_raw_jobs_unlocked(jobs_file: Path) -> tuple[Optional[list[dict[str, Any]]], bool]:
+    """Read raw declarative ``jobs.json`` list without sidecar merge; returns ``(jobs, is_canonical_dict)``."""
+    if not jobs_file.exists():
+        return [], False
+    try:
+        data, _ = _parse_jobs_file(jobs_file)
+    except (OSError, ValueError):
+        return None, False
+    if isinstance(data, dict):
+        jobs = data.get("jobs", [])
+        if not isinstance(jobs, list):
+            return None, False
+        return jobs, all(isinstance(item, dict) for item in jobs)
+    if isinstance(data, list):
+        return data, False
+    return None, False
+
+
 def _peek_jobs_unlocked() -> Optional[list[dict[str, Any]]]:
     """Repair-free read under ``_jobs_lock()``: ``[]`` if missing, ``None`` if corrupt (never
     shrink-merge against an unknown baseline). Never saves — that would recurse."""
     jobs_file = _current_cron_store().jobs_file
-    if not jobs_file.exists():
-        return []
-    try:
-        data, _ = _parse_jobs_file(jobs_file)
-    except Exception:
-        return None
-    if isinstance(data, dict):
-        jobs = data.get("jobs", [])
-        return jobs if isinstance(jobs, list) else None
-    return data if isinstance(data, list) else None
+    raw_jobs, _ = _peek_raw_jobs_unlocked(jobs_file)
+    if raw_jobs is None or not raw_jobs:
+        return raw_jobs
+    runtime_by_id = load_runtime_state(runtime_state_path(jobs_file))
+    return [
+        merge_job_record(j, runtime_by_id.get(str(j.get("id") or "")))
+        if isinstance(j, dict)
+        else j
+        for j in raw_jobs
+    ]
 
 
 def _jobs_file_stamp(jobs_file: Path) -> Optional[tuple[int, int, int]]:
@@ -1597,20 +1655,29 @@ def _unlink_quiet(path: Optional[str]) -> None:
             os.unlink(path)
 
 
-def _stage_jobs_payload(jobs_file: Path, jobs: list[dict[str, Any]]) -> str:
+def _stage_jobs_payload(
+    jobs_file: Path, jobs: Any, *, prefix: str = ".jobs_",
+) -> str:
     """Serialize the store payload to a fsynced temp file beside the resolved *jobs_file*; return its path."""
-    fd, tmp_path = mkstemp_beside(jobs_file, suffix=".tmp", prefix=".jobs_")
+    doc = (
+        jobs
+        if isinstance(jobs, dict)
+        else {"jobs": jobs, "updated_at": _hermes_now().isoformat()}
+    )
+    fd, tmp_path = mkstemp_beside(jobs_file, suffix=".tmp", prefix=prefix)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(
-                {"jobs": jobs, "updated_at": _hermes_now().isoformat()},
-                f, indent=2, ensure_ascii=False)
+            json.dump(doc, f, indent=2, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
     except BaseException:
         _unlink_quiet(tmp_path)
         raise
     return tmp_path
+
+
+def _canonical_declarative_json(records: list[dict[str, Any]]) -> str:
+    return json.dumps(records, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 _SAVE_JOBS_MERGE_ATTEMPTS = 5
@@ -1624,6 +1691,7 @@ def _save_jobs_unlocked(
     ``replace=True`` skips the shrink-merge guard and the corrupt-store refusal (wholesale
     rewrite for tests, disaster recovery and load_jobs' auto-repair of unmergeable shapes)."""
     jobs_file = _current_cron_store().jobs_file
+    sidecar_file = runtime_state_path(jobs_file)
     ensure_dirs()
     # Owner snapshot BEFORE replace so a root writer can hand the file back to the gateway user.
     _stat_before = None
@@ -1632,13 +1700,49 @@ def _save_jobs_unlocked(
             _stat_before = os.stat(probe)
             break
 
-    # Shrink-merge loop: merge, stage, re-peek, repeat; the last attempt writes without a re-peek.
+    # Shrink-merge loop: merge, write sidecar first, conditionally stage/replace jobs.json, re-peek.
     tmp_path = None
     try:
         for attempt in range(_SAVE_JOBS_MERGE_ATTEMPTS + 1):
             if not replace:
                 jobs = _merge_unexpected_disk_jobs(jobs, removed_ids=removed_ids)
-            tmp_path = _stage_jobs_payload(jobs_file, jobs)
+
+            declarative_jobs, runtime_by_id = split_jobs_for_save(
+                jobs,
+                sidecar_file,
+                removed_ids=removed_ids,
+            )
+
+            if replace:
+                rewrite_jobs_file = True
+            else:
+                raw_disk_jobs, is_canonical_dict = _peek_raw_jobs_unlocked(jobs_file)
+                rewrite_jobs_file = (
+                    not is_canonical_dict
+                    or raw_disk_jobs is None
+                    or any(job_has_inline_runtime_fields(dj) for dj in raw_disk_jobs)
+                    or _canonical_declarative_json(raw_disk_jobs) != _canonical_declarative_json(declarative_jobs)
+                )
+
+            save_runtime_state_atomic(
+                sidecar_file,
+                runtime_by_id,
+                now_iso=_hermes_now().isoformat(),
+                _stage_fn=_stage_jobs_payload,
+            )
+
+            if not rewrite_jobs_file:
+                if (
+                    not replace
+                    and attempt < _SAVE_JOBS_MERGE_ATTEMPTS
+                    and _unmerged_disk_jobs(jobs, removed_ids)
+                ):
+                    continue
+                _record_load_stamp(None)
+                store_health.note_writable(jobs_file.parent)
+                return
+
+            tmp_path = _stage_jobs_payload(jobs_file, declarative_jobs)
             # Verify-after-stage: a sibling landing during serialization forces another merge round.
             if (
                 not replace
@@ -1695,12 +1799,15 @@ def _with_job(
 def _complete_job_record(job: dict[str, Any]) -> None:
     """Retire *job* in place as a terminal completion (record kept for `cronjob list`)."""
     job.update(enabled=False, state="completed", next_run_at=None)
+    if job.get("runtime_state_override") == "paused":
+        job["runtime_state_override"] = "completed"
 
 
 def _activate_job_record(job: dict[str, Any]) -> None:
     """Clear pause markers in place so *job* is runnable again."""
     job.update(enabled=True, state="scheduled", paused_at=None, paused_reason=None)
     job.pop(SKIP_MISSED_ON_RESUME, None)
+    stamp_runtime_resume(job, now_iso=_hermes_now().isoformat())
 
 
 def _normalize_workdir(workdir: Optional[str]) -> Optional[str]:
@@ -1793,6 +1900,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "jitter_seconds": jobs_time.normalize_jitter_seconds,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "include_workspace_context": normalize_include_workspace_context,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1813,6 +1921,7 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "jitter_seconds": jobs_time.normalize_jitter_seconds,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "include_workspace_context": normalize_include_workspace_context,
 }
 
 
@@ -1873,6 +1982,7 @@ def create_job(
     post_verify_script: Optional[str] = None,
     post_verify_timeout_sec: Optional[int] = None,
     post_verify_on_silent: Optional[bool] = None,
+    include_workspace_context: Optional[bool] = None,
     _paused_draft: Optional[dict[str, str]] = None,
     approve: Optional[Callable[[dict[str, Any]], None]] = None,
     owner_plugin: Optional[str] = None,
@@ -1891,7 +2001,8 @@ def create_job(
     wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
     (0 = never catch up). jitter_seconds: each cron slot starts a fixed 0..N seconds late
     (None/0 = on time; one-shots and manual runs are exact). wrap_response: None inherits
-    cron.wrap_response, a bool overrides it. approve(job): sees the finished, validated record outside
+    cron.wrap_response, a bool overrides it. include_workspace_context: True opts the cron agent
+    into workspace AGENTS.md / skills.auto_load from ``workdir`` (default isolated). approve(job): sees the finished, validated record outside
     the store lock; it may move next_run_at, raising saves nothing."""
     validate_pause_options(paused, paused_reason)
     parsed_schedule = parse_schedule(schedule, timezone=jobs_time.normalize_timezone(timezone))
@@ -1986,10 +2097,14 @@ def create_job(
         ("post_verify_timeout_sec", f["post_verify_timeout_sec"]),
         ("post_verify_on_silent", f["post_verify_on_silent"]),
         ("load_context_files", f["load_context_files"]),
+        ("include_workspace_context", f["include_workspace_context"]),
         ("paused_draft", _paused_draft), ("owner_plugin", owner_plugin),
     ):
         if value is not None:
             job[key] = value
+
+    if paused:
+        stamp_runtime_pause(job, now_iso=now, reason=job["paused_reason"])
 
     if approve is not None:
         approve(job)
@@ -2389,6 +2504,7 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
         updated["next_run_at"] = shown_next_run
         updated.pop("pending_slot", None)
     _reject_terminal_activation(job, updated, job_id)
+    sync_update_runtime_override(job, updates, updated, now_iso=_hermes_now().isoformat())
     return updated
 
 
@@ -3250,6 +3366,7 @@ def _self_disable_half_paused(job: dict[str, Any], scan: _DueScan) -> None:
         rj["paused_at"] = scan.now.isoformat()
     if not rj.get("paused_reason"):
         rj["paused_reason"] = "auto-disabled: enabled+paused contradiction"
+    stamp_runtime_pause(rj, now_iso=rj["paused_at"], reason=rj.get("paused_reason"))
     scan.needs_save = True
 
 

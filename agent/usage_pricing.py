@@ -806,7 +806,7 @@ def normalize_usage(
     # Hidden thinking dominates output spend on reasoning models, so read all three.
     reasoning_tokens = _first_nonzero(
         u, ("output_tokens_details", "reasoning_tokens"), ("completion_tokens_details", "reasoning_tokens"),
-        ("output_tokens_details", "thinking_tokens"),
+        ("output_tokens_details", "thinking_tokens"), ("reasoning_tokens",),
     )
 
     # On MiniMax-M3's Anthropic wire, cache_read_input_tokens carries a constant

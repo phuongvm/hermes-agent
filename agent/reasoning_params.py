@@ -47,6 +47,19 @@ def _cached_probe(agent, cache_attr: str, probe, unknown, definitive):
     return value
 
 
+def resolve_chat_provider_profile(provider: str | None):
+    """Look up *provider*'s profile for Chat Completions, falling back to bundled ``custom`` for ``custom*``."""
+    try:
+        from providers import bundled_profile, get_provider_profile  # health: allow PLC0415 -- lazy registry import
+
+        profile = get_provider_profile(provider or "")
+        if profile is None and str(provider or "").strip().lower().startswith("custom"):
+            profile = bundled_profile("custom")
+        return profile
+    except Exception:  # health: allow BLE001 -- moved from _build_chat_completions_kwargs; falls back to legacy flag path
+        return None
+
+
 def unset_reasoning_default(agent) -> dict | None:
     """Reasoning config for a main-loop request whose ``agent.reasoning_effort`` is unset.
 
@@ -63,10 +76,14 @@ def unset_reasoning_default(agent) -> dict | None:
     provider = str(getattr(agent, "provider", "") or "")
     model = str(getattr(agent, "model", "") or "")
     try:
-        from providers import get_provider_profile
+        from providers import bundled_profile, get_provider_profile
 
         profile = get_provider_profile(provider)
-        default = profile.default_reasoning_config(model) if profile is not None else None
+        if profile is None and provider.strip().lower().startswith("custom"):
+            profile = bundled_profile("custom")
+        default = profile.default_reasoning_config(model) if profile is not None else (
+            {"enabled": True, "effort": "medium"} if provider.strip().lower().startswith("custom") else None
+        )
     except Exception:
         return None
     if not default:

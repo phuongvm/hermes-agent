@@ -58,6 +58,7 @@ from hermes_cli.config_read_errors import (
     _CONFIG_PARSE_FAILURES, EmptyConfigRead, FailedConfigRead,
     _mark_empty_read_saved, _refuse_empty_read_overwrite, _refuse_failed_read, _refuse_overwrite,
     _warn_config_parse_failure, _yaml_error_details, _yaml_error_location, section_mapping)
+from hermes_cli.config_backups import ProviderConfigLossError
 from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError, _merge_user_config_into, copy_config, private_default_read
 from hermes_cli.profile_env import invalidate_env_file_cache, load_env_file
 
@@ -2294,7 +2295,7 @@ def _commented_sections_for_save(normalized: dict[str, Any]) -> Optional[str]:
 
 
 def save_config(
-    config: dict[str, Any], *, strip_defaults: bool = True,
+    config: dict[str, Any], *, strip_defaults: bool = True, allow_provider_key_drop: bool = False,
     preserve_keys: Optional[set[tuple[str, ...]]] = None, merge_existing: bool = False, edit_base: Optional[dict] = None):
     """Save configuration to ~/.hermes/config.yaml.
     Schema defaults are not written unless the user explicitly set them (the path exists in the
@@ -2321,17 +2322,15 @@ def save_config(
             normalized = current_normalized = _canonicalize_config(config)
             canonical_raw = _canonicalize_config(_raw_for_paths) if _raw_for_paths else {}
             if _raw_for_paths:
-                normalized = _preserve_env_ref_templates(
-                    normalized, canonical_raw, _LAST_EXPANDED_CONFIG_BY_PATH.get(str(config_path)))
-
+                normalized = _preserve_env_ref_templates(normalized, canonical_raw, _LAST_EXPANDED_CONFIG_BY_PATH.get(str(config_path)))
             if strip_defaults:
                 effective_preserve_keys = _explicit_config_paths(_raw_for_paths) | set(preserve_keys or ())
                 normalized = _strip_default_values(normalized, DEFAULT_CONFIG, preserve_keys=effective_preserve_keys)
-
             _refuse_empty_read_overwrite(config_path, source_config, canonical_raw, normalized)
             note_first_stamp(config_path.parent, _raw_for_paths, normalized, preserve_keys=preserve_keys)
-            from hermes_cli.config_backups import backup_before_shrink
+            from hermes_cli.config_backups import backup_before_shrink, enforce_provider_subkey_loss_guard
             backup_before_shrink(config_path, canonical_raw, normalized)
+            enforce_provider_subkey_loss_guard(config_path, canonical_raw, normalized, allow_provider_key_drop=allow_provider_key_drop, log=logger)
             normalized = EmptyConfigRead.carry(source_config, normalized)
             atomic_config_replace(config_path, normalized, extra_content_on_create=_commented_sections_for_save(normalized))
             _mark_empty_read_saved(source_config)

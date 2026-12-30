@@ -73,24 +73,30 @@ def test_completed_occurrence_survives_restart_and_prestamp_rollback(tmp_path, m
            'repeat': {'times': None, 'completed': 0}}
     snapshot = json.dumps({'jobs': [job]})
     store = cron / 'jobs.json'
-    store.write_text(snapshot)
+    sidecar = cron / 'runtime-state.json'
+
+    def write_rolled_back_store(raw_json: str) -> None:
+        sidecar.unlink(missing_ok=True)
+        store.write_text(raw_json)
+
+    write_rolled_back_store(snapshot)
     _fire(home, mode)
     assert effect.read_text().splitlines() == ['effect']
-    store.write_text(snapshot)  # no last_dispatch stamp, no post-completion fields
+    write_rolled_back_store(snapshot)  # no last_dispatch stamp, no post-completion fields
     _fire(home, mode)  # a fresh interpreter, same authoritative ledger
     assert effect.read_text().splitlines() == ['effect'], 'completed occurrence executed twice'
 
     # A different missed slot must remain runnable despite the completed row.
     job['next_run_at'] = (now() - timedelta(minutes=10)).isoformat()
-    store.write_text(json.dumps({'jobs': [job]}))
+    write_rolled_back_store(json.dumps({'jobs': [job]}))
     _fire(home, mode)
     assert len(effect.read_text().splitlines()) == 2
     # Manual force is not a completion of the pending scheduled slot.
     job['next_run_at'] = (now() - timedelta(minutes=5)).isoformat()
     pending = json.dumps({'jobs': [job]})
-    store.write_text(pending)
+    write_rolled_back_store(pending)
     _fire(home, 'manual')
-    store.write_text(pending)
+    write_rolled_back_store(pending)
     _fire(home, mode)
     assert len(effect.read_text().splitlines()) == 4
 

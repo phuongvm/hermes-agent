@@ -602,7 +602,7 @@ def _remove_custom_provider(config):
 
     removed = providers.pop(idx)
     cfg["custom_providers"] = providers
-    save_config(cfg)
+    save_config(cfg, allow_provider_key_drop=True)
     removed_name = removed.get("name", "unnamed") if isinstance(removed, dict) else str(removed)
     print(f'✅ Removed "{removed_name}" from custom providers.')
 

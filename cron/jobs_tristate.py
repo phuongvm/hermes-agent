@@ -19,3 +19,11 @@ def normalize_wrap_response(value: Any) -> Optional[bool]:
     if value is None or isinstance(value, bool):
         return value
     raise ValueError("wrap_response must be true, false, or null (inherit cron.wrap_response).")
+
+
+def normalize_include_workspace_context(value: Any) -> Optional[bool]:
+    """``include_workspace_context``: True lets the cron agent load workspace ``AGENTS.md`` /
+    ``skills.auto_load`` from its ``workdir``; False/None (default) keeps cron turns isolated."""
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError("include_workspace_context must be true, false, or null (default: isolated).")

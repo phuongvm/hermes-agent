@@ -144,7 +144,7 @@ class TestDesktopEndpointEdit:
         for field in ("key_env", "key_cmd", "extra_headers"):
             entry.pop(field)
         entry.update(old_credential)
-        save_config(cfg)
+        save_config(cfg, allow_provider_key_drop=True)
         save_env_value("MY_OWN_LLM_KEY", "sk-old-origin-fixture")
         probed: list[tuple[str, str]] = []
 

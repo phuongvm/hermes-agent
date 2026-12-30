@@ -26,6 +26,38 @@ logger = logging.getLogger("cron.scheduler")
 
 
 _MAX_PREGATE_FAILURE_CHARS = 500
+_MAX_PREGATE_REPORT_CHARS = 4000
+
+
+def _parse_pregate_report(script_output: str) -> Optional[str]:
+    """Deterministic pre-gate report payload: non-None bounded string iff the final non-empty
+    stdout line is JSON carrying a non-blank string ``pregateReport``.
+
+    Used only when ``pregateFailure`` is absent/false and ``wakeAgent`` is ``false`` so transition-
+    gated zero-conflict holds can deliver a compact deterministic report without waking an LLM.
+    """
+    stripped_lines = [line for line in (script_output or "").splitlines() if line.strip()]
+    if not stripped_lines:
+        return None
+    try:
+        gate = json.loads(stripped_lines[-1].strip())
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(gate, dict):
+        return None
+    report = gate.get("pregateReport")
+    if not isinstance(report, str) or not report.strip():
+        return None
+    cleaned = report.strip()
+    try:
+        from agent.redact import redact_sensitive_text  # health: allow PLC0415 -- lazy redaction import mirrors _parse_pregate_failure
+        cleaned = redact_sensitive_text(cleaned)
+    except Exception:
+        logger.exception("Failed to redact pregateReport; falling back to placeholder")
+        cleaned = "[REDACTED - redaction failed]"
+    if len(cleaned) > _MAX_PREGATE_REPORT_CHARS:
+        cleaned = cleaned[: _MAX_PREGATE_REPORT_CHARS - 3] + "..."
+    return cleaned
 
 
 def _parse_pregate_failure(script_output: str) -> Optional[str]:

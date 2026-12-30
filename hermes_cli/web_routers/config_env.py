@@ -981,11 +981,23 @@ def upsert_custom_endpoint(body: CustomEndpointUpdate, profile: Optional[str] = 
             providers = cfg.get("providers")
             created = _resolve_custom_endpoint_entry(
                 providers if isinstance(providers, dict) else {}, body.id or body.name)[1] is None
+            stored_key_before = (
+                _resolve_custom_endpoint_entry(providers, body.id or body.name)[0]
+                if isinstance(providers, dict) else None
+            )
             endpoint_id, _entry = _write_custom_endpoint(cfg, body)
+            # Clearing api_key (blank string) or renaming a non-canonical stored key
+            # intentionally drops the old transport key_env / provider block.
+            allow_key_drop = (body.api_key is not None and not body.api_key.strip()) or (
+                stored_key_before not in (None, endpoint_id)
+            )
             # make_default: the model route and the provider definition it names are one change,
             # so a lock on either refuses both (never a model.provider naming an omitted entry).
             with refusing_locked_omissions(*_ROUTE_SECTIONS) if body.make_default else contextlib.nullcontext():
-                save_config(cfg)
+                if allow_key_drop:
+                    save_config(cfg, allow_provider_key_drop=True)
+                else:
+                    save_config(cfg)
             response = _custom_endpoint_response(cfg)
             from hermes_constants import get_hermes_home
             home = get_hermes_home()
@@ -1086,7 +1098,7 @@ def delete_custom_endpoint(endpoint_id: str, profile: Optional[str] = None):
             if not env_still_referenced(cfg, env_var):  # another block may still read the key
                 env_write_allowed_or_409(env_var, "remove")
                 remove_env_value(env_var)
-            save_config(cfg)
+            save_config(cfg, allow_provider_key_drop=True)
             response = _custom_endpoint_response(cfg)
         response["ok"] = True
         return response

@@ -2325,6 +2325,13 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db, persistence=None):
     runtime = setup.runtime
     pr = _cfg.get("provider_routing") or {}
+    # Cron turns are isolated from interactive workspace context (AGENTS.md, skills.auto_load) even
+    # with a workdir; a job opts back in with ``include_workspace_context: true`` or
+    # ``load_context_files: true`` (when a workdir is configured). SOUL.md identity and the job's
+    # own ``skills`` are unaffected.
+    include_ctx = bool(job.get("include_workspace_context")) or (
+        bool(workdir) and bool(job.get("load_context_files"))
+    )
     return AIAgent(
         model=setup.model,
         api_key=runtime.get("api_key"),
@@ -2348,8 +2355,9 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         enabled_toolsets=_resolve_cron_enabled_toolsets(job, _cfg),
         disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg),
         quiet_mode=True,
-        # Project context files (AGENTS.md chain) only on explicit opt-in WITH a workdir; SOUL.md always.
-        skip_context_files=not (bool(workdir) and bool(job.get("load_context_files"))),
+        # Project context files (AGENTS.md chain) only on explicit opt-in; SOUL.md always.
+        skip_context_files=not include_ctx,
+        include_workspace_context=include_ctx,
         load_soul_identity=True,
         skip_memory=False,
         skip_background_review=True,  # Cron has no human-in-the-loop need for skill/memory review forks (~30K tok/event)
@@ -4509,7 +4517,7 @@ from cron.scheduler_script import (
 from cron.scheduler_prompt import (
     _PROMPT_FRAME, _PROMPT_HEADING, _PROMPT_SEPARATOR, _RESPONSE_FRAME, _RESPONSE_HEADING,
     _RESPONSE_TERMINATOR, _block_and_pause_job, _build_job_prompt, _guard_job_credential_exfil,
-    _job_doc_header, _parse_pregate_failure, _parse_wake_gate,
+    _job_doc_header, _parse_pregate_failure, _parse_pregate_report, _parse_wake_gate,
 )
 from cron.scheduler_preflight import (
     BLOCKED_CONFIG_MARKER, BLOCKED_CONFIG_SILENT_MARKER, _cron_preflight_enabled,

@@ -8,6 +8,7 @@ protocol-aware code can reach it without widening the shared type.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,11 +52,33 @@ class Usage:
     completion_tokens: int = 0
     total_tokens: int = 0
     cached_tokens: int = 0
+    reasoning_tokens: int = 0
 
     @classmethod
     def from_openai(cls, u: Any) -> Usage:
-        """Build from an OpenAI-shaped usage object, treating missing/None counts as 0."""
-        return cls(**{k: getattr(u, k, 0) or 0 for k in ("prompt_tokens", "completion_tokens", "total_tokens")})
+        """Build from an OpenAI-shaped usage object or dict, treating missing/None counts as 0."""
+        def _field(obj: Any, key: str) -> Any:
+            if obj is None:
+                return None
+            return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+        def _count(obj: Any, key: str) -> int:
+            val = _field(obj, key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return 0
+            return int(val) if val > 0 else 0
+
+        reasoning = (
+            _count(_field(u, "completion_tokens_details"), "reasoning_tokens")
+            or _count(_field(u, "output_tokens_details"), "reasoning_tokens")
+            or _count(u, "reasoning_tokens")
+        )
+        return cls(
+            prompt_tokens=_count(u, "prompt_tokens"),
+            completion_tokens=_count(u, "completion_tokens"),
+            total_tokens=_count(u, "total_tokens"),
+            reasoning_tokens=reasoning,
+        )
 
 
 @dataclass

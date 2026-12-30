@@ -11,16 +11,34 @@ for the same reason is skipped, and only the newest ``keep`` per reason survive,
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
+
+class ProviderConfigLossError(RuntimeError):
+    """Raised when ``save_config`` would remove a ``providers.<id>`` block or transport subkey."""
+
+    def __init__(self, lost_providers: Mapping[str, list[str]], message: Optional[str] = None):
+        self.lost_providers: dict[str, list[str]] = {str(k): list(v) for k, v in lost_providers.items()}
+        if message is None:
+            detail = ", ".join(f"{pid}: {', '.join(keys)}" for pid, keys in sorted(self.lost_providers.items()))
+            message = (
+                f"Refusing to save config.yaml: would drop provider transport settings ({detail}). "
+                "Pass allow_provider_key_drop=True or set HERMES_ALLOW_PROVIDER_KEY_DROP=1 if intentional."
+            )
+        super().__init__(message)
+
 DEFAULT_KEEP = 5
 _LARGE_BACKUP_MIN_BYTES = 1024
-_SHRINK_ANCHOR_KEYS = frozenset({"model", "plugins", "delegation"})
+_SHRINK_ANCHOR_KEYS = frozenset({"model", "plugins", "delegation", "providers"})
+# Subkeys without which a ``providers.<id>`` entry can no longer route a request.
+_PROVIDER_TRANSPORT_SUBKEYS = frozenset({"name", "base_url", "key_env", "api_type"})
+_VANISHED_PROVIDER = "<provider>"
 
 # Names earlier code wrote next to config.yaml (setup wizard, corrupt snapshot, xai migration).
 # Moved into the backups dir on first use so they stop accumulating in the home root; hand-named
@@ -111,12 +129,49 @@ def _prune_backups(backups: list[Path], reason: str, keep: int) -> None:
             path.unlink(missing_ok=True)
 
 
+def _present(value: Any) -> bool:
+    return value not in (None, "")
+
+
+def detect_provider_subkey_loss(existing: Mapping[str, Any], proposed: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Map each existing ``providers.<id>`` mapping to the transport subkeys the proposed write loses.
+
+    A subkey is lost when it was non-empty before and is missing/``None``/``""`` after. A provider
+    whose block vanishes (or stops being a mapping) reports every transport subkey it had, or
+    ``["<provider>"]`` when it had none. Pure: neither argument is mutated.
+    """
+    old_providers = existing.get("providers") if isinstance(existing, Mapping) else None
+    if not isinstance(old_providers, Mapping):
+        return {}
+    new_providers = proposed.get("providers") if isinstance(proposed, Mapping) else None
+    if not isinstance(new_providers, Mapping):
+        new_providers = {}
+    lost: dict[str, list[str]] = {}
+    for pid, old_cfg in old_providers.items():
+        if not isinstance(old_cfg, Mapping):
+            continue
+        old_present = sorted(k for k in _PROVIDER_TRANSPORT_SUBKEYS if _present(old_cfg.get(k)))
+        new_cfg = new_providers.get(pid)
+        if not isinstance(new_cfg, Mapping):
+            lost[str(pid)] = old_present or [_VANISHED_PROVIDER]
+            continue
+        dropped = [k for k in old_present if not _present(new_cfg.get(k))]
+        if dropped:
+            lost[str(pid)] = dropped
+    return lost
+
+
 def backup_before_shrink(
     config_path: Path, existing: dict, proposed: dict,
 ) -> Optional[Path]:
     """Snapshot *config_path* (reason ``pre-shrink``) before a write that drops most top-level
-    sections or wipes anchor sections (``model``/``plugins``/``delegation``) from a populated file."""
-    if not existing or _file_size(config_path) < _LARGE_BACKUP_MIN_BYTES:
+    sections or wipes anchor sections (``model``/``plugins``/``delegation``/``providers``) from a
+    populated file. Losing any ``providers.<id>`` transport subkey snapshots regardless of size."""
+    if not existing:
+        return None
+    if detect_provider_subkey_loss(existing, proposed):
+        return backup_config(config_path, "pre-shrink")
+    if _file_size(config_path) < _LARGE_BACKUP_MIN_BYTES:
         return None
     dropped = set(existing) - set(proposed)
     if not dropped:
@@ -126,6 +181,22 @@ def backup_before_shrink(
     if not (drops_anchor or drops_half):
         return None
     return backup_config(config_path, "pre-shrink")
+
+
+def enforce_provider_subkey_loss_guard(
+    config_path: Path, existing: Mapping[str, Any], proposed: Mapping[str, Any], *,
+    allow_provider_key_drop: bool = False, log: Any = None,
+) -> None:
+    """Fail closed before ``atomic_config_replace`` on unapproved ``providers.<id>`` transport loss."""
+    lost_providers = detect_provider_subkey_loss(existing, proposed)
+    if not lost_providers or allow_provider_key_drop:
+        return
+    from utils.env import is_truthy_value  # health: allow PLC0415 -- checked only on provider loss
+    if is_truthy_value(os.environ.get("HERMES_ALLOW_PROVIDER_KEY_DROP")):  # health: allow HX002 -- OpenSpec P3 operator escape hatch for intentional provider transport removal
+        return
+    detail = ", ".join(f"{pid}: {', '.join(keys)}" for pid, keys in sorted(lost_providers.items()))
+    (log or logger).error("Refusing to save %s: would drop provider transport settings (%s)", config_path, detail)
+    raise ProviderConfigLossError(lost_providers)
 
 
 def load_newest_good_backup(config_path: Path) -> Optional[dict]:

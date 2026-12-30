@@ -202,7 +202,7 @@ def _set(**sections):
     from hermes_cli.config import load_config, save_config
     cfg = load_config()
     cfg.update(sections)
-    save_config(cfg)
+    save_config(cfg, allow_provider_key_drop="providers" in sections)
 
 
 def _cached_aux_client(task="compression"):

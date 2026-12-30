@@ -103,6 +103,20 @@ def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Opt
             claim = job.get("fire_claim")
             commit_staged_monitor_state(job_id, staged[0], claim.get("by") if isinstance(claim, dict) else None)
         if ran_ok and not s._parse_wake_gate(output):
+            pregate_report = s._parse_pregate_report(output)
+            if pregate_report:
+                s.logger.info(
+                    "Job '%s' (ID: %s): wakeAgent=false with pregateReport, delivering deterministic report without waking agent",
+                    job_name, job_id,
+                )
+                report_doc = (
+                    f"# Cron Job: {job_name}\n\n"
+                    f"**Job ID:** {job_id}\n"
+                    f"**Run Time:** {s._hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                    "**Status:** ok (pregateReport, no agent wake)\n\n"
+                    f"{pregate_report}\n"
+                )
+                return (True, report_doc, pregate_report, None), None, None
             s.logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
             s.note_cron_skipped(job)
             silent_doc = (
