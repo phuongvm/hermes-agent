@@ -532,6 +532,13 @@ def _normalize_job_record(job: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def _is_enabled_value(value: Any) -> bool:
+    """Fail-closed boolean coercion for ``enabled`` (string ``'false'``/``'0'`` is disabled)."""
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "false", "0", "no", "off", "disabled", "paused"}
+    return bool(value)
+
+
 def _has_pause_marker(job: dict[str, Any]) -> bool:
     """True when the record carries any operator-facing pause signal."""
     return (
@@ -543,7 +550,9 @@ def _has_pause_marker(job: dict[str, Any]) -> bool:
 def is_job_runnable(job: dict[str, Any]) -> bool:
     """True iff the scheduler may fire this job: ``enabled`` plus pause markers as a second gate so
     a contradictory half-paused record never fires even before self-heal runs."""
-    return bool(job.get("enabled", True)) and not _has_pause_marker(job)
+    if not isinstance(job, dict):
+        return False
+    return _is_enabled_value(job.get("enabled", True)) and not _has_pause_marker(job)
 
 
 def effective_job_state(job: dict[str, Any]) -> str:
@@ -1990,6 +1999,75 @@ def get_job(job_id: str) -> Optional[dict[str, Any]]:
     return _normalize_job_record(job) if job is not None else None
 
 
+def get_raw_job(job_id: str) -> Optional[dict[str, Any]]:
+    """Return a copy of the raw persisted job record without ``effective_job_state`` masking.
+
+    ``get_job()`` normalizes ``enabled=True, state='paused', paused_at=None`` to
+    ``state='scheduled'`` for UI listings before due-scan self-heal runs. Admission and
+    execution guards inspect the raw stored fields so half-paused records fail closed.
+    """
+    with _jobs_lock():
+        job = next((j for j in load_jobs() if j.get("id") == job_id), None)
+        return copy.deepcopy(job) if isinstance(job, dict) else None
+
+
+def is_persisted_job_runnable(job_id: str, *, allow_missing: bool = True) -> bool:
+    """Fail-closed runnability check against the raw record in ``jobs.json``.
+
+    Returns ``False`` when the store cannot be read/parsed or when the stored record is
+    paused, disabled, or terminal. Returns ``allow_missing`` when ``job_id`` is absent from
+    a readable store (preserving unit tests that exercise unpersisted in-memory job dicts).
+    """
+    if not job_id:
+        return False
+    try:
+        raw = get_raw_job(str(job_id))
+    except Exception as exc:
+        logger.warning(
+            "Refusing cron execution for job %r: store read failed (%s); failing closed",
+            job_id,
+            exc,
+            exc_info=True,
+        )
+        return False
+    if raw is None:
+        return allow_missing
+    if is_terminal_job(raw) and not _is_recoverable_error_job(raw):
+        return False
+    return is_job_runnable(raw)
+
+
+def release_paused_job_claims(job_id: str, *, expected_fire_owner: Optional[str] = None) -> bool:
+    """Clear pre-acquired ``fire_claim`` / ``run_claim`` / ``pending_slot`` on a non-runnable job
+    whose execution was aborted before starting, leaving ``last_status`` and schedule untouched."""
+    def apply(jobs, _i, job):
+        if is_job_runnable(job):
+            return False
+        changed = False
+        claim = job.get("fire_claim")
+        if isinstance(claim, dict) and (
+            not expected_fire_owner or claim.get("by") == expected_fire_owner
+        ):
+            job["fire_claim"] = None
+            changed = True
+        if job.pop("pending_slot", None) is not None:
+            changed = True
+        if (
+            job.get("schedule", {}).get("kind") == "once"
+            and job.get("run_claim") not in (None, {"outage": True})
+        ):
+            rc = job.get("run_claim")
+            job["run_claim"] = {"outage": True} if isinstance(rc, dict) and rc.get("outage") else None
+            changed = True
+        if changed:
+            save_jobs(jobs)
+        return changed
+
+    if not job_id:
+        return False
+    return bool(_with_job(str(job_id), apply, False))
+
+
 class AmbiguousJobReference(LookupError):
     """Raised when a job name matches more than one job."""
 
@@ -2295,6 +2373,12 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
         # An explicit schedule/lifecycle rewrite supersedes any occurrence the dispatcher
         # left unclaimed — pause/resume/edit must not resurrect a slot from before the edit.
         updated.pop("pending_slot", None)
+    if not is_job_runnable(updated):
+        updated.pop("pending_slot", None)
+        if extra_fire.queued(updated):
+            updated["next_run_at"] = updated.pop(extra_fire.RESTORE_KEY, None)
+        updated.pop("manual_run_at", None)
+        updated.pop("manual_run_prompt", None)
     _fill_missing_next_run(updated)
     if shown_next_run and updated.get("next_run_at") != shown_next_run and effective_job_state(updated) != "paused":
         updated["next_run_at"] = shown_next_run
@@ -2656,8 +2740,9 @@ def _advance_after_run(job: dict[str, Any], now: str, *, ladder_rung: bool = Fal
             job["state"] = "scheduled"
     elif kind in {"cron", "interval"}:
         # Recurring: transient failure (e.g. croniter missing) — disabling it would turn a missing
-        # dep into "job completed" and silently drop the schedule.
-        job["state"] = "error"
+        # dep into "job completed" and silently drop the schedule. Preserve paused state if paused.
+        if job.get("state") != "paused":
+            job["state"] = "error"
         if not job.get("last_error"):
             job["last_error"] = (
                 "Failed to compute next run for recurring schedule (is the 'croniter' package "
@@ -2733,12 +2818,12 @@ def mark_job_run(
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
-        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
+        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job) and is_job_runnable(job):
             plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
         else:
             # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)
-        if not success and quota_hold_seconds and not is_terminal_job(job):
+        if not success and quota_hold_seconds and not is_terminal_job(job) and is_job_runnable(job):
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
         else:
             quota_hold.clear_state(job)
@@ -2770,6 +2855,8 @@ def claim_dispatch(job_id: str) -> bool:
     self-destructs fires at most ``repeat.times`` times instead of infinitely (issue #38758).
     """
     def apply(jobs, i, job):
+        if not is_job_runnable(job):
+            return False
         repeat = job.get("repeat") or {}
         times = repeat.get("times")
         # Recurring jobs use advance_next_run(); no/infinite repeat limit always dispatches.
@@ -3153,6 +3240,7 @@ def _self_disable_half_paused(job: dict[str, Any], scan: _DueScan) -> None:
     if rj is None:
         return
     rj.update(enabled=False, state="paused")
+    rj.pop("pending_slot", None)
     if not rj.get("paused_at"):
         rj["paused_at"] = scan.now.isoformat()
     if not rj.get("paused_reason"):
@@ -3251,6 +3339,8 @@ def _rearm_stale_error_recurring(d: _DueJob) -> datetime:
     fire); cron jobs re-arm to the next LEGAL occurrence, since re-arming to now would fire at times
     the expression excludes. A correctly-parked cron value is left as-is.
     """
+    if not is_job_runnable(d.job):
+        return d.next_run_dt
     now = d.scan.now
     if not (
         d.kind in ("cron", "interval")
@@ -3290,6 +3380,8 @@ def _reanchor_stale_cron(d: _DueJob) -> bool:
     a never-fired occurrence, and the failure-path planners' parked instants (a quota recovery
     before a sparse cron's next natural occurrence, an unreachable-model retry rung). All fall
     through to fire ONCE (at-most-once holds: completion rewrites the instant)."""
+    if not is_job_runnable(d.job):
+        return False
     stale_class = _classify_stale_cron_next_run(d.schedule, d.raw_next_run_dt, d.next_run_dt)
     if stale_class == STALE_CRON_EXPR_EDIT:
         from cron.quota_hold import is_recovery_fire
@@ -3369,6 +3461,13 @@ def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str
     policy like any other overdue instant — never a replay of every missed slot."""
     from cron.occurrences import unclaimed_pending_slot
 
+    if not is_job_runnable(job):
+        job.pop("pending_slot", None)
+        rj = scan.find(job.get("id"))
+        if rj is not None and rj.pop("pending_slot", None) is not None:
+            scan.needs_save = True
+        return None
+
     pending = job.get("pending_slot")
     if isinstance(pending, dict):
         if _claim_is_live(job.get("fire_claim"), scan.now, FIRE_CLAIM_TTL_SECONDS):
@@ -3406,6 +3505,8 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     Ordering matters: recover missing next_run_at, repair timezone shifts, re-arm stale-error
     recurring jobs; then once due: re-anchor stale cron instants, fast-forward missed recurring
     runs, retire/guard one-shots, and finally stamp the run claim / dispatch record."""
+    if not is_job_runnable(job):
+        return False
     now = scan.now
     # Cross-process guard: another process's live one-shot run_claim (younger than TTL) — do NOT
     # re-dispatch. Malformed/future-dated claims (clock/TZ skew) count as stale, never eternally
@@ -3523,10 +3624,15 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
         try:
             if is_terminal_job(job) and not _is_recoverable_error_job(job):
                 continue
-            if not job.get("enabled", True):
+            if not _is_enabled_value(job.get("enabled", True)):
+                rj = scan.find(job.get("id"))
+                if rj is not None and rj.pop("pending_slot", None) is not None:
+                    scan.needs_save = True
                 continue
             if _has_pause_marker(job):
                 _self_disable_half_paused(job, scan)
+                continue
+            if not is_job_runnable(job):
                 continue
             if _evaluate_due_job(job, scan, run_claim_ttl):
                 due.append(job)

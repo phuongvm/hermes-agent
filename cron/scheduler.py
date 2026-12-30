@@ -2536,6 +2536,49 @@ def _run_post_verify_gate(
     return f"POST_VERIFY_FAILED: {_bound_post_verify_detail(script_out)}"
 
 
+def _is_job_blocked_paused_or_disabled(job: dict) -> bool:
+    """Fail-closed check against both the dispatch snapshot and persisted raw ``jobs.json``."""
+    from cron.jobs import is_job_runnable, is_persisted_job_runnable
+
+    if not is_job_runnable(job):
+        return True
+    return not is_persisted_job_runnable(str(job.get("id") or ""), allow_missing=True)
+
+
+def _abort_paused_unstarted_fire(job: dict) -> bool:
+    """Abort a fire before execution when the job is paused/disabled.
+
+    Releases any pre-acquired ``fire_claim``/``run_claim`` owned by this snapshot and settles
+    any pre-created execution row as a claim loss without creating a new execution row, writing
+    output artifacts, opening failure incidents, or mutating ``last_status``.
+    """
+    from cron.jobs import release_paused_job_claims
+
+    job_id = str(job.get("id") or "")
+    claim = job.get("fire_claim")
+    owner = str(claim.get("by") or "") if isinstance(claim, dict) else None
+    try:
+        release_paused_job_claims(job_id, expected_fire_owner=owner)
+    except Exception:
+        logger.debug("Job '%s': best-effort paused claim cleanup failed", job_id, exc_info=True)
+    execution_id = job.get("execution_id")
+    if execution_id:
+        try:
+            finish_lost_execution(
+                str(execution_id),
+                "Fire claim lost: job is paused/disabled; execution was not started.",
+            )
+        except Exception:
+            logger.warning(
+                "Job '%s': failed to settle aborted paused execution %s",
+                job_id,
+                execution_id,
+                exc_info=True,
+            )
+    logger.info("Job '%s': skipping execution because job is paused/disabled", job_id)
+    return False
+
+
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
@@ -2555,6 +2598,12 @@ def run_job(
     ``extra_prompt``: optional per-run context from ``cronjob(action='run', prompt=...)`` (#57331). Appended
     to the stored prompt for this fire only — never persisted to the job definition.
     """
+    from cron.constants import NOT_RUNNABLE_ERROR
+    if _is_job_blocked_paused_or_disabled(job):
+        job_id = str(job.get("id") or "?")
+        job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
+        logger.info("Job '%s' (ID: %s): refusing run_job because job is paused/disabled", job_name, job_id)
+        return False, f"# Cron Job: {job_name}\n\nSkipped: {NOT_RUNNABLE_ERROR}\n", "", NOT_RUNNABLE_ERROR
     from gateway.session_cron import current_execution
     owner_execution = current_execution()
     if owner_execution is not None and owner_execution[2:] != (job['id'], execution_id):
@@ -2831,6 +2880,8 @@ def run_one_job(
     # Every gateway path (built-in scheduler, external providers, and direct
     # API fires) crosses this seam.  Ensure the detached worker has a durable
     # attempt to adopt before any launch can occur.
+    if _is_job_blocked_paused_or_disabled(job):
+        return _abort_paused_unstarted_fire(job)
     if not job.get("execution_id"):
         execution = create_execution(
             job["id"], source="direct", scheduled_instant=job.get("_scheduled_instant"))
@@ -3293,6 +3344,40 @@ def _apply_agent_failure_marker(job: dict, success: bool, error, final_response)
     return success, error, False
 
 
+def _admit_run_body_dispatch(
+    job: dict, execution_id: str
+) -> tuple[Optional[bool], Optional[contextvars.Token]]:
+    """Pre-start runnability check, finite one-shot budget claim, and claimed->running CAS.
+
+    Returns ``(early_return, identity_token)``; non-None ``early_return`` ends the body before
+    any user script or agent runs.
+    """
+    if _is_job_blocked_paused_or_disabled(job):
+        return _abort_paused_unstarted_fire(job), None
+    # Commit a finite one-shot's dispatch BEFORE its side effect so a tick dying mid-run cannot
+    # re-fire it forever on restart. No-op for recurring/infinite jobs (at-most-times, #38758).
+    if not claim_dispatch(job["id"]):
+        if _is_job_blocked_paused_or_disabled(job):
+            return _abort_paused_unstarted_fire(job), None
+        logger.info(
+            "Job '%s': one-shot dispatch limit reached — skipping",
+            job.get("name", job["id"]),
+        )
+        finish_execution(
+            execution_id,
+            success=False,
+            error="Dispatch claim rejected; execution was not started.",
+        )
+        return True, None
+    # Detached workers transition to running while adopting; in-process paths must win the
+    # claimed->running CAS here before any user script or agent side effect may begin.
+    identity_token = _start_owned_run(job, execution_id)
+    if identity_token is None:
+        logger.warning("Cron job %s lost execution ownership before start; skipping", job["id"])
+        return True, None
+    return None, identity_token
+
+
 def _run_one_job_body(
     job: dict, *, adapters=None, loop=None, verbose: bool = False,
     extra_prompt: Optional[str] = None, claim_lost: Optional[_CancelEventLike] = None,
@@ -3323,27 +3408,9 @@ def _run_one_job_body(
         # including the crash notice in the except below when claim_dispatch or
         # mark_execution_running raises, so install it before either.
         _fire_scope_tokens = _install_fire_secret_scope()
-        # Commit a finite one-shot's dispatch BEFORE its side effect so a tick dying mid-run cannot
-        # re-fire it forever on restart. No-op for recurring/infinite jobs (at-most-times).
-        # This lives here in the shared body so BOTH the built-in ticker and the external provider (Chronos
-        # fire_due) get at-most-times semantics. See #38758.
-        if not claim_dispatch(job["id"]):
-            logger.info(
-                "Job '%s': one-shot dispatch limit reached — skipping",
-                job.get("name", job["id"]))
-            finish_execution(
-                execution_id, success=False,
-                error="Dispatch claim rejected; execution was not started.")
-            return True  # not an error — already handled/removed
-
-        # Claimed durably before dispatch; becomes running only right before the actual run.
-        # Detached workers transition to running while adopting; in-process paths must win the
-        # claimed->running CAS here before any user script or agent side effect may begin.
-        # The identity plugins read via ctx.current_cron_execution() is bound only on that win.
-        _identity_token = _start_owned_run(job, execution_id)
-        if _identity_token is None:
-            logger.warning("Cron job %s lost execution ownership before start; skipping", job["id"])
-            return True
+        early_verdict, _identity_token = _admit_run_body_dispatch(job, execution_id)
+        if early_verdict is not None:
+            return early_verdict
 
         # Bind the firing profile's COMPLETE terminal policy for this fire — agent build, run, delivery
         # and bookkeeping (gateway/run.py _profile_runtime_scope does the same per turn) — else the
@@ -3375,7 +3442,7 @@ def _run_one_job_body(
             _run_kwargs["cancel_event"] = fence.cancel_event
         outcome = _run_job_unless_cancelled(
             run_job, job, _run_kwargs, _teardown_deferred, fence, execution_id, fire_owner)
-        if outcome is None:  # an operator cancel stopped it and is already booked
+        if outcome is None:  # an operator cancel or paused refusal stopped it and is already booked
             return True
         success, output, final_response, error = outcome
 
@@ -4246,6 +4313,8 @@ def _sweep_mcp_orphans() -> None:
 
 def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
     """Run one due job via the shared ``run_one_job`` body."""
+    if _is_job_blocked_paused_or_disabled(job):
+        return _abort_paused_unstarted_fire(job)
     # Claim only when the worker actually starts, so a queued lease can't expire first.
     try:
         claimed = claim_job_for_fire(job["id"], return_job=True)
@@ -4314,6 +4383,10 @@ def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor, p
         _not_dispatched_shutdown()
         _clear_run_claim_best_effort()
         return None
+    from cron.jobs import is_job_runnable as _runnable
+    if not _runnable(job):
+        _clear_run_claim_best_effort()
+        return None
     registration_owner = object()
     if not try_register_running_job(job_id, owner=registration_owner):
         logger.info("Job '%s' already running — skipping", job_label)
@@ -4324,17 +4397,31 @@ def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor, p
     _claim_home = _get_hermes_home()
     try:
         from cron.constants import FIRE_CLAIM_TTL_SECONDS as _fire_ttl
-        from cron.jobs import _claim_is_live as _is_live_claim, get_job as _get_persisted_job, is_job_runnable as _runnable
-        _persisted = _get_persisted_job(job_id)
-        if _persisted is not None and (
-            not _runnable(_persisted)
-            or _is_live_claim(_persisted.get("fire_claim"), _hermes_now(), _fire_ttl)
-        ):
-            release_running_job(job_id, home=_claim_home, owner=registration_owner)
-            _clear_run_claim_best_effort()
-            return None
+        from cron.jobs import (
+            _claim_is_live as _is_live_claim,
+            _is_recoverable_error_job,
+            get_raw_job as _get_raw_persisted_job,
+            is_terminal_job as _is_terminal,
+        )
+        _persisted = _get_raw_persisted_job(job_id)
     except Exception as _precheck_exc:
-        logger.debug("Pre-dispatch runnability probe failed for job '%s': %s", job_label, _precheck_exc)
+        logger.warning(
+            "Pre-dispatch runnability probe failed for job '%s' (%s); failing closed",
+            job_label,
+            _precheck_exc,
+            exc_info=True,
+        )
+        release_running_job(job_id, home=_claim_home, owner=registration_owner)
+        _clear_run_claim_best_effort()
+        return None
+    if _persisted is not None and (
+        not _runnable(_persisted)
+        or (_is_terminal(_persisted) and not _is_recoverable_error_job(_persisted))
+        or _is_live_claim(_persisted.get("fire_claim"), _hermes_now(), _fire_ttl)
+    ):
+        release_running_job(job_id, home=_claim_home, owner=registration_owner)
+        _clear_run_claim_best_effort()
+        return None
     # Record the attempt before dispatch; recovery marks abandoned rows unknown (no retry).
     execution = None
     try:

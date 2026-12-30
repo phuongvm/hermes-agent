@@ -215,6 +215,14 @@ def run_job_unless_cancelled(run_job, job, run_kwargs, teardown, fence, executio
         finish_cancelled_run(job, execution_id, fire_owner)
         return None
     if not fence.operator_cancelled():
+        from cron.constants import NOT_RUNNABLE_ERROR
+
+        if isinstance(result, tuple) and len(result) >= 4 and not result[0] and result[3] == NOT_RUNNABLE_ERROR:
+            teardown()
+            from cron import scheduler
+
+            scheduler._abort_paused_unstarted_fire(job)
+            return None
         return result
     teardown()
     finish_cancelled_run(job, execution_id, fire_owner)

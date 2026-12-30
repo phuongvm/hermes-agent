@@ -67,6 +67,18 @@ def _acquire_tick_lock_or_degrade(_sched):
         return None
 
 
+def _filter_runnable_due_jobs(due_jobs: list) -> list:
+    """Drop due snapshots paused/disabled between ``get_due_jobs()`` and pool dispatch."""
+    from cron.jobs import is_job_runnable, is_persisted_job_runnable
+
+    return [
+        job
+        for job in due_jobs
+        if is_job_runnable(job)
+        and is_persisted_job_runnable(str(job.get("id") or ""), allow_missing=True)
+    ]
+
+
 def _advance_or_drop_recurring(_sched, due_jobs: list) -> list:
     """Persist the recurring jobs' advance before any runs; when the store refuses it, drop them
     (no durable advance -> a crash mid-run would re-fire them, so skipping is the at-most-once
@@ -173,6 +185,7 @@ def _tick_admitted(
         # (at-most-once). Re-advancing running jobs keeps the grace window alive; mark_job_run
         # overwrites it on completion. Composes with the claim-time advance in claim_job_for_fire.
         due_jobs = _advance_or_drop_recurring(_sched, due_jobs)
+        due_jobs = _filter_runnable_due_jobs(due_jobs)
         if not due_jobs:
             _sched._sweep_mcp_orphans()
             return 0

@@ -21,12 +21,21 @@ logger = logging.getLogger(__name__)
 
 
 def adopt_fire_claim_owner(job_id: str, *, expected_owner: str) -> bool:
-    """Stamp this worker's machine id into the claim; True iff *expected_owner* still holds it.
+    """Stamp this worker's machine id into the claim; True iff *expected_owner* still holds it
+    and the job remains runnable.
 
-    A claim a replacement gateway already re-took fails the CAS and is never adopted back
-    (fail closed: at-most-once wins). Adoption also refreshes ``at``."""
+    A claim a replacement gateway already re-took — or a job paused/disabled during worker
+    cold-start — fails the CAS and is never adopted (fail closed: at-most-once wins). Adoption
+    also refreshes ``at``."""
+    from cron.jobs import is_job_runnable
+
     def apply(jobs, _i, job):
         claim = job.get("fire_claim")
+        if not is_job_runnable(job):
+            if isinstance(claim, dict) and claim.get("by") == expected_owner:
+                job["fire_claim"] = None
+                save_jobs(jobs)
+            return False
         if not isinstance(claim, dict) or claim.get("by") != expected_owner:
             return False
         claim["at"] = _hermes_now().isoformat()
@@ -41,11 +50,25 @@ def adopt_worker_fire_claim(job: dict[str, Any], execution_id: str) -> bool:
     """Carry the dispatched fire claim into this worker before any side effect.
 
     False (and the adopted execution closed as a claim loss) when the claim moved to another
-    owner between dispatch and adoption; the worker must not run then. A job without a fire
-    claim has nothing to adopt."""
+    owner or the job was paused/disabled between dispatch and adoption; the worker must not run
+    then."""
+    from cron.jobs import is_job_runnable, is_persisted_job_runnable, release_paused_job_claims
+
+    job_id = str(job.get("id") or "")
     claim = job.get("fire_claim")
     gateway_owner = str(claim.get("by") or "") if isinstance(claim, dict) else ""
-    if not gateway_owner or adopt_fire_claim_owner(str(job["id"]), expected_owner=gateway_owner):
+    if not is_job_runnable(job) or not is_persisted_job_runnable(job_id, allow_missing=True):
+        release_paused_job_claims(job_id, expected_fire_owner=gateway_owner or None)
+        logger.info(
+            "Cron external worker refused execution %s: job %s is paused/disabled",
+            execution_id,
+            job_id,
+        )
+        finish_lost_execution(
+            execution_id, "Fire claim ownership lost: job paused/disabled before the worker started."
+        )
+        return False
+    if not gateway_owner or adopt_fire_claim_owner(job_id, expected_owner=gateway_owner):
         return True
     logger.error(
         "Cron external worker refused execution %s: fire claim ownership could not be "

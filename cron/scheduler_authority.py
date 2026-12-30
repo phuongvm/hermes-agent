@@ -60,6 +60,25 @@ def pause_for_unknown(job_id, execution_id, reason):
         atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
 
 
+def _held_by_recorded_pause(job, pause) -> bool:
+    """True iff *job* is paused strictly by *pause* (this journal's own ``pause_for_unknown``)."""
+    return (
+        isinstance(job, dict)
+        and isinstance(pause, dict)
+        and job.get('state') == 'paused'
+        and (job.get('paused_at'), job.get('paused_reason')) == (pause.get('paused_at'), pause.get('reason'))
+    )
+
+
+def _job_is_paused_or_disabled(job: dict) -> bool:
+    """Fail-closed check on both the in-memory job dict and persisted raw ``jobs.json``."""
+    from cron.jobs import is_job_runnable, is_persisted_job_runnable
+
+    if not is_job_runnable(job):
+        return True
+    return not is_persisted_job_runnable(str(job.get('id') or ''), allow_missing=True)
+
+
 def _lift_pause(job_id, pause):
     """A verified terminal receipt resolved the uncertainty that paused the schedule: resume it iff
     the job is still held by exactly that pause (an operator's own pause/resume is never touched)."""
@@ -82,6 +101,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     An early result returns with nothing admitted; ``prepared`` rides the journal record, outside
     params. ``booked``: the result a finished ledger identity already booked; such an identity is
     only observed (its existing admission) and never submitted again."""
+    from cron.constants import NOT_RUNNABLE_ERROR
     from gateway.session_cron import owner_for_home, operation
     from hermes_cli.gateway_client import connect_gateway
     from hermes_constants import get_hermes_home
@@ -95,6 +115,13 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
               'extra_prompt': extra_prompt}
     root = get_hermes_home() / 'cron' / 'admissions'
     journal = journal_path(params['job_id'], params['request_id'])
+    if booked is None and not journal.exists() and _job_is_paused_or_disabled(job):
+        return (
+            False,
+            f'# Cron Job: {job.get("id", "?")} (SKIPPED)\n\n{NOT_RUNNABLE_ERROR}\n',
+            '',
+            NOT_RUNNABLE_ERROR,
+        )
     record: dict[str, Any] = {'params': params, 'receipt': None}
     if journal.exists():
         record = json.loads(journal.read_text(encoding='utf-8-sig'))
@@ -125,6 +152,13 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             if state['status'] == 'missing':
                 return tuple(record.get('refusal') or booked)
             return await poll(call, {'session_id': state['session_id'], 'admission_id': state['admission_id']})
+        if not attempted and _job_is_paused_or_disabled(job):
+            return (
+                False,
+                f'# Cron Job: {job.get("id", "?")} (SKIPPED)\n\n{NOT_RUNNABLE_ERROR}\n',
+                '',
+                NOT_RUNNABLE_ERROR,
+            )
         attempted = True
         await save()
         try:
@@ -243,11 +277,14 @@ def reconcile_pending(*, allow_connect=True):
     With allow_connect=False, a headless tick leaves durable receipts for the next
     live owner instead of ensuring or spawning a gateway.
     """
+    from cron.constants import NOT_RUNNABLE_ERROR
     from gateway.session_cron import owner_for_home, operation
     from hermes_constants import get_hermes_home
     from hermes_cli.gateway_client import connect_gateway
-    from cron.executions import FIRER_FINISHED_STATES, execution_owner_live, get_execution
-    from cron.jobs import get_job, pause_job
+    from cron.executions import (
+        FIRER_FINISHED_STATES, execution_owner_live, get_execution, recover_receipted_execution)
+    from cron.jobs import (
+        get_job, get_raw_job, is_job_runnable, pause_job, release_paused_job_claims)
     from cron.scheduler import (_RunDelivery, _FireOwnership, _apply_agent_failure_marker,
                                 _fire_secret_scope, _save_compose_deliver)
     from cron.scheduler_bookkeeping import fail_empty_response, finish_completed_run
@@ -287,6 +324,54 @@ def reconcile_pending(*, allow_connect=True):
                 else:
                     state = asyncio.run(observe())
             if _retire_deleted_job(state, params, journal):
+                continue
+            raw_current = get_raw_job(params['job_id'])
+            operator_paused = (
+                raw_current is not None
+                and not is_job_runnable(raw_current)
+                and not _held_by_recorded_pause(raw_current, record.get('pause_recorded'))
+            )
+            if operator_paused and state['status'] in {'missing', 'queued'}:
+                if state['status'] == 'queued':
+                    cancel_receipt = {
+                        'session_id': state.get('session_id') or (record.get('receipt') or {}).get('session_id'),
+                        'admission_id': state.get('admission_id') or (record.get('receipt') or {}).get('admission_id'),
+                    }
+                    if cancel_receipt['session_id'] and cancel_receipt['admission_id']:
+                        owner_now = owner_for_home(get_hermes_home())
+                        async def _cancel_queued():
+                            if owner_now is not None:
+                                return await operation(owner_now[0], 'cancel', cancel_receipt)
+                            async with connect_gateway() as client:
+                                return await client.rpc('cron.cancel', **cancel_receipt)
+                        if owner_now is not None:
+                            asyncio.run_coroutine_threadsafe(_cancel_queued(), owner_now[1]).result(timeout=20)
+                        else:
+                            asyncio.run(_cancel_queued())
+                release_paused_job_claims(params['job_id'])
+                recover_receipted_execution(
+                    params['request_id'],
+                    params['job_id'],
+                    success=False,
+                    error='Fire claim lost: job is paused/disabled; execution was not started.',
+                )
+                journal.unlink(missing_ok=True)
+                continue
+            if (
+                state['status'] == 'terminal'
+                and isinstance(state.get('result'), (list, tuple))
+                and len(state['result']) >= 4
+                and not state['result'][0]
+                and state['result'][3] == NOT_RUNNABLE_ERROR
+            ):
+                release_paused_job_claims(params['job_id'])
+                recover_receipted_execution(
+                    params['request_id'],
+                    params['job_id'],
+                    success=False,
+                    error='Fire claim lost: job is paused/disabled; execution was not started.',
+                )
+                journal.unlink(missing_ok=True)
                 continue
             if state['status'] == 'missing':
                 # The owner holds no admission for this fire: a definite non-admission, booked as
