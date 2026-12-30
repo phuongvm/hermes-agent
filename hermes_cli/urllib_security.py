@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from dataclasses import dataclass
 import asyncio
 import copy
-import functools
 import http.client
 import logging
 import ssl
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -30,50 +27,17 @@ _DNS_TIMEOUT_RETRY_MAX_ATTEMPTS = 1
 _DNS_TIMEOUT_RETRY_BACKOFF_S = 0.25
 _DNS_TIMEOUT_RETRY_MIN_REMAINING_S = 1.0
 _DNS_TIMEOUT_MSG_PREFIX = "DNS resolution timed out for "
-_EXCEPTION_PROVENANCE_MAX = 128
+_HTTPS_HANDLER_CLS = getattr(urllib.request, "HTTPSHandler", None)
+_ORIG_ABSTRACT_DO_OPEN = urllib.request.AbstractHTTPHandler.do_open
+_ORIG_HTTP_HANDLER_OPEN = urllib.request.HTTPHandler.http_open
+_ORIG_HTTPS_HANDLER_OPEN = getattr(_HTTPS_HANDLER_CLS, "https_open", None) if _HTTPS_HANDLER_CLS is not None else None
 _STOCK_HTTP_CONNECTION_CLASSES: tuple[type, ...] = tuple(
     cls
     for cls in (http.client.HTTPConnection, getattr(http.client, "HTTPSConnection", None))
     if isinstance(cls, type)
 )
-_STOCK_STDLIB_HTTP_HANDLER_CLASSES: tuple[type, ...] = tuple(
-    cls
-    for cls in (urllib.request.HTTPHandler, getattr(urllib.request, "HTTPSHandler", None))
-    if isinstance(cls, type)
-)
 _urllib_clock = time.monotonic
 _urllib_sleep = time.sleep
-_ATTEMPT_PROVENANCE_LOCAL = threading.local()
-_ATTEMPT_HOOK_LOCK = threading.Lock()
-_EXCEPTION_PROVENANCE_LOCK = threading.Lock()
-_ACTIVE_OPEN_WITH_COUNT = 0
-_TRANSPORT_ACTIVITY_LOCK = threading.Lock()
-_TRANSPORT_ACTIVITY_SEQ = 0
-
-
-@dataclass(frozen=True, slots=True)
-class _ExceptionProvenanceRecord:
-    """Named provenance record tracking the originating opener and thread of a DNS timeout."""
-
-    exception: BaseException
-    opener_id: int
-    thread_ident: int
-    terminal: bool
-
-
-_EXCEPTION_PROVENANCE_RING: OrderedDict[int, _ExceptionProvenanceRecord] = OrderedDict()
-
-
-def _bump_transport_activity_seq() -> int:
-    global _TRANSPORT_ACTIVITY_SEQ
-    with _TRANSPORT_ACTIVITY_LOCK:
-        _TRANSPORT_ACTIVITY_SEQ += 1
-        return _TRANSPORT_ACTIVITY_SEQ
-
-
-def _get_transport_activity_seq() -> int:
-    with _TRANSPORT_ACTIVITY_LOCK:
-        return _TRANSPORT_ACTIVITY_SEQ
 
 
 def url_origin(url: str) -> tuple[str, str, int | None]:
@@ -189,20 +153,14 @@ class _AttemptBoundaryTracker(urllib.request.BaseHandler):
         self._expected_method = ""
         self._active_wire_request: urllib.request.Request | None = None
         self._requests_started = 0
-        self._transport_dials = 0
         self._response_received = False
-        self._foreign_request_seen = False
-        self._bytes_sent = False
 
     def bind_attempt_request(self, request: urllib.request.Request) -> None:
         self._expected_url = request.full_url
         self._expected_method = request.get_method()
         self._active_wire_request = request
         self._requests_started = 0
-        self._transport_dials = 0
         self._response_received = False
-        self._foreign_request_seen = False
-        self._bytes_sent = False
 
     def record_sanitized_wire_request(self, request: urllib.request.Request) -> None:
         if (
@@ -217,29 +175,16 @@ class _AttemptBoundaryTracker(urllib.request.BaseHandler):
         return (
             self._requests_started == 1
             and not self._response_received
-            and not self._foreign_request_seen
-            and not self._bytes_sent
             and request is self._active_wire_request
             and request.full_url == self._expected_url
             and request.get_method() == self._expected_method
         )
 
-    def mark_foreign_request(self) -> None:
-        self._foreign_request_seen = True
-
     def clear_attempt_references(self) -> None:
         self._active_wire_request = None
 
-    def record_bytes_sent(self) -> None:
-        self._bytes_sent = True
-
     def passed_preconnect_boundary(self) -> bool:
-        return (
-            self._response_received
-            or self._requests_started > 1
-            or self._foreign_request_seen
-            or self._bytes_sent
-        )
+        return self._response_received or self._requests_started != 1
 
     def _on_request(self, request: urllib.request.Request):
         self._requests_started += 1
@@ -247,7 +192,6 @@ class _AttemptBoundaryTracker(urllib.request.BaseHandler):
 
     def _on_response(self, _request: urllib.request.Request, response):
         self._response_received = True
-        _bump_transport_activity_seq()
         return response
 
     http_request = _on_request
@@ -293,7 +237,24 @@ def _resolved_https_context() -> ssl.SSLContext | None:
     return None
 
 
+def _is_unmodified_stock_proxy_handler(handler: Any) -> bool:
+    if type(handler) is not urllib.request.ProxyHandler:
+        return False
+    inst_vars = vars(handler)
+    if "proxy_open" in inst_vars:
+        return False
+    for attr, val in inst_vars.items():
+        if attr == "proxies":
+            continue
+        if attr.endswith("_open"):
+            qualname = getattr(val, "__qualname__", "")
+            if not (callable(val) and "ProxyHandler.__init__" in qualname):
+                return False
+    return True
+
+
 def _with_loopback_bypass(handler):
+    is_stock_proxy = _is_unmodified_stock_proxy_handler(handler)
     cloned = copy.copy(handler)
     if isinstance(cloned, urllib.request.ProxyHandler) and hasattr(cloned, "http_open"):
         proxy_http_open = cloned.http_open
@@ -304,15 +265,28 @@ def _with_loopback_bypass(handler):
             return proxy_http_open(request)
 
         cloned.http_open = http_open
+    if is_stock_proxy:
+        cloned._hermes_stock_proxy = True  # type: ignore[attr-defined]
     return cloned
 
 
-def _is_stock_stdlib_transport(handler: Any) -> bool:
-    cls = type(handler)
-    if not any(cls is stock_cls for stock_cls in _STOCK_STDLIB_HTTP_HANDLER_CLASSES):
+def _is_unmodified_stock_transport_handler(handler: Any, scheme: str) -> bool:
+    if urllib.request.AbstractHTTPHandler.do_open is not _ORIG_ABSTRACT_DO_OPEN:
         return False
     inst_vars = vars(handler)
-    return not any(attr in inst_vars for attr in ("http_open", "https_open", "do_open"))
+    if scheme == "http":
+        return (
+            type(handler) is urllib.request.HTTPHandler
+            and urllib.request.HTTPHandler.http_open is _ORIG_HTTP_HANDLER_OPEN
+            and not any(attr in inst_vars for attr in ("http_open", "do_open"))
+        )
+    if scheme == "https" and _HTTPS_HANDLER_CLS is not None:
+        return (
+            type(handler) is _HTTPS_HANDLER_CLS
+            and getattr(_HTTPS_HANDLER_CLS, "https_open", None) is _ORIG_HTTPS_HANDLER_OPEN
+            and not any(attr in inst_vars for attr in ("https_open", "do_open"))
+        )
+    return False
 
 
 def _is_stock_http_connection_class(http_class: Any) -> bool:
@@ -401,44 +375,16 @@ def open_tls_or_loopback_url(request: urllib.request.Request, *, timeout: float)
     return _open_with(_secure_opener_from_installed_policy(request.full_url, redirect_handler=redirects), request, timeout)
 
 
-class _AttemptProvenanceFrame:
-    """Thread-local per-attempt provenance guard watching transport dials, sends, and nested opens."""
+@dataclass(slots=True)
+class _StockPreconnectState:
+    """Request-scoped pre-connect evidence captured solely from a cloned stock HTTP/HTTPS handler."""
 
-    __slots__ = (
-        "bytes_sent",
-        "expected_method",
-        "foreign_request_seen",
-        "nested_open_seen",
-        "opener",
-        "owned_http_handler_ids",
-        "primary_do_open_count",
-        "root_open_seen",
-        "stock_http_handler_ids",
-        "tracker",
-        "transport_activity_seq_start",
-        "unconnected_send_count",
-        "verified_stock_do_open_exc",
-    )
-
-    def __init__(self, opener: Any, request: urllib.request.Request) -> None:
-        self.opener = opener
-        self.expected_method = request.get_method()
-        self.tracker = _find_opener_attempt_tracker(opener)
-        opener_handlers = getattr(opener, "handlers", ())
-        self.owned_http_handler_ids = frozenset(
-            id(h) for h in opener_handlers if isinstance(h, urllib.request.AbstractHTTPHandler)
-        )
-        self.stock_http_handler_ids = frozenset(
-            id(h) for h in opener_handlers if _is_stock_stdlib_transport(h)
-        )
-        self.root_open_seen = False
-        self.nested_open_seen = False
-        self.bytes_sent = False
-        self.foreign_request_seen = False
-        self.primary_do_open_count = 0
-        self.unconnected_send_count = 0
-        self.transport_activity_seq_start = _get_transport_activity_seq()
-        self.verified_stock_do_open_exc: urllib.error.URLError | None = None
+    do_open_calls: int = 0
+    connect_entered: int = 0
+    connected: bool = False
+    bytes_sent: bool = False
+    foreign_request_seen: bool = False
+    preconnect_reason: BaseException | None = None
 
 
 def _find_opener_attempt_tracker(opener: Any) -> _AttemptBoundaryTracker | None:
@@ -448,294 +394,79 @@ def _find_opener_attempt_tracker(opener: Any) -> _AttemptBoundaryTracker | None:
     return None
 
 
-def _record_opener_open_on_stack(opener_instance: Any) -> None:
-    seq = _bump_transport_activity_seq()
-    stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
-    if not stack:
-        return
-    for ancestor in stack[:-1]:
-        ancestor.nested_open_seen = True
-    frame = stack[-1]
-    if opener_instance is frame.opener and not frame.root_open_seen:
-        frame.root_open_seen = True
-        frame.transport_activity_seq_start = seq
-    else:
-        frame.nested_open_seen = True
-
-
-def _mark_stack_bytes_sent() -> None:
-    stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
-    if not stack:
-        return
-    for active_frame in stack:
-        active_frame.bytes_sent = True
-        if active_frame.tracker is not None:
-            active_frame.tracker.record_bytes_sent()
-
-
-def _begin_tracked_do_open(
-    handler_self: Any,
-    req: urllib.request.Request,
-) -> tuple[_AttemptProvenanceFrame | None, bool]:
-    stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
-    if not stack:
-        _bump_transport_activity_seq()
-        return None, False
-    top = stack[-1]
-    is_primary = (
-        id(handler_self) in top.owned_http_handler_ids
-        and top.primary_do_open_count == 0
-        and not top.nested_open_seen
-        and not top.bytes_sent
-        and not top.foreign_request_seen
-        and top.tracker is not None
-        and top.tracker.matches_active_wire_request(req)
-    )
-    if not is_primary:
-        for active_frame in stack:
-            active_frame.foreign_request_seen = True
-        if top.tracker is not None:
-            top.tracker.mark_foreign_request()
-        _bump_transport_activity_seq()
-        return None, False
-    top.primary_do_open_count += 1
-    pre_clean = _get_transport_activity_seq() == top.transport_activity_seq_start
-    return top, pre_clean
-
-
-def _finish_primary_do_open_failure(
-    frame: _AttemptProvenanceFrame,
-    handler_self: Any,
-    http_class: Any,
-    exc: urllib.error.URLError,
-    *,
-    pre_clean: bool,
-) -> None:
-    if (
-        pre_clean
-        and id(handler_self) in frame.stock_http_handler_ids
-        and _is_stock_http_connection_class(http_class)
-        and not frame.bytes_sent
-        and not frame.foreign_request_seen
-        and not frame.nested_open_seen
-        and (frame.tracker is None or not frame.tracker.passed_preconnect_boundary())
-    ):
-        frame.verified_stock_do_open_exc = exc
-
-
-def _before_http_connection_send(conn: Any) -> None:
-    if getattr(conn, "sock", None) is not None:
-        _mark_stack_bytes_sent()
-        _bump_transport_activity_seq()
-        return
-    stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
-    if not stack:
-        return
-    top = stack[-1]
-    top.unconnected_send_count += 1
-    conn_method = getattr(conn, "_method", None)
-    if top.unconnected_send_count > 1 or (
-        isinstance(conn_method, str)
-        and top.expected_method
-        and conn_method.upper() != top.expected_method.upper()
-    ):
-        for active_frame in stack:
-            active_frame.foreign_request_seen = True
-        if top.tracker is not None:
-            top.tracker.mark_foreign_request()
-        _bump_transport_activity_seq()
-
-
-def _after_http_connection_send(conn: Any) -> None:
-    if getattr(conn, "sock", None) is not None:
-        _mark_stack_bytes_sent()
-        _bump_transport_activity_seq()
-
-
-def _is_dns_timeout_reason(reason: Any) -> bool:
-    if not isinstance(reason, TimeoutError):
-        return False
-    return bool(
-        getattr(reason, "_hermes_dns_timeout", False)
-        or getattr(reason, "_hermes_dns_host", None) is not None
-        or str(reason).startswith(_DNS_TIMEOUT_MSG_PREFIX)
-    )
-
-
-def _enter_open_with_provenance_scope() -> None:
-    global _ACTIVE_OPEN_WITH_COUNT
-    with _EXCEPTION_PROVENANCE_LOCK:
-        _ACTIVE_OPEN_WITH_COUNT += 1
-
-
-def _exit_open_with_provenance_scope() -> None:
-    global _ACTIVE_OPEN_WITH_COUNT
-    with _EXCEPTION_PROVENANCE_LOCK:
-        _ACTIVE_OPEN_WITH_COUNT = max(0, _ACTIVE_OPEN_WITH_COUNT - 1)
-        if _ACTIVE_OPEN_WITH_COUNT == 0:
-            _EXCEPTION_PROVENANCE_RING.clear()
-
-
-def _record_single_exc_origin_locked(
-    err: BaseException,
-    opener_id: int,
-    thread_ident: int,
-    *,
-    terminal: bool,
-) -> None:
-    key = id(err)
-    existing = _EXCEPTION_PROVENANCE_RING.get(key)
-    if existing is not None and existing.exception is err:
-        _EXCEPTION_PROVENANCE_RING.move_to_end(key)
-        if terminal and not existing.terminal:
-            _EXCEPTION_PROVENANCE_RING[key] = _ExceptionProvenanceRecord(
-                exception=err,
-                opener_id=existing.opener_id,
-                thread_ident=existing.thread_ident,
-                terminal=True,
-            )
-        return
-    _EXCEPTION_PROVENANCE_RING.pop(key, None)
-    while len(_EXCEPTION_PROVENANCE_RING) >= _EXCEPTION_PROVENANCE_MAX:
-        _EXCEPTION_PROVENANCE_RING.popitem(last=False)
-    _EXCEPTION_PROVENANCE_RING[key] = _ExceptionProvenanceRecord(
-        exception=err,
-        opener_id=opener_id,
-        thread_ident=thread_ident,
-        terminal=terminal,
-    )
-
-
-def _record_urlerror_provenance(exc: urllib.error.URLError, opener_instance: Any, *, terminal: bool) -> None:
-    if isinstance(exc, urllib.error.HTTPError):
-        return
-    reason = getattr(exc, "reason", None)
-    if not _is_dns_timeout_reason(reason):
-        return
-    opener_id = id(opener_instance)
-    thread_ident = threading.get_ident()
-    with _EXCEPTION_PROVENANCE_LOCK:
-        if _ACTIVE_OPEN_WITH_COUNT <= 0:
-            return
-        _record_single_exc_origin_locked(exc, opener_id, thread_ident, terminal=terminal)
-        if isinstance(reason, BaseException):
-            _record_single_exc_origin_locked(reason, opener_id, thread_ident, terminal=terminal)
-
-
-def _lookup_exc_provenance_locked(err: BaseException) -> _ExceptionProvenanceRecord | None:
-    entry = _EXCEPTION_PROVENANCE_RING.get(id(err))
-    if entry is not None and entry.exception is err:
-        return entry
+def _find_winning_stock_transport_handler(opener: Any, scheme: str) -> Any | None:
+    if scheme not in ("http", "https"):
+        return None
+    handle_open_map = getattr(opener, "handle_open", None)
+    if not isinstance(handle_open_map, dict):
+        return None
+    for handler in handle_open_map.get(scheme, ()):
+        if getattr(handler, "_hermes_stock_proxy", False):
+            continue
+        if _is_unmodified_stock_transport_handler(handler, scheme):
+            return handler
+        return None
     return None
 
 
-def _exception_owned_by_current_attempt(exc: urllib.error.URLError, opener: Any) -> bool:
-    opener_id = id(opener)
-    current_tid = threading.get_ident()
-    reason = getattr(exc, "reason", None)
-    with _EXCEPTION_PROVENANCE_LOCK:
-        records = [_lookup_exc_provenance_locked(exc)]
-        if isinstance(reason, BaseException):
-            records.append(_lookup_exc_provenance_locked(reason))
-    for rec in records:
-        if rec is None:
-            continue
-        if rec.terminal or rec.opener_id != opener_id or rec.thread_ident != current_tid:
-            return False
-    return getattr(reason, "_hermes_origin_thread_ident", current_tid) == current_tid
+def _make_tracked_connection_class(http_class: type, state: _StockPreconnectState) -> type:
+    class _TrackedConnection(http_class):  # type: ignore[valid-type,misc]
+        def connect(self):
+            state.connect_entered += 1
+            try:
+                result = super().connect()
+            except BaseException as connect_exc:
+                if (
+                    state.connect_entered == 1
+                    and not state.connected
+                    and not state.bytes_sent
+                    and getattr(self, "sock", None) is None
+                ):
+                    state.preconnect_reason = connect_exc
+                raise
+            state.connected = True
+            return result
 
+        def send(self, data):
+            if getattr(self, "sock", None) is not None:
+                state.bytes_sent = True
+            try:
+                return super().send(data)
+            finally:
+                if getattr(self, "sock", None) is not None:
+                    state.bytes_sent = True
 
-def _install_opener_open_hook_locked() -> None:
-    if getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False):
-        return
-    orig_open = urllib.request.OpenerDirector.open
-
-    @functools.wraps(orig_open)
-    def _tracked_opener_open(self, *args, **kwargs):
-        _record_opener_open_on_stack(self)
-        try:
-            response = orig_open(self, *args, **kwargs)
-        except urllib.error.URLError as exc:
-            _record_urlerror_provenance(exc, self, terminal=False)
-            raise
-        _bump_transport_activity_seq()
-        return response
-
-    _tracked_opener_open._hermes_attempt_hook = True  # type: ignore[attr-defined]
-    urllib.request.OpenerDirector.open = _tracked_opener_open  # type: ignore[method-assign]
-
-
-def _install_do_open_hook_locked() -> None:
-    if getattr(urllib.request.AbstractHTTPHandler.do_open, "_hermes_attempt_hook", False):
-        return
-    orig_do_open = urllib.request.AbstractHTTPHandler.do_open
-
-    @functools.wraps(orig_do_open)
-    def _tracked_do_open(self, http_class, req, **http_conn_args):
-        top, pre_clean = _begin_tracked_do_open(self, req)
-        if top is None:
-            return orig_do_open(self, http_class, req, **http_conn_args)
-        try:
-            return orig_do_open(self, http_class, req, **http_conn_args)
-        except urllib.error.URLError as exc:
-            _finish_primary_do_open_failure(top, self, http_class, exc, pre_clean=pre_clean)
-            raise
-
-    _tracked_do_open._hermes_attempt_hook = True  # type: ignore[attr-defined]
-    urllib.request.AbstractHTTPHandler.do_open = _tracked_do_open  # type: ignore[method-assign]
-
-
-def _install_http_send_hook_locked() -> None:
-    if getattr(http.client.HTTPConnection.send, "_hermes_attempt_hook", False):
-        return
-    orig_send = http.client.HTTPConnection.send
-
-    @functools.wraps(orig_send)
-    def _instance_send(self, data):
-        _before_http_connection_send(self)
-        try:
-            return orig_send(self, data)
-        finally:
-            _after_http_connection_send(self)
-
-    _instance_send._hermes_attempt_hook = True  # type: ignore[attr-defined]
-    http.client.HTTPConnection.send = _instance_send  # type: ignore[method-assign]
-
-
-def _ensure_attempt_provenance_hooks() -> None:
-    if (
-        getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False)
-        and getattr(urllib.request.AbstractHTTPHandler.do_open, "_hermes_attempt_hook", False)
-        and getattr(http.client.HTTPConnection.send, "_hermes_attempt_hook", False)
-    ):
-        return
-    with _ATTEMPT_HOOK_LOCK:
-        _install_opener_open_hook_locked()
-        _install_do_open_hook_locked()
-        _install_http_send_hook_locked()
+    return _TrackedConnection
 
 
 def _run_tracked_open_attempt(
     opener: Any,
     request: urllib.request.Request,
     timeout: Any,
-    frame: _AttemptProvenanceFrame,
+    tracker: _AttemptBoundaryTracker | None,
+    stock_handler: Any | None,
+    state: _StockPreconnectState,
 ):
-    _ensure_attempt_provenance_hooks()
-    stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
-    if stack is None:
-        stack = []
-        _ATTEMPT_PROVENANCE_LOCAL.stack = stack
-    for ancestor in stack:
-        ancestor.nested_open_seen = True
-    stack.append(frame)
+    if stock_handler is None or tracker is None:
+        return opener.open(request, timeout=timeout)
+
+    def _tracked_do_open(http_class, req, **http_conn_args):
+        state.do_open_calls += 1
+        if (
+            state.do_open_calls != 1
+            or not _is_stock_http_connection_class(http_class)
+            or not tracker.matches_active_wire_request(req)
+        ):
+            state.foreign_request_seen = True
+            return _ORIG_ABSTRACT_DO_OPEN(stock_handler, http_class, req, **http_conn_args)
+        tracked_cls = _make_tracked_connection_class(http_class, state)
+        return _ORIG_ABSTRACT_DO_OPEN(stock_handler, tracked_cls, req, **http_conn_args)
+
+    stock_handler.do_open = _tracked_do_open
     try:
         return opener.open(request, timeout=timeout)
     finally:
-        if stack and stack[-1] is frame:
-            stack.pop()
-        elif frame in stack:
-            stack.remove(frame)
+        vars(stock_handler).pop("do_open", None)
 
 
 def _on_running_event_loop() -> bool:
@@ -746,33 +477,27 @@ def _on_running_event_loop() -> bool:
     return True
 
 
-def _opener_passed_preconnect_boundary(
+def _verified_stock_preconnect_failure(
     opener: Any,
-    frame: _AttemptProvenanceFrame,
+    tracker: _AttemptBoundaryTracker | None,
+    state: _StockPreconnectState,
     exc: urllib.error.URLError,
 ) -> bool:
-    if frame.nested_open_seen or frame.bytes_sent or frame.foreign_request_seen:
-        return True
+    if tracker is None or tracker.passed_preconnect_boundary():
+        return False
     for handler in getattr(opener, "handlers", ()):
         if isinstance(handler, SafeCredentialRedirectHandler) and handler._redirect_seen:
-            return True
-        if isinstance(handler, _AttemptBoundaryTracker) and handler.passed_preconnect_boundary():
-            return True
-    if frame.verified_stock_do_open_exc is exc:
-        return False
-    return _get_transport_activity_seq() != frame.transport_activity_seq_start
-
-
-def _bind_opener_attempt_trackers(opener: Any, request: urllib.request.Request) -> None:
-    for handler in getattr(opener, "handlers", ()):
-        if isinstance(handler, _AttemptBoundaryTracker):
-            handler.bind_attempt_request(request)
-
-
-def _clear_opener_attempt_trackers(opener: Any) -> None:
-    for handler in getattr(opener, "handlers", ()):
-        if isinstance(handler, _AttemptBoundaryTracker):
-            handler.clear_attempt_references()
+            return False
+    reason = getattr(exc, "reason", None)
+    return (
+        reason is not None
+        and reason is state.preconnect_reason
+        and state.do_open_calls == 1
+        and state.connect_entered == 1
+        and not state.connected
+        and not state.bytes_sent
+        and not state.foreign_request_seen
+    )
 
 
 def _normalize_dns_host(host: Any) -> str:
@@ -818,16 +543,15 @@ def _clear_host_dns_timeout_negative_cache(host: str) -> None:
 
 def _is_eligible_for_dns_retry(
     opener: Any,
-    frame: _AttemptProvenanceFrame,
+    tracker: _AttemptBoundaryTracker | None,
+    state: _StockPreconnectState,
     request: urllib.request.Request,
     exc: urllib.error.URLError,
     expected_host: str,
 ) -> bool:
     if _on_running_event_loop():
         return False
-    if not _exception_owned_by_current_attempt(exc, opener):
-        return False
-    if _opener_passed_preconnect_boundary(opener, frame, exc):
+    if not _verified_stock_preconnect_failure(opener, tracker, state, exc):
         return False
     if not _is_pre_connect_dns_timeout_for_host(exc, expected_host):
         return False
@@ -862,19 +586,28 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
     has_numeric_timeout = is_numeric_timeout and timeout > 0
     deadline = (_urllib_clock() + float(timeout)) if has_numeric_timeout else None
     try:
-        expected_host = url_origin(request.full_url)[1]
+        scheme, expected_host, _port = url_origin(request.full_url)
     except ValueError:
-        expected_host = ""
+        scheme, expected_host = "", ""
 
+    tracker = _find_opener_attempt_tracker(opener)
+    stock_handler = _find_winning_stock_transport_handler(opener, scheme)
     attempt = 0
     current_timeout = timeout
-    _enter_open_with_provenance_scope()
     try:
         while True:
-            _bind_opener_attempt_trackers(opener, request)
-            frame = _AttemptProvenanceFrame(opener, request)
+            if tracker is not None:
+                tracker.bind_attempt_request(request)
+            state = _StockPreconnectState()
             try:
-                return _run_tracked_open_attempt(opener, request, current_timeout, frame)
+                return _run_tracked_open_attempt(
+                    opener,
+                    request,
+                    current_timeout,
+                    tracker,
+                    stock_handler,
+                    state,
+                )
             except urllib.error.HTTPError:
                 raise
             except urllib.error.URLError as exc:
@@ -882,15 +615,13 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                     attempt < _DNS_TIMEOUT_RETRY_MAX_ATTEMPTS
                     and not is_bool_timeout
                     and not (is_numeric_timeout and not has_numeric_timeout)
-                    and _is_eligible_for_dns_retry(opener, frame, request, exc, expected_host)
+                    and _is_eligible_for_dns_retry(opener, tracker, state, request, exc, expected_host)
                 )
-                frame.verified_stock_do_open_exc = None
+                state.preconnect_reason = None
                 if not eligible:
-                    _record_urlerror_provenance(exc, opener, terminal=True)
                     raise
                 budget_ok, retry_timeout = _compute_post_backoff_retry_timeout(deadline, timeout)
                 if not budget_ok:
-                    _record_urlerror_provenance(exc, opener, terminal=True)
                     raise
                 _clear_host_dns_timeout_negative_cache(expected_host)
                 logger.warning(
@@ -901,8 +632,8 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 attempt += 1
                 current_timeout = retry_timeout
     finally:
-        _clear_opener_attempt_trackers(opener)
-        _exit_open_with_provenance_scope()
+        if tracker is not None:
+            tracker.clear_attempt_references()
 
 
 __all__ = [

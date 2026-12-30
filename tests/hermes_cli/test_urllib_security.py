@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import queue
 import socket
 import ssl
-from threading import Event, Thread
+from threading import Barrier, Lock, Thread
 from typing import Any
 import urllib.error
 import urllib.request
@@ -643,6 +643,36 @@ def _make_tagged_dns_timeout(host: str, message_host: str | None = None) -> Time
     return err
 
 
+_RAW_202_ACCEPTED = (
+    b"HTTP/1.1 202 Accepted\r\nContent-Length: 17\r\nConnection: close\r\n\r\n"
+    b'{"accepted":true}'
+)
+
+
+class _FakeRawHttpSocket:
+    """In-memory raw HTTP/1.1 socket seam for real stdlib HTTPHandler/HTTPSHandler wire tests."""
+
+    def __init__(self, raw_response: bytes, wire_log: list[bytes] | None = None, lock: Lock | None = None) -> None:
+        self._reply = io.BytesIO(raw_response)
+        self._wire_log = wire_log
+        self._lock = lock
+
+    def sendall(self, data: bytes) -> None:
+        if self._wire_log is None:
+            return
+        if self._lock is not None:
+            with self._lock:
+                self._wire_log.append(bytes(data))
+        else:
+            self._wire_log.append(bytes(data))
+
+    def makefile(self, mode: str = "rb", *_args, **_kwargs):
+        return self._reply
+
+    def close(self) -> None:
+        pass
+
+
 def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_cache_and_redacts_log(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -678,30 +708,25 @@ def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_
 
     monkeypatch.setattr(urllib_security, "_urllib_sleep", _fake_sleep, raising=False)
 
-    attempts: list[tuple[str, bytes | None, Any]] = []
+    connect_timeouts: list[Any] = []
+    wire_sent: list[bytes] = []
 
-    def _http_response(url: str, code: int = 200, body: bytes = b"", headers: dict[str, str] | None = None):
-        hdrs = email.message.Message()
-        for k, v in (headers or {}).items():
-            hdrs[k] = v
-        resp = urllib.response.addinfourl(io.BytesIO(body), hdrs, url, code=code)
-        resp.msg = "OK" if code == 200 else "Redirect"
-        return resp
+    def _flaky_https_connect(self) -> None:
+        connect_timeouts.append(self.timeout)
+        if len(connect_timeouts) == 1:
+            clock[0] += 3.0
+            raise _make_tagged_dns_timeout("relay.example", "Relay.Example.")
+        self.sock = _FakeRawHttpSocket(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n"
+            b'{"delivered":true}',
+            wire_sent,
+        )
 
-    class _FlakyDnsTransport(urllib.request.BaseHandler):
-        handler_order = 490
-
-        def https_open(self, req):
-            attempts.append((req.get_method(), req.data, req.timeout))
-            if len(attempts) == 1:
-                clock[0] += 3.0
-                raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example", "Relay.Example."))
-            return _http_response(req.full_url, 200, b'{"delivered":true}')
-
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _flaky_https_connect)
     monkeypatch.setattr(
         urllib.request,
         "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _FlakyDnsTransport()),
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
     )
 
     request = urllib.request.Request(
@@ -717,11 +742,12 @@ def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_
                 assert resp.read() == b'{"delivered":true}'
 
         assert slept == [0.25]
-        assert len(attempts) == 2
-        assert attempts[0] == ("POST", b'{"title":"ping"}', 15.0)
-        assert attempts[1][0] == "POST"
-        assert attempts[1][1] == b'{"title":"ping"}'
-        assert attempts[1][2] == pytest.approx(11.75)
+        assert len(connect_timeouts) == 2
+        assert connect_timeouts[0] == 15.0
+        assert connect_timeouts[1] == pytest.approx(11.75)
+        raw_wire = b"".join(wire_sent)
+        assert raw_wire.startswith(b"POST /v1/push?token=super-secret-query&device=xyz HTTP/1.1\r\n")
+        assert raw_wire.count(b'{"title":"ping"}') == 1
 
         with hb._DNS_CACHE_LOCK:
             assert (("Relay.Example.", 443), 0, socket.SOCK_STREAM) not in hb._DNS_CACHE
@@ -736,20 +762,13 @@ def test_off_loop_post_bytes_retries_once_on_preconnect_dns_timeout_clears_host_
 
         # Verify max 1 retry cap + socket._GLOBAL_DEFAULT_TIMEOUT sentinel handling on open_tls_or_loopback_url.
         slept.clear()
-        sentinel_calls = []
+        sentinel_calls: list[Any] = []
 
-        class _AlwaysDnsTimeoutTransport(urllib.request.BaseHandler):
-            handler_order = 490
+        def _always_timeout_https_connect(self) -> None:
+            sentinel_calls.append(self.timeout)
+            raise TimeoutError("DNS resolution timed out for relay.example")
 
-            def https_open(self, req):
-                sentinel_calls.append(req.timeout)
-                raise urllib.error.URLError(TimeoutError("DNS resolution timed out for relay.example"))
-
-        monkeypatch.setattr(
-            urllib.request,
-            "_opener",
-            urllib.request.build_opener(urllib.request.ProxyHandler({}), _AlwaysDnsTimeoutTransport()),
-        )
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", _always_timeout_https_connect)
         req_sentinel = urllib.request.Request("https://relay.example/v1/register", method="GET")
         with pytest.raises(urllib.error.URLError):
             open_tls_or_loopback_url(req_sentinel, timeout=socket._GLOBAL_DEFAULT_TIMEOUT)  # type: ignore[arg-type]
@@ -765,17 +784,15 @@ def test_running_event_loop_performs_zero_dns_timeout_retries(monkeypatch: pytes
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     calls = {"n": 0}
 
-    class _DnsTimeoutTransport(urllib.request.BaseHandler):
-        handler_order = 490
+    def _timeout_connect(self) -> None:
+        calls["n"] += 1
+        raise _make_tagged_dns_timeout("relay.example")
 
-        def https_open(self, req):
-            calls["n"] += 1
-            raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example"))
-
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _timeout_connect)
     monkeypatch.setattr(
         urllib.request,
         "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _DnsTimeoutTransport()),
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
     )
 
     async def _invoke_on_loop() -> None:
@@ -809,23 +826,24 @@ def test_redirect_hop_dns_timeout_performs_zero_retries(
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     calls: list[str] = []
 
-    class _RedirectThenDnsTimeoutTransport(urllib.request.BaseHandler):
-        handler_order = 490
+    def _redirect_then_timeout_connect(self) -> None:
+        calls.append(self.host)
+        if len(calls) == 1:
+            raw_redirect = (
+                f"HTTP/1.1 {redirect_code} Redirect\r\n"
+                f"Location: {redirect_target}\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            self.sock = _FakeRawHttpSocket(raw_redirect)
+            return
+        raise _make_tagged_dns_timeout(timeout_host)
 
-        def https_open(self, req):
-            calls.append(req.full_url)
-            if len(calls) == 1:
-                hdrs = email.message.Message()
-                hdrs["Location"] = redirect_target
-                resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=redirect_code)
-                resp.msg = "Redirect"
-                return resp
-            raise urllib.error.URLError(_make_tagged_dns_timeout(timeout_host))
-
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _redirect_then_timeout_connect)
     monkeypatch.setattr(
         urllib.request,
         "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _RedirectThenDnsTimeoutTransport()),
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
     )
     req = urllib.request.Request("https://relay.example.test/step1", method="GET")
     with pytest.raises(urllib.error.URLError):
@@ -851,17 +869,15 @@ def test_mismatched_timed_out_host_performs_zero_retries(monkeypatch: pytest.Mon
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     calls = {"n": 0}
 
-    class _MismatchedHostDnsTransport(urllib.request.BaseHandler):
-        handler_order = 490
+    def _mismatched_host_connect(self) -> None:
+        calls["n"] += 1
+        raise _make_tagged_dns_timeout("proxy.other.test", "relay.example.test")
 
-        def https_open(self, req):
-            calls["n"] += 1
-            raise urllib.error.URLError(_make_tagged_dns_timeout("proxy.other.test", "relay.example.test"))
-
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _mismatched_host_connect)
     monkeypatch.setattr(
         urllib.request,
         "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _MismatchedHostDnsTransport()),
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
     )
     req = urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST")
     with pytest.raises(urllib.error.URLError):
@@ -879,29 +895,29 @@ def test_non_dns_timeout_errors_perform_zero_retries(
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     calls = {"n": 0}
 
-    class _FailingTransport(urllib.request.BaseHandler):
-        handler_order = 490
+    def _non_dns_connect(self) -> None:
+        calls["n"] += 1
+        if failure_kind == "http_503":
+            self.sock = _FakeRawHttpSocket(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            return
+        if failure_kind == "gaierror":
+            raise socket.gaierror(socket.EAI_NONAME, "nxdomain")
+        if failure_kind == "tcp_timeout":
+            raise TimeoutError("timed out")
+        self.sock = _FakeRawHttpSocket(
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: http://evil.example.test/cleartext\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
 
-        def https_open(self, req):
-            calls["n"] += 1
-            if failure_kind == "http_503":
-                raise urllib.error.HTTPError(
-                    req.full_url, 503, "Service Unavailable", email.message.Message(), io.BytesIO(b"")
-                )
-            if failure_kind == "gaierror":
-                raise urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "nxdomain"))
-            if failure_kind == "tcp_timeout":
-                raise urllib.error.URLError(TimeoutError("timed out"))
-            hdrs = email.message.Message()
-            hdrs["Location"] = "http://evil.example.test/cleartext"
-            resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=302)
-            resp.msg = "Found"
-            return resp
-
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _non_dns_connect)
     monkeypatch.setattr(
         urllib.request,
         "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _FailingTransport()),
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
     )
     req = urllib.request.Request("https://relay.example.test/v1/push")
     expected_exc = urllib.error.HTTPError if failure_kind == "http_503" else urllib.error.URLError
@@ -922,18 +938,16 @@ def test_tight_timeout_budget_and_streaming_body_perform_zero_retries(
 
     calls = {"n": 0, "elapsed": 0.0}
 
-    class _DnsTimeoutTransport(urllib.request.BaseHandler):
-        handler_order = 490
+    def _timed_dns_timeout_connect(self) -> None:
+        calls["n"] += 1
+        clock[0] += calls["elapsed"]
+        raise _make_tagged_dns_timeout("relay.example.test")
 
-        def https_open(self, req):
-            calls["n"] += 1
-            clock[0] += calls["elapsed"]
-            raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
-
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _timed_dns_timeout_connect)
     monkeypatch.setattr(
         urllib.request,
         "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _DnsTimeoutTransport()),
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
     )
 
     # 1. Remaining budget after Attempt 1 is 4.0 - 2.80 = 1.20s (< 1.25s required).
@@ -982,17 +996,17 @@ def test_cross_origin_credential_stripping_preserved_across_dns_timeout_retry(
     _RecordingHandler.redirect_status = 302
     _RecordingHandler.redirect_to = f"http://localhost:{sink.server_port}/sink"
 
-    real_http_handler = urllib.request.HTTPHandler()
+    orig_http_connect = http.client.HTTPConnection.connect
     attempts = {"n": 0}
 
-    class _FirstAttemptDnsTimeoutHTTPHandler(urllib.request.HTTPHandler):
-        def http_open(self, req):
-            attempts["n"] += 1
-            if attempts["n"] == 1:
-                raise urllib.error.URLError(_make_tagged_dns_timeout("127.0.0.1"))
-            return real_http_handler.http_open(req)
+    def _first_attempt_dns_timeout_connect(self) -> None:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise _make_tagged_dns_timeout("127.0.0.1")
+        orig_http_connect(self)
 
-    installed = urllib.request.build_opener(_FirstAttemptDnsTimeoutHTTPHandler())
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", _first_attempt_dns_timeout_connect)
+    installed = urllib.request.build_opener(urllib.request.HTTPHandler())
     installed.addheaders = [("X-Opener-Secret", "must-not-cross-on-retry")]
     monkeypatch.setattr(urllib.request, "_opener", installed)
     try:
@@ -1032,20 +1046,19 @@ def test_accepted_post_never_replays_when_response_processor_follow_up_hits_dns_
     """Codex v4 A2-B1: Once transport returns an HTTP response (e.g. 202 Accepted on POST /push), a same-host DNS timeout inside a response processor MUST NOT replay the accepted POST."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
-    seen_requests: list[tuple[str, str]] = []
+    wire_sent: list[bytes] = []
+    connect_calls = {"n": 0}
 
-    class _PushTransport(urllib.request.BaseHandler):
-        handler_order = 490
-
-        def https_open(self, req):
-            seen_requests.append((req.get_method(), req.full_url))
-            if req.full_url.endswith("/push"):
-                resp = urllib.response.addinfourl(
-                    io.BytesIO(b'{"accepted":true}'), email.message.Message(), req.full_url, code=202
-                )
-                resp.msg = "Accepted"
-                return resp
-            raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
+    def _push_202_then_status_timeout_connect(self) -> None:
+        connect_calls["n"] += 1
+        if connect_calls["n"] == 1:
+            self.sock = _FakeRawHttpSocket(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 17\r\nConnection: close\r\n\r\n"
+                b'{"accepted":true}',
+                wire_sent,
+            )
+            return
+        raise _make_tagged_dns_timeout("relay.example.test")
 
     class _FollowUpStatusProcessor(urllib.request.BaseHandler):
         # Run ahead of default response processors to prove ordering independence.
@@ -1059,12 +1072,13 @@ def test_accepted_post_never_replays_when_response_processor_follow_up_hits_dns_
                 raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
             return response
 
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _push_202_then_status_timeout_connect)
     monkeypatch.setattr(
         urllib.request,
         "_opener",
         urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
-            _PushTransport(),
+            urllib.request.HTTPSHandler(),
             _FollowUpStatusProcessor(),
         ),
     )
@@ -1079,8 +1093,7 @@ def test_accepted_post_never_replays_when_response_processor_follow_up_hits_dns_
         opener_fn(post_req, timeout=15.0)
 
     assert slept == []
-    push_posts = [m for m, u in seen_requests if u.endswith("/push")]
-    assert push_posts == ["POST"]
+    assert b"".join(wire_sent).count(b"POST /push HTTP/1.1") == 1
 
 
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
@@ -1264,25 +1277,9 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
     status_attempts = {"n": 0}
     status_recovers_on_child_retry = {"enabled": False}
 
-    class _FakeAcceptedSocket:
-        def __init__(self) -> None:
-            self._reply = io.BytesIO(
-                b"HTTP/1.1 202 Accepted\r\nContent-Length: 17\r\nConnection: close\r\n\r\n"
-                b'{"accepted":true}'
-            )
-
-        def sendall(self, data: bytes) -> None:
-            wire_bodies.append(bytes(data))
-
-        def makefile(self, mode: str = "rb", *_args, **_kwargs):
-            return self._reply
-
-        def close(self) -> None:
-            pass
-
     class _InMemoryAcceptedHTTPConnection(http.client.HTTPConnection):
         def connect(self) -> None:
-            self.sock = _FakeAcceptedSocket()  # type: ignore[assignment]
+            self.sock = _FakeRawHttpSocket(_RAW_202_ACCEPTED, wire_bodies)  # type: ignore[assignment]
 
     def _dispatch(fn, *args):
         if dispatch_mode == "inline":
@@ -1312,36 +1309,23 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
         post_count["n"] = 0
         status_attempts["n"] = 0
 
-        class _InnerLeafTransport(urllib.request.BaseHandler):
-            handler_order = 490
-
-            def http_open(self, req):
-                if req.full_url.endswith("/push-inner"):
+        if placement == "both_in_worker":
+            def _stock_child_https_connect(self) -> None:
+                if int(self.port) == 8443:
                     post_count["n"] += 1
-                    conn = _InMemoryAcceptedHTTPConnection("localhost", 80, timeout=req.timeout)
-                    try:
-                        conn.request("POST", "/push-inner", body=req.data or b"")
-                        raw = conn.getresponse()
-                        body = raw.read()
-                    finally:
-                        conn.close()
-                    resp = urllib.response.addinfourl(
-                        io.BytesIO(body), email.message.Message(), req.full_url, code=202
-                    )
-                    resp.msg = "Accepted"
-                    return resp
+                    self.sock = _FakeRawHttpSocket(_RAW_202_ACCEPTED, wire_bodies)
+                    return
                 status_attempts["n"] += 1
                 if status_recovers_on_child_retry["enabled"] and status_attempts["n"] >= 2:
-                    resp = urllib.response.addinfourl(
-                        io.BytesIO(b'{"status":"ok"}'), email.message.Message(), req.full_url, code=200
+                    self.sock = _FakeRawHttpSocket(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n"
+                        b'{"status":"ok"}'
                     )
-                    resp.msg = "OK"
-                    return resp
-                raise urllib.error.URLError(_make_tagged_dns_timeout(url_origin(req.full_url)[1]))
+                    return
+                raise _make_tagged_dns_timeout("relay.example.test")
 
-            https_open = http_open
+            monkeypatch.setattr(http.client.HTTPSConnection, "connect", _stock_child_https_connect)
 
-        if placement == "both_in_worker":
             class _OuterForwardingTransport(urllib.request.BaseHandler):
                 handler_order = 490
 
@@ -1349,10 +1333,10 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
                     monkeypatch.setattr(
                         urllib.request,
                         "_opener",
-                        urllib.request.build_opener(urllib.request.ProxyHandler({}), _InnerLeafTransport()),
+                        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
                     )
                     inner_post = urllib.request.Request(
-                        "https://relay.example.test/push-inner",
+                        "https://relay.example.test:8443/push-inner",
                         data=req.data,
                         headers={"Authorization": "Bearer secret"},
                         method="POST",
@@ -1363,8 +1347,6 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
                     return child_opener(status_req, timeout=req.timeout)
 
                 def https_open(self, req):
-                    if not req.full_url.endswith("/push"):
-                        return _InnerLeafTransport().https_open(req)
                     return _dispatch(self._forward, req)
 
             monkeypatch.setattr(
@@ -1399,10 +1381,25 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
 
         monkeypatch.setattr(socket, "getaddrinfo", _timeout_localhost_dns)
 
+        class _InnerAcceptedPostTransport(urllib.request.BaseHandler):
+            handler_order = 490
+
+            def http_open(self, req):
+                post_count["n"] += 1
+                conn = _InMemoryAcceptedHTTPConnection("localhost", 80, timeout=req.timeout)
+                try:
+                    conn.request("POST", "/push-inner", body=req.data or b"")
+                    body = conn.getresponse().read()
+                finally:
+                    conn.close()
+                resp = urllib.response.addinfourl(io.BytesIO(body), email.message.Message(), req.full_url, code=202)
+                resp.msg = "Accepted"
+                return resp
+
         class _SplitHTTPHandler(urllib.request.HTTPHandler):
             def _post_only(self, payload: bytes | None, req_timeout: Any) -> None:
                 inner_opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({}), _InnerLeafTransport()
+                    urllib.request.ProxyHandler({}), _InnerAcceptedPostTransport()
                 )
                 monkeypatch.setattr(urllib.request, "_opener", inner_opener)
                 inner_post = urllib.request.Request(
@@ -1517,10 +1514,13 @@ def test_interpreter_pool_executor_inside_installed_handler_remains_compatible(
 def test_urllib_hooks_preserve_event_loop_sync_dns_caller_attribution(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Codex v12 Hardening: Installing urllib provenance hooks must not mask distinct caller frames in [EVENT_LOOP_SYNC_DNS] warnings."""
+    """Codex v12/v16 Hardening: Invoking Hermes urllib openers installs zero global stdlib hooks and preserves distinct caller frames in [EVENT_LOOP_SYNC_DNS] warnings."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
-    urllib_security._ensure_attempt_provenance_hooks()
+
+    assert not getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False)
+    assert not getattr(urllib.request.AbstractHTTPHandler.do_open, "_hermes_attempt_hook", False)
+    assert not getattr(http.client.HTTPConnection.send, "_hermes_attempt_hook", False)
 
     monkeypatch.setattr(
         socket,
@@ -1529,6 +1529,13 @@ def test_urllib_hooks_preserve_event_loop_sync_dns_caller_attribution(
             socket.gaierror(socket.EAI_NONAME, "nxdomain")
         ),
     )
+
+    # Exercise a real Hermes opener attempt first, then verify global methods remain untouched.
+    with pytest.raises(urllib.error.URLError):
+        open_tls_or_loopback_url(urllib.request.Request("http://localhost:9/probe"), timeout=2.0)
+    assert not getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False)
+    assert not getattr(urllib.request.AbstractHTTPHandler.do_open, "_hermes_attempt_hook", False)
+    assert not getattr(http.client.HTTPConnection.send, "_hermes_attempt_hook", False)
 
     async def _caller_alpha() -> None:
         conn = http.client.HTTPConnection("sync-loop-host.example", 80, timeout=1.0)
@@ -1639,7 +1646,7 @@ def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(
     alive_requests = sum(1 for ref in request_refs if ref() is not None)
     assert alive_streams == 0
     assert alive_requests == 0
-    assert len(urllib_security._EXCEPTION_PROVENANCE_RING) == 0
+    assert not hasattr(urllib_security, "_EXCEPTION_PROVENANCE_RING")
 
 
 @pytest.mark.parametrize("attach_parent", [False, True])
@@ -1661,25 +1668,9 @@ def test_prewarmed_executor_post_with_separate_status_handler_never_replays_acro
     post_count = {"n": 0}
     status_dns_calls = {"n": 0}
 
-    class _FakeAcceptedSocket:
-        def __init__(self) -> None:
-            self._reply = io.BytesIO(
-                b"HTTP/1.1 202 Accepted\r\nContent-Length: 17\r\nConnection: close\r\n\r\n"
-                b'{"accepted":true}'
-            )
-
-        def sendall(self, data: bytes) -> None:
-            wire_bodies.append(bytes(data))
-
-        def makefile(self, mode: str = "rb", *_args, **_kwargs):
-            return self._reply
-
-        def close(self) -> None:
-            pass
-
     class _InMemoryAcceptedHTTPConnection(http.client.HTTPConnection):
         def connect(self) -> None:
-            self.sock = _FakeAcceptedSocket()  # type: ignore[assignment]
+            self.sock = _FakeRawHttpSocket(_RAW_202_ACCEPTED, wire_bodies)  # type: ignore[assignment]
 
     class _InnerPostTransport(urllib.request.BaseHandler):
         handler_order = 490
@@ -1779,88 +1770,221 @@ def test_request_preprocessor_using_fresh_executor_preserves_preconnect_dns_retr
             return req
 
     attempts = {"n": 0}
+    wire_sent: list[bytes] = []
 
-    class _FirstDnsTimeoutThenOkTransport(urllib.request.BaseHandler):
-        handler_order = 490
+    def _first_dns_timeout_then_ok_https_connect(self) -> None:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise _make_tagged_dns_timeout("relay.example.test")
+        self.sock = _FakeRawHttpSocket(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n"
+            b'{"ok":true}',
+            wire_sent,
+        )
 
-        def https_open(self, req):
-            attempts["n"] += 1
-            assert req.get_header("X-computed-sig") == "computed-sig"
-            if attempts["n"] == 1:
-                raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
-            resp = urllib.response.addinfourl(io.BytesIO(b'{"ok":true}'), email.message.Message(), req.full_url, code=200)
-            resp.msg = "OK"
-            return resp
-
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _first_dns_timeout_then_ok_https_connect)
     monkeypatch.setattr(
         urllib.request,
         "_opener",
         urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _FreshExecutorHeaderSigner(),
-            _FirstDnsTimeoutThenOkTransport(),
+            urllib.request.HTTPSHandler(),
         ),
     )
 
     for opener_fn in (open_credentialed_url, open_tls_or_loopback_url):
         attempts["n"] = 0
         slept.clear()
+        wire_sent.clear()
         req = urllib.request.Request("https://relay.example.test/v1/push", data=b"{}", method="POST")
         with opener_fn(req, timeout=15.0) as resp:
             assert resp.read() == b'{"ok":true}'
         assert attempts["n"] == 2
         assert slept == [0.25]
+        assert b"X-Computed-Sig: computed-sig" in b"".join(wire_sent)
 
 
-def test_stock_http_handler_preconnect_dns_retry_succeeds_under_concurrent_peer_traffic(
+@pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
+def test_concurrent_stock_posts_synchronized_before_do_open_both_retry_and_succeed(
     monkeypatch: pytest.MonkeyPatch,
+    opener_fn,
 ) -> None:
-    """Stock stdlib HTTPHandler pre-connect DNS retry remains immune to concurrent HTTP traffic on unrelated threads."""
+    """Codex v16 A1-B5: Two concurrent stock byte-bearing POST requests synchronized between OpenerDirector.open() and do_open() MUST BOTH retry once and return 202."""
+    hb = _live_bootstrap()
+    hb.invalidate_dns_cache()
+    slept_lock = Lock()
+    slept: list[float] = []
+
+    def _record_sleep(seconds: float) -> None:
+        with slept_lock:
+            slept.append(seconds)
+
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", _record_sleep, raising=False)
+
+    barrier = Barrier(2)
+    port_dns_attempts_lock = Lock()
+    port_dns_attempts: dict[int, int] = {18081: 0, 18082: 0}
+    port_wire_bodies: dict[int, list[bytes]] = {18081: [], 18082: []}
+    seen_first_preprocess: set[int] = set()
+
+    class _PreDoOpenBarrierPreprocessor(urllib.request.BaseHandler):
+        handler_order = 100
+
+        def http_request(self, req):
+            port = urllib.parse.urlsplit(req.full_url).port or 80
+            should_sync = False
+            with port_dns_attempts_lock:
+                if port not in seen_first_preprocess:
+                    seen_first_preprocess.add(port)
+                    should_sync = True
+            if should_sync:
+                barrier.wait(timeout=5.0)
+            return req
+
+    def _timeout_first_dns_per_port(host, port, family=0, type=0, proto=0, flags=0):
+        int_port = int(port)
+        with port_dns_attempts_lock:
+            port_dns_attempts[int_port] = port_dns_attempts.get(int_port, 0) + 1
+            attempt_no = port_dns_attempts[int_port]
+        if attempt_no == 1:
+            raise _make_tagged_dns_timeout("localhost")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int_port))]
+
+    def _connect_via_bounded_dns_then_in_memory_202(self) -> None:
+        socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        self.sock = _FakeRawHttpSocket(
+            _RAW_202_ACCEPTED,
+            port_wire_bodies[int(self.port)],
+            port_dns_attempts_lock,
+        )
+
+    monkeypatch.setattr(socket, "getaddrinfo", _timeout_first_dns_per_port)
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", _connect_via_bounded_dns_then_in_memory_202)
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _PreDoOpenBarrierPreprocessor(),
+            urllib.request.HTTPHandler(),
+        ),
+    )
+
+    outcomes: dict[int, tuple[int, bytes]] = {}
+    errors: list[BaseException] = []
+
+    def _worker(port: int, body: bytes) -> None:
+        req = urllib.request.Request(
+            f"http://localhost:{port}/push",
+            data=body,
+            headers={"Authorization": "Bearer secret"},
+            method="POST",
+        )
+        try:
+            with opener_fn(req, timeout=15.0) as resp:
+                outcomes[port] = (resp.status, resp.read())
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = Thread(target=_worker, args=(18081, b'{"slot":"a"}'), daemon=True)
+    t2 = Thread(target=_worker, args=(18082, b'{"slot":"b"}'), daemon=True)
+    try:
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert errors == []
+        assert outcomes == {
+            18081: (202, b'{"accepted":true}'),
+            18082: (202, b'{"accepted":true}'),
+        }
+        assert (port_dns_attempts[18081], port_dns_attempts[18082]) == (2, 2)
+        assert sorted(slept) == [0.25, 0.25]
+        assert b"".join(port_wire_bodies[18081]).count(b'{"slot":"a"}') == 1
+        assert b"".join(port_wire_bodies[18082]).count(b'{"slot":"b"}') == 1
+    finally:
+        hb.invalidate_dns_cache()
+
+
+@pytest.mark.parametrize("status_mode", ["httpx_status", "http_connection_connect"])
+@pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
+def test_installed_httpx_custom_transport_never_replays_accepted_post(
+    monkeypatch: pytest.MonkeyPatch,
+    status_mode: str,
+    opener_fn,
+) -> None:
+    """Codex v16 A2-B1 HTTPX: Installed BaseHandler forwarding POST -> 202 via httpx.Client(trust_env=False) + status DNS timeout MUST perform 1 POST and 0 parent retries."""
+    httpx = pytest.importorskip("httpx")
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
 
-    server = _server()
-    _RecordingHandler.requests = []
-    dns_entered = Event()
-    peer_finished = Event()
-    dns_calls = {"n": 0}
+    accepted_posts = {"n": 0}
+    status_lookups = {"n": 0}
+    transmitted_bodies: list[bytes] = []
 
-    def _flaky_localhost_dns(host, port, family=0, type=0, proto=0, flags=0):
-        if host == "localhost":
-            dns_calls["n"] += 1
-            if dns_calls["n"] == 1:
-                dns_entered.set()
-                assert peer_finished.wait(timeout=5.0)
-                raise _make_tagged_dns_timeout("localhost")
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+    def _timeout_dns(host, port, family=0, type=0, proto=0, flags=0):
+        status_lookups["n"] += 1
+        raise _make_tagged_dns_timeout("localhost")
 
-    monkeypatch.setattr(socket, "getaddrinfo", _flaky_localhost_dns)
-    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.HTTPHandler()))
+    monkeypatch.setattr(socket, "getaddrinfo", _timeout_dns)
 
-    def _unrelated_peer_worker() -> None:
-        assert dns_entered.wait(timeout=5.0)
-        peer_req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/peer", method="GET")
-        with open_credentialed_url(peer_req, timeout=5.0) as peer_resp:
-            assert peer_resp.status == 200
-        peer_finished.set()
+    def _mock_httpx_handler(request):
+        if request.url.path.endswith("/push"):
+            accepted_posts["n"] += 1
+            transmitted_bodies.append(bytes(request.content))
+            return httpx.Response(202, content=b'{"accepted":true}')
+        socket.getaddrinfo(request.url.host or "localhost", request.url.port or 80, 0, socket.SOCK_STREAM)
+        return httpx.Response(200, content=b'{"status":"ok"}')
 
-    peer_thread = Thread(target=_unrelated_peer_worker, daemon=True)
-    peer_thread.start()
+    class _HttpxCustomTransport(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def http_open(self, req):
+            transport = httpx.MockTransport(_mock_httpx_handler)
+            with httpx.Client(trust_env=False, transport=transport) as client:
+                post_resp = client.post(
+                    req.full_url,
+                    content=req.data or b"",
+                    headers=dict(req.header_items()),
+                )
+                assert post_resp.status_code == 202
+                if status_mode == "httpx_status":
+                    try:
+                        client.get("http://localhost/status")
+                    except TimeoutError as err:
+                        raise urllib.error.URLError(err) from err
+                else:
+                    status_conn = http.client.HTTPConnection("localhost", 80, timeout=5.0)
+                    try:
+                        status_conn.connect()
+                    except OSError as err:
+                        raise urllib.error.URLError(err) from err
+                    finally:
+                        status_conn.close()
+            raise AssertionError("unreachable")
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _HttpxCustomTransport()),
+    )
+
     try:
         req = urllib.request.Request(
-            f"http://localhost:{server.server_port}/push",
-            data=b'{"msg":"hi"}',
+            "http://localhost/push",
+            data=b'{"notification":"httpx-once"}',
             headers={"Authorization": "Bearer secret"},
             method="POST",
         )
-        with open_tls_or_loopback_url(req, timeout=10.0) as resp:
-            assert resp.status == 200
-        peer_thread.join(timeout=5.0)
-        assert dns_calls["n"] == 2
-        assert slept == [0.25]
+        with pytest.raises(urllib.error.URLError):
+            opener_fn(req, timeout=15.0)
+
+        assert accepted_posts["n"] == 1
+        assert transmitted_bodies == [b'{"notification":"httpx-once"}']
+        assert status_lookups["n"] == 1
+        assert slept == []
     finally:
-        peer_finished.set()
-        server.shutdown()
         hb.invalidate_dns_cache()

@@ -49,11 +49,8 @@ _DNS_SYNC_LOOP_WARN_INTERVAL_S = 60.0
 _DNS_STALE_WARN_INTERVAL_S = 60.0
 _DNS_TIMEOUT_MSG_PREFIX = "DNS resolution timed out for "
 _DNS_INSTRUMENTATION_FRAMES = frozenset({
-    "_instance_send",
     "_run_tracked_open_attempt",
     "_tracked_do_open",
-    "_tracked_opener_open",
-    "_tracked_thread_start",
 })
 _DNS_CACHE_TEST_ENABLED = False
 _dns_clock = time.monotonic
