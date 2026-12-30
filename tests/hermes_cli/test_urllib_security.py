@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+from dataclasses import dataclass
 import email.message
 import http.client
 import importlib
@@ -1137,17 +1138,11 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
     server = _server()
     _RecordingHandler.requests = []
     try:
-        # Part 1: Custom transport transmits POST bytes via HTTPConnection to server, then raises tagged DNS timeout -> 0 retries.
-        class _SendThenFailTransport(urllib.request.BaseHandler):
-            handler_order = 490
-
+        # Part 1: Installed HTTPHandler transmits POST bytes via per-instance do_open, then raises tagged DNS timeout -> 0 retries.
+        class _SendThenFailTransport(urllib.request.HTTPHandler):
             def http_open(self, req):
-                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5.0)
-                try:
-                    conn.request("POST", "/sink", body=req.data or b"{}", headers={"Content-Length": "2"})
-                    conn.getresponse().read()
-                finally:
-                    conn.close()
+                with super().http_open(req) as resp:
+                    resp.read()
                 raise urllib.error.URLError(_make_tagged_dns_timeout("127.0.0.1"))
 
         monkeypatch.setattr(
@@ -1217,16 +1212,20 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
         hb.invalidate_dns_cache()
 
 
+@pytest.mark.parametrize("placement", ["both_in_worker", "split_parent_super_status"])
 @pytest.mark.parametrize("dispatch_mode", ["inline", "threadpool", "raw_thread"])
 @pytest.mark.parametrize("parent_opener", [open_credentialed_url, open_tls_or_loopback_url])
 @pytest.mark.parametrize("child_opener", [open_credentialed_url, open_tls_or_loopback_url])
 def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preserving_child_retry(
     monkeypatch: pytest.MonkeyPatch,
+    placement: str,
     dispatch_mode: str,
     parent_opener,
     child_opener,
 ) -> None:
-    """Codex v8/v10 A2-B1 + A1-H9: Parent transport delegating POST 202 + follow-up GET through nested Hermes openers (inline, ThreadPoolExecutor, or raw worker thread) MUST NEVER replay the accepted POST (1 POST, 1 wire body, 0 parent retries), while child openers retain independent pre-connect DNS retry eligibility."""
+    """Codex v8/v10/v12 A2-B1 + A1-H9: Accepted POST delegated inline, via ThreadPoolExecutor, or via raw Thread (both when status runs in worker and when status runs via parent super().http_open) MUST NEVER replay (1 POST, 1 wire body, 0 parent retries)."""
+    hb = _live_bootstrap()
+    hb.invalidate_dns_cache()
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
 
@@ -1255,6 +1254,28 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
         def connect(self) -> None:
             self.sock = _FakeAcceptedSocket()  # type: ignore[assignment]
 
+    def _dispatch(fn, *args):
+        if dispatch_mode == "inline":
+            return fn(*args)
+        if dispatch_mode == "threadpool":
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                return executor.submit(fn, *args).result(timeout=12.0)
+        outcome: queue.Queue[tuple[bool, Any]] = queue.Queue()
+
+        def _worker() -> None:
+            try:
+                outcome.put((True, fn(*args)))
+            except BaseException as exc:
+                outcome.put((False, exc))
+
+        t = Thread(target=_worker, daemon=True)
+        t.start()
+        t.join(timeout=12.0)
+        ok, payload = outcome.get(timeout=1.0)
+        if ok:
+            return payload
+        raise payload
+
     def _run_case() -> None:
         wire_bodies.clear()
         slept.clear()
@@ -1264,10 +1285,10 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
         class _InnerLeafTransport(urllib.request.BaseHandler):
             handler_order = 490
 
-            def https_open(self, req):
+            def http_open(self, req):
                 if req.full_url.endswith("/push-inner"):
                     post_count["n"] += 1
-                    conn = _InMemoryAcceptedHTTPConnection("relay.example.test", 443, timeout=req.timeout)
+                    conn = _InMemoryAcceptedHTTPConnection("localhost", 80, timeout=req.timeout)
                     try:
                         conn.request("POST", "/push-inner", body=req.data or b"")
                         raw = conn.getresponse()
@@ -1286,81 +1307,221 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
                     )
                     resp.msg = "OK"
                     return resp
-                raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
+                raise urllib.error.URLError(_make_tagged_dns_timeout(url_origin(req.full_url)[1]))
 
-        class _OuterForwardingTransport(urllib.request.BaseHandler):
-            handler_order = 490
+            https_open = http_open
 
-            def _forward(self, req):
-                monkeypatch.setattr(
-                    urllib.request,
-                    "_opener",
-                    urllib.request.build_opener(urllib.request.ProxyHandler({}), _InnerLeafTransport()),
+        if placement == "both_in_worker":
+            class _OuterForwardingTransport(urllib.request.BaseHandler):
+                handler_order = 490
+
+                def _forward(self, req):
+                    monkeypatch.setattr(
+                        urllib.request,
+                        "_opener",
+                        urllib.request.build_opener(urllib.request.ProxyHandler({}), _InnerLeafTransport()),
+                    )
+                    inner_post = urllib.request.Request(
+                        "https://relay.example.test/push-inner",
+                        data=req.data,
+                        headers={"Authorization": "Bearer secret"},
+                        method="POST",
+                    )
+                    with child_opener(inner_post, timeout=req.timeout) as post_resp:
+                        post_resp.read()
+                    status_req = urllib.request.Request("https://relay.example.test/status", method="GET")
+                    return child_opener(status_req, timeout=req.timeout)
+
+                def https_open(self, req):
+                    if not req.full_url.endswith("/push"):
+                        return _InnerLeafTransport().https_open(req)
+                    return _dispatch(self._forward, req)
+
+            monkeypatch.setattr(
+                urllib.request,
+                "_opener",
+                urllib.request.build_opener(urllib.request.ProxyHandler({}), _OuterForwardingTransport()),
+            )
+            parent_req = urllib.request.Request(
+                "https://relay.example.test/push",
+                data=b'{"notification":"nested-once"}',
+                headers={"Authorization": "Bearer secret"},
+                method="POST",
+            )
+            if not status_recovers_on_child_retry["enabled"]:
+                with pytest.raises(urllib.error.URLError):
+                    parent_opener(parent_req, timeout=15.0)
+            else:
+                with parent_opener(parent_req, timeout=15.0) as ok_resp:
+                    assert ok_resp.read() == b'{"status":"ok"}'
+
+            assert post_count["n"] == 1
+            assert b"".join(wire_bodies).count(b'{"notification":"nested-once"}') == 1
+            assert status_attempts["n"] == 2
+            assert slept == [0.25]
+            return
+
+        # placement == "split_parent_super_status": worker performs accepted POST via child_opener,
+        # then parent thread invokes super().http_open(self.http_request(status)) hitting real DNS timeout.
+        def _timeout_localhost_dns(host, port, family=0, type=0, proto=0, flags=0):
+            status_attempts["n"] += 1
+            raise _make_tagged_dns_timeout("localhost")
+
+        monkeypatch.setattr(socket, "getaddrinfo", _timeout_localhost_dns)
+
+        class _SplitHTTPHandler(urllib.request.HTTPHandler):
+            def _post_only(self, payload: bytes | None, req_timeout: Any) -> None:
+                inner_opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}), _InnerLeafTransport()
                 )
+                monkeypatch.setattr(urllib.request, "_opener", inner_opener)
                 inner_post = urllib.request.Request(
-                    "https://relay.example.test/push-inner",
-                    data=req.data,
+                    "http://localhost/push-inner",
+                    data=payload,
                     headers={"Authorization": "Bearer secret"},
                     method="POST",
                 )
-                with child_opener(inner_post, timeout=req.timeout) as post_resp:
+                with child_opener(inner_post, timeout=req_timeout) as post_resp:
                     post_resp.read()
-                status_req = urllib.request.Request("https://relay.example.test/status", method="GET")
-                return child_opener(status_req, timeout=req.timeout)
 
-            def https_open(self, req):
-                if not req.full_url.endswith("/push"):
-                    return _InnerLeafTransport().https_open(req)
-                if dispatch_mode == "inline":
-                    return self._forward(req)
-                if dispatch_mode == "threadpool":
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                        return executor.submit(self._forward, req).result(timeout=12.0)
-                outcome: queue.Queue[tuple[bool, Any]] = queue.Queue()
+            def http_open(self, req):
+                if req.full_url.endswith("/push"):
+                    _dispatch(self._post_only, req.data, req.timeout)
+                    status = urllib.request.Request("http://localhost/status", method="GET")
+                    status.timeout = req.timeout  # type: ignore[attr-defined]
+                    return super().http_open(self.http_request(status))  # type: ignore[attr-defined]
+                return super().http_open(req)
 
-                def _worker() -> None:
-                    try:
-                        outcome.put((True, self._forward(req)))
-                    except BaseException as exc:
-                        outcome.put((False, exc))
-
-                t = Thread(target=_worker, daemon=True)
-                t.start()
-                t.join(timeout=12.0)
-                ok, payload = outcome.get(timeout=1.0)
-                if ok:
-                    return payload
-                raise payload
-
-        monkeypatch.setattr(
-            urllib.request,
-            "_opener",
-            urllib.request.build_opener(urllib.request.ProxyHandler({}), _OuterForwardingTransport()),
-        )
-        parent_req = urllib.request.Request(
-            "https://relay.example.test/push",
-            data=b'{"notification":"nested-once"}',
+        monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(_SplitHTTPHandler()))
+        split_req = urllib.request.Request(
+            "http://localhost/push",
+            data=b'{"notification":"split-once"}',
             headers={"Authorization": "Bearer secret"},
             method="POST",
         )
-        if not status_recovers_on_child_retry["enabled"]:
-            with pytest.raises(urllib.error.URLError):
-                parent_opener(parent_req, timeout=15.0)
-        else:
-            with parent_opener(parent_req, timeout=15.0) as ok_resp:
-                assert ok_resp.read() == b'{"status":"ok"}'
+        with pytest.raises(urllib.error.URLError):
+            parent_opener(split_req, timeout=15.0)
 
-        # Child status lookup retried once on its own (1 backoff); parent performed ZERO retries:
         assert post_count["n"] == 1
-        joined_wire = b"".join(wire_bodies)
-        assert joined_wire.count(b'{"notification":"nested-once"}') == 1
-        assert status_attempts["n"] == 2
-        assert slept == [0.25]
+        assert b"".join(wire_bodies).count(b'{"notification":"split-once"}') == 1
+        assert status_attempts["n"] == 1
+        assert slept == []
 
-    # Subcase A: Child status lookup fails permanently -> 1 accepted POST, 1 wire body, 0 parent retries.
-    status_recovers_on_child_retry["enabled"] = False
-    _run_case()
+    try:
+        status_recovers_on_child_retry["enabled"] = False
+        _run_case()
+        if placement == "both_in_worker":
+            status_recovers_on_child_retry["enabled"] = True
+            _run_case()
+    finally:
+        hb.invalidate_dns_cache()
 
-    # Subcase B: Child status lookup recovers on child's own pre-connect DNS retry -> succeeds with 1 POST.
-    status_recovers_on_child_retry["enabled"] = True
-    _run_case()
+
+def test_frozen_dataclass_exception_reason_preserves_urlerror_without_frozen_instance_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex v12 A1-B1: URLError wrapping a @dataclass(frozen=True) Exception reason MUST NOT raise FrozenInstanceError on Hermes openers or native urlopen()."""
+    @dataclass(frozen=True)
+    class _FrozenReason(Exception):
+        code: int = 42
+
+    class _FrozenReasonHandler(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, _req):
+            raise urllib.error.URLError(_FrozenReason(code=99))
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _FrozenReasonHandler()),
+    )
+
+    for fn in (
+        lambda r: open_credentialed_url(r, timeout=5.0),
+        lambda r: open_tls_or_loopback_url(r, timeout=5.0),
+        lambda r: urllib.request.urlopen(r, timeout=5.0),
+    ):
+        req = urllib.request.Request("https://relay.example.test/frozen")
+        with pytest.raises(urllib.error.URLError) as exc_info:
+            fn(req)
+        assert isinstance(exc_info.value.reason, _FrozenReason)
+        assert exc_info.value.reason.code == 99
+
+
+@pytest.mark.skipif(
+    not hasattr(concurrent.futures, "InterpreterPoolExecutor"),
+    reason="InterpreterPoolExecutor requires Python 3.14+",
+)
+def test_interpreter_pool_executor_inside_installed_handler_remains_compatible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex v12 A1-B2: Installed HTTP handler using Python 3.14 InterpreterPoolExecutor.submit(pow, 2, 3) succeeds without NotShareableError."""
+    class _SubinterpreterHandler(urllib.request.BaseHandler):
+        handler_order = 490
+
+        def https_open(self, req):
+            executor_cls = concurrent.futures.InterpreterPoolExecutor  # type: ignore[attr-defined]
+            with executor_cls(max_workers=1) as ex:
+                computed = ex.submit(pow, 2, 3).result(timeout=15.0)
+            resp = urllib.response.addinfourl(
+                io.BytesIO(str(computed).encode("ascii")),
+                email.message.Message(),
+                req.full_url,
+                code=200,
+            )
+            resp.msg = "OK"
+            return resp
+
+    monkeypatch.setattr(
+        urllib.request,
+        "_opener",
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), _SubinterpreterHandler()),
+    )
+    for opener_fn in (open_credentialed_url, open_tls_or_loopback_url):
+        req = urllib.request.Request("https://relay.example.test/compute")
+        with opener_fn(req, timeout=15.0) as resp:
+            assert resp.read() == b"8"
+
+
+def test_urllib_hooks_preserve_event_loop_sync_dns_caller_attribution(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Codex v12 Hardening: Installing urllib provenance hooks must not mask distinct caller frames in [EVENT_LOOP_SYNC_DNS] warnings."""
+    hb = _live_bootstrap()
+    hb.invalidate_dns_cache()
+    urllib_security._ensure_attempt_provenance_hooks()
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, family=0, type=0, proto=0, flags=0: (_ for _ in ()).throw(
+            socket.gaierror(socket.EAI_NONAME, "nxdomain")
+        ),
+    )
+
+    async def _caller_alpha() -> None:
+        conn = http.client.HTTPConnection("sync-loop-host.example", 80, timeout=1.0)
+        with pytest.raises(socket.gaierror):
+            conn.request("GET", "/a")
+
+    async def _caller_beta() -> None:
+        conn = http.client.HTTPConnection("sync-loop-host.example", 80, timeout=1.0)
+        with pytest.raises(socket.gaierror):
+            conn.request("GET", "/b")
+
+    async def _run_both() -> None:
+        await _caller_alpha()
+        await _caller_beta()
+
+    caplog.clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger="hermes_bootstrap"):
+            asyncio.run(_run_both())
+        warns = [r.getMessage() for r in caplog.records if "[EVENT_LOOP_SYNC_DNS]" in r.getMessage()]
+        assert len(warns) == 2, f"Expected 2 distinct caller warnings, got {warns}"
+        assert any("_caller_alpha" in w for w in warns)
+        assert any("_caller_beta" in w for w in warns)
+        assert all("_tracked_http_send" not in w for w in warns)
+    finally:
+        hb.invalidate_dns_cache()

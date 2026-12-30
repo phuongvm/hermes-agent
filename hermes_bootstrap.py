@@ -48,6 +48,13 @@ _DNS_CACHE_MAX_ENTRIES = 256
 _DNS_SYNC_LOOP_WARN_INTERVAL_S = 60.0
 _DNS_STALE_WARN_INTERVAL_S = 60.0
 _DNS_TIMEOUT_MSG_PREFIX = "DNS resolution timed out for "
+_DNS_INSTRUMENTATION_FRAMES = frozenset({
+    "_instance_send",
+    "_run_tracked_open_attempt",
+    "_tracked_do_open",
+    "_tracked_opener_open",
+    "_tracked_thread_start",
+})
 _DNS_CACHE_TEST_ENABLED = False
 _dns_clock = time.monotonic
 _BOOTSTRAP_FILE_NORM = os.path.normcase(os.path.abspath(__file__))
@@ -136,9 +143,10 @@ def _normalize_dns_host(host: Any) -> str:
 
 
 def _tag_dns_timeout_error(err: TimeoutError, host: Any) -> TimeoutError:
-    err._hermes_dns_timeout = True  # type: ignore[attr-defined]
-    err._hermes_dns_host = _normalize_dns_host(host)  # type: ignore[attr-defined]
-    err._hermes_origin_thread_ident = threading.get_ident()  # type: ignore[attr-defined]
+    if type(err) is TimeoutError:
+        err._hermes_dns_timeout = True  # type: ignore[attr-defined]
+        err._hermes_dns_host = _normalize_dns_host(host)  # type: ignore[attr-defined]
+        err._hermes_origin_thread_ident = threading.get_ident()  # type: ignore[attr-defined]
     return err
 
 
@@ -228,6 +236,9 @@ def _find_dns_caller_frame() -> tuple[str, str]:
     fallback = ("<unknown>:0:<unknown>", "<unknown>:<unknown>")
     try:
         while cur is not None:
+            if cur.f_code.co_name in _DNS_INSTRUMENTATION_FRAMES:
+                cur = cur.f_back
+                continue
             raw_file = cur.f_code.co_filename or ""
             norm_file = os.path.normcase(os.path.abspath(raw_file)) if raw_file and not raw_file.startswith("<") else ""
             if norm_file and norm_file != _BOOTSTRAP_FILE_NORM:
