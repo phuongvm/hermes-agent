@@ -138,6 +138,7 @@ def _normalize_dns_host(host: Any) -> str:
 def _tag_dns_timeout_error(err: TimeoutError, host: Any) -> TimeoutError:
     err._hermes_dns_timeout = True  # type: ignore[attr-defined]
     err._hermes_dns_host = _normalize_dns_host(host)  # type: ignore[attr-defined]
+    err._hermes_origin_thread_ident = threading.get_ident()  # type: ignore[attr-defined]
     return err
 
 

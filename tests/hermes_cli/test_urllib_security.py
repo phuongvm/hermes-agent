@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import email.message
 import http.client
 import importlib
@@ -10,6 +11,7 @@ import io
 import json
 import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import queue
 import socket
 import ssl
 from threading import Thread
@@ -1215,14 +1217,16 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
         hb.invalidate_dns_cache()
 
 
+@pytest.mark.parametrize("dispatch_mode", ["inline", "threadpool", "raw_thread"])
 @pytest.mark.parametrize("parent_opener", [open_credentialed_url, open_tls_or_loopback_url])
 @pytest.mark.parametrize("child_opener", [open_credentialed_url, open_tls_or_loopback_url])
 def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preserving_child_retry(
     monkeypatch: pytest.MonkeyPatch,
+    dispatch_mode: str,
     parent_opener,
     child_opener,
 ) -> None:
-    """Codex v8 A2-B1: Parent transport delegating POST 202 + follow-up GET through nested Hermes openers MUST NEVER replay the accepted POST (1 POST, 1 wire body, 0 parent retries), while child openers retain independent pre-connect DNS retry eligibility."""
+    """Codex v8/v10 A2-B1 + A1-H9: Parent transport delegating POST 202 + follow-up GET through nested Hermes openers (inline, ThreadPoolExecutor, or raw worker thread) MUST NEVER replay the accepted POST (1 POST, 1 wire body, 0 parent retries), while child openers retain independent pre-connect DNS retry eligibility."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
 
@@ -1287,24 +1291,46 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
         class _OuterForwardingTransport(urllib.request.BaseHandler):
             handler_order = 490
 
+            def _forward(self, req):
+                monkeypatch.setattr(
+                    urllib.request,
+                    "_opener",
+                    urllib.request.build_opener(urllib.request.ProxyHandler({}), _InnerLeafTransport()),
+                )
+                inner_post = urllib.request.Request(
+                    "https://relay.example.test/push-inner",
+                    data=req.data,
+                    headers={"Authorization": "Bearer secret"},
+                    method="POST",
+                )
+                with child_opener(inner_post, timeout=req.timeout) as post_resp:
+                    post_resp.read()
+                status_req = urllib.request.Request("https://relay.example.test/status", method="GET")
+                return child_opener(status_req, timeout=req.timeout)
+
             def https_open(self, req):
-                if req.full_url.endswith("/push"):
-                    monkeypatch.setattr(
-                        urllib.request,
-                        "_opener",
-                        urllib.request.build_opener(urllib.request.ProxyHandler({}), _InnerLeafTransport()),
-                    )
-                    inner_post = urllib.request.Request(
-                        "https://relay.example.test/push-inner",
-                        data=req.data,
-                        headers={"Authorization": "Bearer secret"},
-                        method="POST",
-                    )
-                    with child_opener(inner_post, timeout=req.timeout) as post_resp:
-                        post_resp.read()
-                    status_req = urllib.request.Request("https://relay.example.test/status", method="GET")
-                    return child_opener(status_req, timeout=req.timeout)
-                return _InnerLeafTransport().https_open(req)
+                if not req.full_url.endswith("/push"):
+                    return _InnerLeafTransport().https_open(req)
+                if dispatch_mode == "inline":
+                    return self._forward(req)
+                if dispatch_mode == "threadpool":
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                        return executor.submit(self._forward, req).result(timeout=12.0)
+                outcome: queue.Queue[tuple[bool, Any]] = queue.Queue()
+
+                def _worker() -> None:
+                    try:
+                        outcome.put((True, self._forward(req)))
+                    except BaseException as exc:
+                        outcome.put((False, exc))
+
+                t = Thread(target=_worker, daemon=True)
+                t.start()
+                t.join(timeout=12.0)
+                ok, payload = outcome.get(timeout=1.0)
+                if ok:
+                    return payload
+                raise payload
 
         monkeypatch.setattr(
             urllib.request,
@@ -1320,20 +1346,16 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
         if not status_recovers_on_child_retry["enabled"]:
             with pytest.raises(urllib.error.URLError):
                 parent_opener(parent_req, timeout=15.0)
-            # Child status lookup retried once on its own (1 backoff), parent performed ZERO retries:
-            assert post_count["n"] == 1
-            joined_wire = b"".join(wire_bodies)
-            assert joined_wire.count(b'{"notification":"nested-once"}') == 1
-            assert status_attempts["n"] == 2
-            assert slept == [0.25]
         else:
             with parent_opener(parent_req, timeout=15.0) as ok_resp:
                 assert ok_resp.read() == b'{"status":"ok"}'
-            assert post_count["n"] == 1
-            joined_wire = b"".join(wire_bodies)
-            assert joined_wire.count(b'{"notification":"nested-once"}') == 1
-            assert status_attempts["n"] == 2
-            assert slept == [0.25]
+
+        # Child status lookup retried once on its own (1 backoff); parent performed ZERO retries:
+        assert post_count["n"] == 1
+        joined_wire = b"".join(wire_bodies)
+        assert joined_wire.count(b'{"notification":"nested-once"}') == 1
+        assert status_attempts["n"] == 2
+        assert slept == [0.25]
 
     # Subcase A: Child status lookup fails permanently -> 1 accepted POST, 1 wire body, 0 parent retries.
     status_recovers_on_child_retry["enabled"] = False

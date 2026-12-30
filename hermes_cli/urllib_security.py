@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import functools
 import http.client
@@ -326,38 +327,120 @@ def _mark_stack_bytes_sent() -> None:
         active_frame.bytes_sent = True
 
 
+def _stamp_single_exception_origin(err: BaseException, opener_id: int, thread_ident: int) -> None:
+    if not hasattr(err, "_hermes_origin_opener_id"):
+        err._hermes_origin_opener_id = opener_id  # type: ignore[attr-defined]
+    if not hasattr(err, "_hermes_origin_thread_ident"):
+        err._hermes_origin_thread_ident = thread_ident  # type: ignore[attr-defined]
+
+
+def _stamp_urlerror_origin(exc: urllib.error.URLError, opener_instance: Any) -> None:
+    opener_id = id(opener_instance)
+    thread_ident = threading.get_ident()
+    _stamp_single_exception_origin(exc, opener_id, thread_ident)
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, BaseException):
+        _stamp_single_exception_origin(reason, opener_id, thread_ident)
+
+
+def _stamp_terminal_attempt_error(exc: urllib.error.URLError) -> None:
+    exc._hermes_attempt_terminal = True  # type: ignore[attr-defined]
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, BaseException):
+        reason._hermes_attempt_terminal = True  # type: ignore[attr-defined]
+
+
+def _exception_owned_by_current_attempt(exc: urllib.error.URLError, opener: Any) -> bool:
+    reason = getattr(exc, "reason", None)
+    if getattr(exc, "_hermes_attempt_terminal", False) or getattr(reason, "_hermes_attempt_terminal", False):
+        return False
+    opener_id = id(opener)
+    if getattr(exc, "_hermes_origin_opener_id", opener_id) != opener_id:
+        return False
+    if getattr(reason, "_hermes_origin_opener_id", opener_id) != opener_id:
+        return False
+    current_tid = threading.get_ident()
+    if getattr(exc, "_hermes_origin_thread_ident", current_tid) != current_tid:
+        return False
+    if getattr(reason, "_hermes_origin_thread_ident", current_tid) != current_tid:
+        return False
+    return True
+
+
+def _install_opener_open_hook_locked() -> None:
+    if getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False):
+        return
+    orig_open = urllib.request.OpenerDirector.open
+
+    @functools.wraps(orig_open)
+    def _tracked_opener_open(self, *args, **kwargs):
+        _record_opener_open_on_stack(self)
+        try:
+            return orig_open(self, *args, **kwargs)
+        except urllib.error.URLError as exc:
+            _stamp_urlerror_origin(exc, self)
+            raise
+
+    _tracked_opener_open._hermes_attempt_hook = True  # type: ignore[attr-defined]
+    urllib.request.OpenerDirector.open = _tracked_opener_open  # type: ignore[method-assign]
+
+
+def _install_http_send_hook_locked() -> None:
+    if getattr(http.client.HTTPConnection.send, "_hermes_attempt_hook", False):
+        return
+    orig_send = http.client.HTTPConnection.send
+
+    @functools.wraps(orig_send)
+    def _tracked_http_send(self, data):
+        if getattr(self, "sock", None) is not None:
+            _mark_stack_bytes_sent()
+        try:
+            return orig_send(self, data)
+        finally:
+            if getattr(self, "sock", None) is not None:
+                _mark_stack_bytes_sent()
+
+    _tracked_http_send._hermes_attempt_hook = True  # type: ignore[attr-defined]
+    http.client.HTTPConnection.send = _tracked_http_send  # type: ignore[method-assign]
+
+
+def _install_threadpool_submit_hook_locked() -> None:
+    if getattr(concurrent.futures.ThreadPoolExecutor.submit, "_hermes_attempt_hook", False):
+        return
+    orig_submit = concurrent.futures.ThreadPoolExecutor.submit
+
+    @functools.wraps(orig_submit)
+    def _tracked_tpe_submit(self, fn, /, *args, **kwargs):
+        parent_stack = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
+        if not parent_stack:
+            return orig_submit(self, fn, *args, **kwargs)
+        inherited = list(parent_stack)
+
+        def _wrapped_worker(*w_args, **w_kwargs):
+            prev = getattr(_ATTEMPT_PROVENANCE_LOCAL, "stack", None)
+            _ATTEMPT_PROVENANCE_LOCAL.stack = list(inherited)
+            try:
+                return fn(*w_args, **w_kwargs)
+            finally:
+                _ATTEMPT_PROVENANCE_LOCAL.stack = prev
+
+        return orig_submit(self, _wrapped_worker, *args, **kwargs)
+
+    _tracked_tpe_submit._hermes_attempt_hook = True  # type: ignore[attr-defined]
+    concurrent.futures.ThreadPoolExecutor.submit = _tracked_tpe_submit  # type: ignore[method-assign]
+
+
 def _ensure_attempt_provenance_hooks() -> None:
-    if getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False) and getattr(
-        http.client.HTTPConnection.send, "_hermes_attempt_hook", False
+    if (
+        getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False)
+        and getattr(http.client.HTTPConnection.send, "_hermes_attempt_hook", False)
+        and getattr(concurrent.futures.ThreadPoolExecutor.submit, "_hermes_attempt_hook", False)
     ):
         return
     with _ATTEMPT_HOOK_LOCK:
-        if not getattr(urllib.request.OpenerDirector.open, "_hermes_attempt_hook", False):
-            orig_open = urllib.request.OpenerDirector.open
-
-            @functools.wraps(orig_open)
-            def _tracked_opener_open(self, *args, **kwargs):
-                _record_opener_open_on_stack(self)
-                return orig_open(self, *args, **kwargs)
-
-            _tracked_opener_open._hermes_attempt_hook = True  # type: ignore[attr-defined]
-            urllib.request.OpenerDirector.open = _tracked_opener_open  # type: ignore[method-assign]
-
-        if not getattr(http.client.HTTPConnection.send, "_hermes_attempt_hook", False):
-            orig_send = http.client.HTTPConnection.send
-
-            @functools.wraps(orig_send)
-            def _tracked_http_send(self, data):
-                if getattr(self, "sock", None) is not None:
-                    _mark_stack_bytes_sent()
-                try:
-                    return orig_send(self, data)
-                finally:
-                    if getattr(self, "sock", None) is not None:
-                        _mark_stack_bytes_sent()
-
-            _tracked_http_send._hermes_attempt_hook = True  # type: ignore[attr-defined]
-            http.client.HTTPConnection.send = _tracked_http_send  # type: ignore[method-assign]
+        _install_opener_open_hook_locked()
+        _install_http_send_hook_locked()
+        _install_threadpool_submit_hook_locked()
 
 
 def _run_tracked_open_attempt(
@@ -450,6 +533,24 @@ def _clear_host_dns_timeout_negative_cache(host: str) -> None:
         clear_fn(host)
 
 
+def _is_eligible_for_dns_retry(
+    opener: Any,
+    frame: _AttemptProvenanceFrame,
+    request: urllib.request.Request,
+    exc: urllib.error.URLError,
+    expected_host: str,
+) -> bool:
+    if _on_running_event_loop():
+        return False
+    if not _exception_owned_by_current_attempt(exc, opener):
+        return False
+    if _opener_passed_preconnect_boundary(opener, frame):
+        return False
+    if not _is_pre_connect_dns_timeout_for_host(exc, expected_host):
+        return False
+    return _is_replayable_request(request)
+
+
 def _open_with(opener, request: urllib.request.Request, timeout: float):
     """Open ``request`` with a cloned opener, carrying its ``addheaders`` on the first hop only."""
     for name, value in getattr(opener, "_hermes_initial_addheaders", ()):
@@ -478,20 +579,20 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 attempt >= _DNS_TIMEOUT_RETRY_MAX_ATTEMPTS
                 or is_bool_timeout
                 or (is_numeric_timeout and not has_numeric_timeout)
-                or _on_running_event_loop()
-                or _opener_passed_preconnect_boundary(opener, frame)
-                or not _is_pre_connect_dns_timeout_for_host(exc, expected_host)
-                or not _is_replayable_request(request)
+                or not _is_eligible_for_dns_retry(opener, frame, request, exc, expected_host)
             ):
+                _stamp_terminal_attempt_error(exc)
                 raise
             if deadline is not None:
                 remaining = deadline - _urllib_clock()
                 if remaining < (_DNS_TIMEOUT_RETRY_BACKOFF_S + _DNS_TIMEOUT_RETRY_MIN_REMAINING_S):
+                    _stamp_terminal_attempt_error(exc)
                     raise
             _urllib_sleep(_DNS_TIMEOUT_RETRY_BACKOFF_S)
             if deadline is not None:
                 retry_timeout = deadline - _urllib_clock()
                 if retry_timeout < _DNS_TIMEOUT_RETRY_MIN_REMAINING_S:
+                    _stamp_terminal_attempt_error(exc)
                     raise
             else:
                 retry_timeout = timeout
