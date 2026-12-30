@@ -24,20 +24,6 @@ logger = logging.getLogger(__name__)
 # Headers safe to forward to a different origin. Everything else is dropped:
 # custom provider headers routinely carry credentials under arbitrary names.
 _CROSS_ORIGIN_SAFE_HEADERS = frozenset({"accept", "user-agent"})
-_CORE_REQUEST_DICT_KEYS = frozenset({
-    "_data",
-    "_full_url",
-    "_tunnel_host",
-    "fragment",
-    "headers",
-    "host",
-    "method",
-    "origin_req_host",
-    "selector",
-    "type",
-    "unredirected_hdrs",
-    "unverifiable",
-})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _DNS_TIMEOUT_RETRY_MAX_ATTEMPTS = 1
 _DNS_TIMEOUT_RETRY_BACKOFF_S = 0.25
@@ -562,83 +548,106 @@ def _clear_host_dns_timeout_negative_cache(host: str) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class _MemoryviewSpec:
-    """Captured buffer layout for faithful C-contiguous memoryview reconstruction."""
-
-    raw_bytes: bytes
-    readonly: bool
-    fmt: str
-    shape: tuple[int, ...]
-    strides: tuple[int, ...]
-    ndim: int
-    itemsize: int
-
-
-@dataclass(frozen=True, slots=True)
 class _RequestAttemptSnapshot:
-    """Pristine pre-Attempt-1 Request state restored before a pre-connect DNS retry."""
+    """Pristine pre-Attempt-1 Request object-graph snapshot restored before DNS retry."""
 
     can_restore: bool
-    full_url: str
-    has_method: bool
-    method: str | None
-    data_kind: str
-    saved_data: bytes | None
-    mv_spec: _MemoryviewSpec | None
-    headers: dict[str, str]
-    unredirected_hdrs: dict[str, str]
-    tunnel_host: Any
-    origin_req_host: Any
-    unverifiable: bool
-    extra_attrs: dict[str, Any]
+    saved_vars: dict[str, Any] | None
 
 
-def _reconstruct_memoryview(spec: _MemoryviewSpec) -> memoryview | None:
-    try:
-        if len(spec.raw_bytes) == 0 and spec.ndim == 1 and spec.fmt != "B":
-            if not spec.readonly and len(spec.fmt) == 1 and spec.fmt in array.typecodes:
-                rebuilt = memoryview(array.array(spec.fmt))
-            else:
-                return None
-        else:
-            backing: bytes | bytearray = spec.raw_bytes if spec.readonly else bytearray(spec.raw_bytes)
-            base = memoryview(backing)
-            if spec.ndim == 0:
-                rebuilt = base.cast(spec.fmt, ())
-            elif spec.ndim != 1 or spec.fmt != "B" or spec.shape != (len(spec.raw_bytes),):
-                rebuilt = base.cast(spec.fmt, spec.shape)
-            else:
-                rebuilt = base
-    except (TypeError, ValueError, BufferError):
-        return None
-    matches = (
-        rebuilt.format == spec.fmt
-        and rebuilt.shape == spec.shape
-        and rebuilt.strides == spec.strides
-        and rebuilt.ndim == spec.ndim
-        and rebuilt.readonly == spec.readonly
-        and rebuilt.itemsize == spec.itemsize
-        and rebuilt.tobytes() == spec.raw_bytes
-    )
-    return rebuilt if matches else None
+def _cast_memoryview_layout(
+    base: memoryview,
+    fmt: str,
+    shape: tuple[int, ...],
+    ndim: int,
+    raw_len: int,
+) -> memoryview:
+    if base.format == fmt and base.shape == shape and base.ndim == ndim:
+        return base
+    byte_view = base if (base.format == "B" and base.ndim == 1) else base.cast("B")
+    if ndim == 0:
+        return byte_view.cast(fmt, ())
+    if ndim != 1 or fmt != "B" or shape != (raw_len,):
+        return byte_view.cast(fmt, shape)
+    return byte_view
 
 
-def _capture_memoryview_spec(mv: memoryview) -> _MemoryviewSpec | None:
-    try:
-        if not mv.c_contiguous:
-            return None
-        spec = _MemoryviewSpec(
-            raw_bytes=mv.tobytes(),
-            readonly=bool(mv.readonly),
-            fmt=mv.format,
-            shape=tuple(mv.shape),
-            strides=tuple(mv.strides),
-            ndim=int(mv.ndim),
-            itemsize=int(mv.itemsize),
-        )
-    except (TypeError, ValueError, BufferError):
-        return None
-    return spec if _reconstruct_memoryview(spec) is not None else None
+def _build_standalone_memoryview(mv: memoryview, raw: bytes) -> memoryview:
+    if len(raw) == 0 and mv.ndim == 1 and mv.format != "B":
+        if not mv.readonly and len(mv.format) == 1 and mv.format in array.typecodes:
+            return memoryview(array.array(mv.format))
+        raise ValueError("unsupported empty typed memoryview")
+    backing: bytes | bytearray = raw if mv.readonly else bytearray(raw)
+    return _cast_memoryview_layout(memoryview(backing), mv.format, tuple(mv.shape), mv.ndim, len(raw))
+
+
+def _clone_memoryview_into_memo(
+    mv: memoryview,
+    memo: dict[int, Any],
+    unshared_mutable_backing_ids: set[int],
+) -> None:
+    if id(mv) in memo:
+        return
+    if not mv.c_contiguous:
+        raise ValueError("non-contiguous memoryview")
+    raw = mv.tobytes()
+    rebuilt: memoryview | None = None
+    backing_obj = mv.obj
+    if backing_obj is not None:
+        orig_view = memoryview(backing_obj)
+        if orig_view.readonly == mv.readonly and orig_view.nbytes == len(raw) and orig_view.tobytes() == raw:
+            copied_obj = copy.deepcopy(backing_obj, memo)
+            rebuilt = _cast_memoryview_layout(
+                memoryview(copied_obj), mv.format, tuple(mv.shape), mv.ndim, len(raw)
+            )
+        elif not mv.readonly:
+            unshared_mutable_backing_ids.add(id(backing_obj))
+    if rebuilt is None:
+        rebuilt = _build_standalone_memoryview(mv, raw)
+    if not (
+        rebuilt.format == mv.format
+        and rebuilt.shape == mv.shape
+        and rebuilt.strides == mv.strides
+        and rebuilt.ndim == mv.ndim
+        and rebuilt.readonly == mv.readonly
+        and rebuilt.itemsize == mv.itemsize
+        and rebuilt.tobytes() == raw
+    ):
+        raise ValueError("memoryview layout mismatch")
+    memo[id(mv)] = rebuilt
+    memo.setdefault(id(memo), []).append(mv)
+
+
+def _collect_graph_memoryviews(obj: Any, seen: set[int], out: list[memoryview]) -> None:
+    obj_id = id(obj)
+    if obj_id in seen:
+        return
+    if isinstance(obj, memoryview):
+        seen.add(obj_id)
+        out.append(obj)
+        return
+    if isinstance(obj, dict):
+        seen.add(obj_id)
+        for key, val in obj.items():
+            _collect_graph_memoryviews(key, seen, out)
+            _collect_graph_memoryviews(val, seen, out)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        seen.add(obj_id)
+        for item in obj:
+            _collect_graph_memoryviews(item, seen, out)
+
+
+def _clone_request_vars_graph(raw_vars: dict[str, Any]) -> dict[str, Any]:
+    memo: dict[int, Any] = {}
+    mvs: list[memoryview] = []
+    _collect_graph_memoryviews(raw_vars, set(), mvs)
+    unshared_mutable_backing_ids: set[int] = set()
+    for mv in mvs:
+        _clone_memoryview_into_memo(mv, memo, unshared_mutable_backing_ids)
+    cloned = copy.deepcopy(raw_vars, memo)
+    if unshared_mutable_backing_ids & memo.keys():
+        raise ValueError("shared mutable sub-slice memoryview")
+    return cloned
 
 
 def _request_has_non_dict_slots(request: urllib.request.Request) -> bool:
@@ -653,79 +662,25 @@ def _request_has_non_dict_slots(request: urllib.request.Request) -> bool:
     return False
 
 
-def _capture_extra_request_attrs(inst_vars: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-    extra: dict[str, Any] = {}
-    for key, val in inst_vars.items():
-        if key in _CORE_REQUEST_DICT_KEYS:
-            continue
-        try:
-            extra[key] = copy.deepcopy(val)
-        except (copy.Error, TypeError, ValueError, AttributeError, RuntimeError, OSError):
-            return False, {}
-    return True, extra
-
-
 def _capture_request_attempt_snapshot(request: urllib.request.Request) -> _RequestAttemptSnapshot:
-    raw_data = request.data
-    mv_spec: _MemoryviewSpec | None = None
-    body_ok = True
-    if isinstance(raw_data, bytearray):
-        data_kind, saved_data = "bytearray", bytes(raw_data)
-    elif isinstance(raw_data, memoryview):
-        data_kind, saved_data = "memoryview", None
-        mv_spec = _capture_memoryview_spec(raw_data)
-        body_ok = mv_spec is not None
-    elif isinstance(raw_data, bytes):
-        data_kind, saved_data = "bytes", raw_data
-    else:
-        data_kind, saved_data = "none", None
-    inst_vars = vars(request)
-    attrs_ok, extra_attrs = (
-        (False, {}) if _request_has_non_dict_slots(request) else _capture_extra_request_attrs(inst_vars)
-    )
-    return _RequestAttemptSnapshot(
-        can_restore=body_ok and attrs_ok,
-        full_url=request.full_url,
-        has_method="method" in inst_vars,
-        method=inst_vars.get("method"),
-        data_kind=data_kind,
-        saved_data=saved_data,
-        mv_spec=mv_spec,
-        headers=dict(request.headers),
-        unredirected_hdrs=dict(request.unredirected_hdrs),
-        tunnel_host=getattr(request, "_tunnel_host", None),
-        origin_req_host=getattr(request, "origin_req_host", None),
-        unverifiable=bool(getattr(request, "unverifiable", False)),
-        extra_attrs=extra_attrs,
-    )
+    if _request_has_non_dict_slots(request):
+        return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
+    try:
+        cloned_vars = _clone_request_vars_graph(dict(vars(request)))
+    except Exception:  # health: allow BLE001 -- custom Request attributes can raise arbitrary Exception subclasses during copy/pickle
+        return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
+    return _RequestAttemptSnapshot(can_restore=True, saved_vars=cloned_vars)
 
 
-def _restore_request_attempt_snapshot(
-    request: urllib.request.Request,
+def _prepare_restored_request_vars(
     snapshot: _RequestAttemptSnapshot | None,
-) -> None:
-    if snapshot is None or not snapshot.can_restore:
-        return
-    if snapshot.data_kind == "bytearray":
-        restored_data: Any = bytearray(snapshot.saved_data or b"")
-    elif snapshot.data_kind == "memoryview":
-        assert snapshot.mv_spec is not None
-        restored_data = _reconstruct_memoryview(snapshot.mv_spec)
-    else:
-        restored_data = snapshot.saved_data
-    inst_vars = vars(request)
-    inst_vars.clear()
-    request._tunnel_host = snapshot.tunnel_host  # type: ignore[attr-defined]
-    request.origin_req_host = snapshot.origin_req_host
-    request.unverifiable = snapshot.unverifiable
-    request.full_url = snapshot.full_url
-    request._data = restored_data  # type: ignore[attr-defined]
-    request.headers = dict(snapshot.headers)
-    request.unredirected_hdrs = dict(snapshot.unredirected_hdrs)
-    if snapshot.has_method:
-        request.method = snapshot.method  # type: ignore[assignment]
-    for key, val in snapshot.extra_attrs.items():
-        inst_vars[key] = copy.deepcopy(val)
+) -> dict[str, Any] | None:
+    if snapshot is None or not snapshot.can_restore or snapshot.saved_vars is None:
+        return None
+    try:
+        return _clone_request_vars_graph(snapshot.saved_vars)
+    except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if second-pass attribute copy raises
+        return None
 
 
 def _is_eligible_for_dns_retry(
@@ -824,10 +779,15 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 state.preconnect_reason = None
                 if not eligible:
                     raise
+                restored_vars = _prepare_restored_request_vars(request_snapshot)
+                if restored_vars is None:
+                    raise
                 budget_ok, retry_timeout = _compute_post_backoff_retry_timeout(deadline, timeout)
                 if not budget_ok:
                     raise
-                _restore_request_attempt_snapshot(request, request_snapshot)
+                inst_vars = vars(request)
+                inst_vars.clear()
+                inst_vars.update(restored_vars)
                 _clear_host_dns_timeout_negative_cache(expected_host)
                 logger.warning(
                     "[URLLIB_DNS_RETRY] host=%s remaining_s=%.2f",

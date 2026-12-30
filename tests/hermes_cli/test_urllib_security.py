@@ -14,6 +14,7 @@ import importlib
 import io
 import json
 import logging
+import pickle
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import queue
 import socket
@@ -1058,56 +1059,33 @@ def test_accepted_post_never_replays_when_transport_uses_separate_urlopen(
         def https_open(self, req):
             seen_requests.append((req.get_method(), req.full_url))
             if req.full_url.endswith("/push"):
-                # Simulate accepted POST followed by separate urllib.request.urlopen() status check.
-                status_req = urllib.request.Request("https://relay.example.test/status", method="GET")
-                urllib.request.urlopen(status_req, timeout=req.timeout)
-                resp = urllib.response.addinfourl(
-                    io.BytesIO(b'{"accepted":true}'), email.message.Message(), req.full_url, code=202
-                )
+                urllib.request.urlopen(urllib.request.Request("https://relay.example.test/status", method="GET"), timeout=req.timeout)
+                resp = urllib.response.addinfourl(io.BytesIO(b'{"accepted":true}'), email.message.Message(), req.full_url, code=202)
                 resp.msg = "Accepted"
                 return resp
             raise urllib.error.URLError(_make_tagged_dns_timeout("relay.example.test"))
 
-    monkeypatch.setattr(
-        urllib.request,
-        "_opener",
-        urllib.request.build_opener(urllib.request.ProxyHandler({}), _NestedUrlopenTransport()),
-    )
-
-    post_req = urllib.request.Request(
-        "https://relay.example.test/push",
-        data=b'{"notification":"once-only"}',
-        headers={"Authorization": "Bearer secret"},
-        method="POST",
-    )
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), _NestedUrlopenTransport()))
+    post_req = urllib.request.Request("https://relay.example.test/push", data=b'{"notification":"once-only"}', headers={"Authorization": "Bearer secret"}, method="POST")
     with pytest.raises(urllib.error.URLError):
         opener_fn(post_req, timeout=15.0)
-
-    assert slept == []
-    assert [m for m, u in seen_requests if u.endswith("/push")] == ["POST"]
+    assert slept == [] and [m for m, u in seen_requests if u.endswith("/push")] == ["POST"]
 
 
-def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_real_wire_preconnect_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_real_wire_preconnect_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Codex v6 A2-B1 + A1-H4 + A1-H6: Transmitting bytes over HTTPConnection.send blocks replay, registered foreign handler attributes never crash retry, and real stdlib HTTPHandler pre-connect DNS timeout retries cleanly."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
-
     server = _server()
     _RecordingHandler.requests = []
     try:
-        # Part 1 (Variant A): Custom BaseHandler transmits POST directly via http.client.HTTPConnection,
-        # then hits a real Hermes pre-connect DNS timeout on a follow-up status check -> 0 parent retries.
         monkeypatch.setattr(
-            socket,
-            "getaddrinfo",
+            socket, "getaddrinfo",
             lambda host, port, family=0, type=0, proto=0, flags=0: (
                 (_ for _ in ()).throw(_make_tagged_dns_timeout("localhost"))
-                if host == "localhost"
-                else [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+                if host == "localhost" else [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
             ),
         )
 
@@ -1187,22 +1165,15 @@ def test_http_connection_send_provenance_blocks_post_send_replay_while_allowing_
 @pytest.mark.parametrize("parent_opener", [open_credentialed_url, open_tls_or_loopback_url])
 @pytest.mark.parametrize("child_opener", [open_credentialed_url, open_tls_or_loopback_url])
 def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preserving_child_retry(
-    monkeypatch: pytest.MonkeyPatch,
-    placement: str,
-    dispatch_mode: str,
-    parent_opener,
-    child_opener,
+    monkeypatch: pytest.MonkeyPatch, placement: str, dispatch_mode: str, parent_opener, child_opener
 ) -> None:
-    """Codex v8/v10/v12 A2-B1 + A1-H9: Accepted POST delegated inline, via ThreadPoolExecutor, or via raw Thread (both when status runs in worker and when status runs via parent super().http_open) MUST NEVER replay (1 POST, 1 wire body, 0 parent retries)."""
+    """Codex v8/v10/v12 A2-B1 + A1-H9: Accepted POST delegated inline, via ThreadPoolExecutor, or via raw Thread MUST NEVER replay (1 POST, 1 wire body, 0 parent retries)."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
-
     wire_bodies: list[bytes] = []
-    post_count = {"n": 0}
-    status_attempts = {"n": 0}
-    status_recovers_on_child_retry = {"enabled": False}
+    post_count, status_attempts, status_recovers_on_child_retry = {"n": 0}, {"n": 0}, {"enabled": False}
 
     def _dispatch(fn, *args):
         if dispatch_mode == "inline":
@@ -1229,8 +1200,7 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
     def _run_case() -> None:
         wire_bodies.clear()
         slept.clear()
-        post_count["n"] = 0
-        status_attempts["n"] = 0
+        post_count["n"], status_attempts["n"] = 0, 0
 
         if placement == "both_in_worker":
             def _stock_child_https_connect(self) -> None:
@@ -1240,10 +1210,7 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
                     return
                 status_attempts["n"] += 1
                 if status_recovers_on_child_retry["enabled"] and status_attempts["n"] >= 2:
-                    self.sock = _FakeRawHttpSocket(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n"
-                        b'{"status":"ok"}'
-                    )
+                    self.sock = _FakeRawHttpSocket(b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{"status":"ok"}')
                     return
                 raise _make_tagged_dns_timeout("relay.example.test")
 
@@ -1253,11 +1220,7 @@ def test_nested_hermes_openers_never_replay_accepted_parent_post_while_preservin
                 handler_order = 490
 
                 def _forward(self, req):
-                    monkeypatch.setattr(
-                        urllib.request,
-                        "_opener",
-                        urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()),
-                    )
+                    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler()))
                     inner_post = urllib.request.Request(
                         "https://relay.example.test:8443/push-inner",
                         data=req.data,
@@ -1546,29 +1509,22 @@ def test_http_503_errors_do_not_retain_open_response_streams_in_provenance_ring(
 @pytest.mark.parametrize("parent_opener", [open_credentialed_url, open_tls_or_loopback_url])
 @pytest.mark.parametrize("child_opener", [open_credentialed_url, open_tls_or_loopback_url])
 def test_prewarmed_executor_post_with_separate_status_handler_never_replays_across_all_openers(
-    monkeypatch: pytest.MonkeyPatch,
-    attach_parent: bool,
-    parent_opener,
-    child_opener,
+    monkeypatch: pytest.MonkeyPatch, attach_parent: bool, parent_opener, child_opener
 ) -> None:
     """Codex v14 A2-B1 Variant B: Prewarmed ThreadPoolExecutor delegating accepted POST + separate HTTPHandler() status GET hitting DNS timeout MUST perform 0 parent retries."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
-
     wire_bodies: list[bytes] = []
-    post_count = {"n": 0}
-    status_dns_calls = {"n": 0}
+    post_count, status_dns_calls = {"n": 0}, {"n": 0}
 
     def _timeout_dns(host, port, family=0, type=0, proto=0, flags=0):
         status_dns_calls["n"] += 1
         raise _make_tagged_dns_timeout("localhost")
 
     monkeypatch.setattr(socket, "getaddrinfo", _timeout_dns)
-
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as prewarmed_executor:
-        # Pre-warm worker thread BEFORE entering parent_opener so no Thread.start() fires during http_open.
         assert prewarmed_executor.submit(lambda: "warm").result(timeout=5.0) == "warm"
 
         class _PrewarmedForwardingHandler(urllib.request.BaseHandler):
@@ -1818,57 +1774,87 @@ def test_installed_httpx_custom_transport_never_replays_accepted_post(
 
 @pytest.mark.parametrize(
     "mutation_mode",
-    ["stream_to_bytes", "bytes_to_cloned_stream", "bytes_to_inplace_stream", "non_contiguous_memoryview", "uncopyable_request_attr"],
+    ["stream_to_bytes", "bytes_to_cloned_stream", "bytes_to_inplace_stream", "non_contiguous_memoryview", "uncopyable_request_attr", "pickling_error_attr", "copy_once_then_typeerror_attr"],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_streaming_body_preprocessor_mutations_never_retry(
     monkeypatch: pytest.MonkeyPatch, mutation_mode: str, opener_fn
 ) -> None:
-    """Codex v18/v22 A2-B6 & A2-B7 fail-closed: Stream mutations, non-contiguous memoryviews, and uncopyable custom Request attrs MUST perform 0 retries and preserve original DNS URLError."""
+    """Codex v18/v22/v24 A2-B6 & A2-B7a.2 fail-closed: Stream mutations, non-contiguous memoryviews, PicklingError attrs, and second-copy TypeError attrs MUST perform 0 retries and preserve original behavior/URLError."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     processor_inputs: list[type] = []
     connect_calls = {"n": 0}
     dns_exc = _make_tagged_dns_timeout("relay.example.test")
 
+    class _RaisesPicklingErrorAttr:
+        def __deepcopy__(self, _memo):
+            raise pickle.PicklingError("unpicklable custom attr")
+
+    class _CopyOnceThenTypeErrorAttr:
+        def __init__(self, remaining: int = 1) -> None:
+            self._remaining = remaining
+
+        def __deepcopy__(self, _memo):
+            if self._remaining <= 0:
+                raise TypeError("second deepcopy failed")
+            return _CopyOnceThenTypeErrorAttr(self._remaining - 1)
+
     class _BodyMutatingPreprocessor(urllib.request.BaseHandler):
         handler_order = 100
 
         def https_request(self, req):
             processor_inputs.append(type(req.data))
-            if mutation_mode in ("non_contiguous_memoryview", "uncopyable_request_attr"):
-                return req
-            if mutation_mode == "stream_to_bytes":
-                req.data = req.data.read()  # type: ignore[union-attr]
-                return req
-            stream = io.BytesIO(bytes(req.data or b""))
-            if mutation_mode == "bytes_to_inplace_stream":
-                req.data = stream
-                return req
-            cloned = urllib.request.Request(req.full_url, data=stream, headers=dict(req.header_items()), method=req.get_method())
-            cloned.timeout = req.timeout  # type: ignore[attr-defined]
-            return cloned
+            match mutation_mode:
+                case "non_contiguous_memoryview" | "uncopyable_request_attr" | "pickling_error_attr" | "copy_once_then_typeerror_attr":
+                    return req
+                case "stream_to_bytes":
+                    req.data = req.data.read()  # type: ignore[union-attr]
+                    return req
+                case "bytes_to_inplace_stream":
+                    req.data = io.BytesIO(bytes(req.data or b""))
+                    return req
+                case _:
+                    cloned = urllib.request.Request(req.full_url, data=io.BytesIO(bytes(req.data or b"")), headers=dict(req.header_items()), method=req.get_method())
+                    cloned.timeout = req.timeout  # type: ignore[attr-defined]
+                    return cloned
 
-    def _timeout_connect(self) -> None:
-        connect_calls["n"] += 1
-        raise dns_exc
-
-    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _timeout_connect)
     monkeypatch.setattr(
         urllib.request,
         "_opener",
         urllib.request.build_opener(urllib.request.ProxyHandler({}), _BodyMutatingPreprocessor(), urllib.request.HTTPSHandler()),
     )
 
-    if mutation_mode == "stream_to_bytes":
-        initial_body: Any = io.BytesIO(b"payload")
-    elif mutation_mode == "non_contiguous_memoryview":
-        initial_body = memoryview(bytearray(b"01234567"))[::2]
-    else:
-        initial_body = b"payload"
+    if mutation_mode == "pickling_error_attr":
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", _FakeRawHttpSocket(_RAW_202_ACCEPTED)))
+        ok_req = urllib.request.Request("https://relay.example.test/v1/push", data=b"payload", method="POST")
+        ok_req._bad_attr = _RaisesPicklingErrorAttr()  # type: ignore[attr-defined]
+        with opener_fn(ok_req, timeout=15.0) as ok_resp:
+            assert ok_resp.status == 202
+        processor_inputs.clear()
+
+    def _timeout_connect(self) -> None:
+        connect_calls["n"] += 1
+        raise dns_exc
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", _timeout_connect)
+    match mutation_mode:
+        case "stream_to_bytes":
+            initial_body: Any = io.BytesIO(b"payload")
+        case "non_contiguous_memoryview":
+            initial_body = memoryview(bytearray(b"01234567"))[::2]
+        case _:
+            initial_body = b"payload"
     req = urllib.request.Request("https://relay.example.test/v1/push", data=initial_body, headers={"Content-Length": "7"}, method="POST")
-    if mutation_mode == "uncopyable_request_attr":
-        req._custom_lock = Lock()  # type: ignore[attr-defined]
+    match mutation_mode:
+        case "uncopyable_request_attr":
+            req._custom_lock = Lock()  # type: ignore[attr-defined]
+        case "pickling_error_attr":
+            req._bad_attr = _RaisesPicklingErrorAttr()  # type: ignore[attr-defined]
+        case "copy_once_then_typeerror_attr":
+            req._fragile_attr = _CopyOnceThenTypeErrorAttr()  # type: ignore[attr-defined]
+        case _:
+            pass
     with pytest.raises(urllib.error.URLError) as exc_info:
         opener_fn(req, timeout=15.0)
     assert exc_info.value.reason is dns_exc
@@ -1880,13 +1866,13 @@ def test_streaming_body_preprocessor_mutations_never_retry(
 @pytest.mark.parametrize("scheme", ["http", "https"])
 @pytest.mark.parametrize(
     "transform_kind",
-    ["gzip_bytes", "guarded_gzip_attr", "guarded_json_envelope", "inplace_bytearray", "typed_uint16_memoryview"],
+    ["gzip_bytes", "guarded_gzip_attr", "guarded_json_envelope", "inplace_bytearray", "typed_uint16_memoryview", "shared_dict_refs", "shared_bytearray_buffer"],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
     monkeypatch: pytest.MonkeyPatch, scheme: str, transform_kind: str, opener_fn
 ) -> None:
-    """Codex v20/v22 A2-B7/B7a/B7b: Request processors mutating req.data, setting request attributes, or mutating typed memoryviews MUST produce byte-identical wire payloads on retry vs direct success."""
+    """Codex v20/v22/v24 A2-B7/B7a/B7b: Request processors mutating req.data, setting request attrs, mutating typed memoryviews, or relying on shared Request object references MUST produce byte-identical wire payloads on retry vs direct success."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
     slept: list[float] = []
@@ -1914,6 +1900,11 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
                 case "typed_uint16_memoryview":
                     assert isinstance(req.data, memoryview) and req.data.format == "H" and req.data.shape == (2,)
                     req.data[1] = 2
+                case "shared_dict_refs":
+                    req.meta["tag"] = "B"  # type: ignore[attr-defined]
+                    req.data = req.payload["tag"].encode("ascii")  # type: ignore[attr-defined]
+                case "shared_bytearray_buffer":
+                    req.buffer.extend(b"y")  # type: ignore[attr-defined]
                 case _:
                     assert isinstance(req.data, bytearray)
                     req.data.extend(b"\n")
@@ -1949,13 +1940,22 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
         monkeypatch.setattr(socket, "getaddrinfo", _fake_dns)
         monkeypatch.setattr(http.client.HTTPConnection, "connect", _fake_connect)
         monkeypatch.setattr(http.client.HTTPSConnection, "connect", _fake_connect)
-        if transform_kind == "inplace_bytearray":
-            payload: Any = bytearray(raw_json)
-        elif transform_kind == "typed_uint16_memoryview":
-            payload = memoryview(array.array("H", [1, 0]))
-        else:
-            payload = raw_json
+        match transform_kind:
+            case "inplace_bytearray":
+                payload: Any = bytearray(raw_json)
+            case "typed_uint16_memoryview":
+                payload = memoryview(array.array("H", [1, 0]))
+            case "shared_bytearray_buffer":
+                payload = bytearray(b"x")
+            case _:
+                payload = raw_json
         req = urllib.request.Request(f"{scheme}://{host}/v1/push", data=payload, headers={"Content-Type": "application/octet-stream"})
+        if transform_kind == "shared_dict_refs":
+            shared = {"tag": "A"}
+            req.payload = shared  # type: ignore[attr-defined]
+            req.meta = shared  # type: ignore[attr-defined]
+        elif transform_kind == "shared_bytearray_buffer":
+            req.buffer = payload  # type: ignore[attr-defined]
         with opener_fn(req, timeout=15.0) as resp:
             assert resp.status == 202
             resp.read()
@@ -1968,13 +1968,18 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
         retried_wire = _execute(fail_first_dns=True)
         assert retried_wire == control_wire
         _hdr_block, wire_body = retried_wire.split(b"\r\n\r\n", 1)
-        if transform_kind in ("gzip_bytes", "guarded_gzip_attr"):
-            assert gzip.decompress(wire_body) == raw_json
-        elif transform_kind == "guarded_json_envelope":
-            assert json.loads(wire_body.decode("utf-8")) == {"wrapped": {"ok": True}}
-        elif transform_kind == "typed_uint16_memoryview":
-            assert wire_body == array.array("H", [1, 2]).tobytes()
-        else:
-            assert wire_body == raw_json + b"\n"
+        match transform_kind:
+            case "gzip_bytes" | "guarded_gzip_attr":
+                assert gzip.decompress(wire_body) == raw_json
+            case "guarded_json_envelope":
+                assert json.loads(wire_body.decode("utf-8")) == {"wrapped": {"ok": True}}
+            case "typed_uint16_memoryview":
+                assert wire_body == array.array("H", [1, 2]).tobytes()
+            case "shared_dict_refs":
+                assert wire_body == b"B"
+            case "shared_bytearray_buffer":
+                assert wire_body == b"xy"
+            case _:
+                assert wire_body == raw_json + b"\n"
     finally:
         hb.invalidate_dns_cache()
