@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import array
 import asyncio
 import copy
+import gc
 import http.client
 import logging
 import socket
@@ -16,6 +17,7 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from collections.abc import Callable, Iterable
 from typing import Any, ClassVar
 
@@ -672,6 +674,75 @@ _WATCHED_REQUEST_KEYS: frozenset[str] = frozenset({"_data", "_full_url", "fragme
 _ORIG_STDLIB_REQUEST_ITEMS: tuple[tuple[str, Any], ...] = tuple(vars(urllib.request.Request).items())
 _ORIG_STDLIB_REQUEST_BY_KEY: dict[str, Any] = dict(_ORIG_STDLIB_REQUEST_ITEMS)
 _RequestClassItems = tuple[tuple[Any, Any], ...]
+_TYPE_RAW_MRO_GET = vars(type)["__mro__"].__get__
+_RECONSTRUCTED_GRAPH_TYPE_IDS: frozenset[int] = frozenset(
+    id(cls) for cls in (dict, list, bytearray, array.array, memoryview, types.SimpleNamespace)
+)
+_GC_ATOMIC_OR_CODE_TYPE_IDS: frozenset[int] = _ATOMIC_IMMUTABLE_TYPE_IDS | frozenset({id(types.CodeType)})
+_HERMES_INTERNAL_HANDLER_CLASSES: tuple[type, ...] = (
+    _AttemptBoundaryTracker,
+    _CrossOriginRequestSanitizer,
+    SafeCredentialRedirectHandler,
+    _TlsOrLoopbackRedirectHandler,
+)
+_HERMES_INTERNAL_HANDLER_TYPE_IDS: frozenset[int] = frozenset(id(cls) for cls in _HERMES_INTERNAL_HANDLER_CLASSES)
+_GC_SKIP_TRAVERSE_TYPE_IDS: frozenset[int] = _HERMES_INTERNAL_HANDLER_TYPE_IDS | frozenset(
+    id(cls)
+    for cls in (
+        types.ModuleType,
+        types.FrameType,
+        types.BuiltinFunctionType,
+        types.BuiltinMethodType,
+        types.GetSetDescriptorType,
+        types.MemberDescriptorType,
+        types.WrapperDescriptorType,
+        types.MethodDescriptorType,
+        getattr(types, "ClassMethodDescriptorType", None),
+    )
+    if cls is not None
+)
+_WATCHED_EXTERNAL_CLASSES: tuple[type, ...] = tuple(
+    cls
+    for cls in (
+        urllib.request.Request,
+        urllib.request.BaseHandler,
+        urllib.request.OpenerDirector,
+        urllib.request.AbstractHTTPHandler,
+        urllib.request.HTTPHandler,
+        _HTTPS_HANDLER_CLS,
+        urllib.request.ProxyHandler,
+        urllib.request.HTTPRedirectHandler,
+        getattr(urllib.request, "UnknownHandler", None),
+        getattr(urllib.request, "HTTPDefaultErrorHandler", None),
+        getattr(urllib.request, "FTPHandler", None),
+        getattr(urllib.request, "FileHandler", None),
+        getattr(urllib.request, "DataHandler", None),
+        getattr(urllib.request, "HTTPErrorProcessor", None),
+        *_HERMES_INTERNAL_HANDLER_CLASSES,
+        *_STOCK_HTTP_CONNECTION_CLASSES,
+    )
+    if type(cls) is type
+)
+_STDLIB_SKIP_CLASS_IDS: frozenset[int] = (
+    frozenset({id(object), id(type)})
+    | frozenset(id(cls) for cls in _WATCHED_EXTERNAL_CLASSES)
+    | frozenset(id(cls) for cls in _PINNED_SUPPORTED_TYPES)
+)
+_STDLIB_FUNCTION_MODULES: frozenset[str] = frozenset(
+    {
+        "urllib.request",
+        "urllib.parse",
+        "urllib.error",
+        "urllib.response",
+        "http.client",
+        "email.parser",
+        "socket",
+        "ssl",
+        "agent.proxy_bypass",
+        "agent.ssl_verify",
+        __name__,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -682,7 +753,8 @@ class _RequestAttemptSnapshot:
     target_vars: dict[str, Any] | None = None
     saved_vars: dict[str, Any] | None = None
     request_items_snapshot: _RequestClassItems = ()
-    forbidden_ids: frozenset[int] = frozenset()
+    orig_graph_ids: frozenset[int] = frozenset()
+    orig_graph_refs: tuple[Any, ...] = ()
 
 
 def _stdlib_request_entry_is_benign_extra(key: str, val: Any) -> bool:
@@ -796,47 +868,155 @@ def _extract_passive_replayable_signature(
     return _extract_passive_replayable_signature_from_vars(live_vars)
 
 
-def _record_non_atomic_dict_values(mapping: dict[Any, Any], out: set[int]) -> None:
-    out.add(id(mapping))
-    for _key, val in mapping.items():
-        if id(type(val)) not in _ATOMIC_IMMUTABLE_TYPE_IDS:
-            out.add(id(val))
+def _is_weakref_type(cls: type) -> bool:
+    try:
+        return any(base is weakref.ReferenceType for base in _TYPE_RAW_MRO_GET(cls))
+    except Exception:  # health: allow BLE001 -- non-standard metaclasses fail closed to non-weakref
+        return False
 
 
-def _collect_forbidden_external_ids(opener: Any = None) -> frozenset[int]:
+def _collect_code_global_names(root_code: types.CodeType) -> frozenset[str]:
+    names: set[str] = set()
+    pending = [root_code]
+    while pending:
+        code_obj = pending.pop()
+        for name in code_obj.co_names:
+            if type(name) is str:
+                names.add(name)
+        for const in code_obj.co_consts:
+            if type(const) is types.CodeType:
+                pending.append(const)
+    return frozenset(names)
+
+
+def _record_forbidden_obj(obj: Any, forbidden: set[int], held_refs: list[Any]) -> None:
+    forbidden.add(id(obj))
+    held_refs.append(obj)
+
+
+def _enqueue_function_referents(
+    fn: types.FunctionType,
+    stack: list[Any],
+    forbidden: set[int],
+    held_refs: list[Any],
+) -> None:
+    g_dict = fn.__globals__
+    b_dict = fn.__builtins__
+    if type(g_dict) is dict:
+        _record_forbidden_obj(g_dict, forbidden, held_refs)
+    if type(b_dict) is dict:
+        _record_forbidden_obj(b_dict, forbidden, held_refs)
+    for ref in gc.get_referents(fn):
+        if ref is not g_dict and ref is not b_dict:
+            stack.append(ref)
+    mod_name = fn.__module__
+    code_obj = fn.__code__
+    if (
+        type(g_dict) is dict
+        and type(code_obj) is types.CodeType
+        and (type(mod_name) is not str or mod_name not in _STDLIB_FUNCTION_MODULES)
+    ):
+        co_names = _collect_code_global_names(code_obj)
+        if co_names:
+            for gk, gv in tuple(g_dict.items()):
+                if type(gk) is str and gk in co_names:
+                    stack.append(gv)
+
+
+def _seed_external_roots(
+    opener: Any,
+    stack: list[Any],
+    forbidden: set[int],
+    held_refs: list[Any],
+) -> None:
+    for cls in _WATCHED_EXTERNAL_CLASSES:
+        _record_forbidden_obj(cls, forbidden, held_refs)
+        for _k, val in tuple(vars(cls).items()):
+            stack.append(val)
+    if opener is not None:
+        stack.append(opener)
+    installed = getattr(urllib.request, "_opener", None)
+    if installed is not None and installed is not opener:
+        stack.append(installed)
+
+
+def _enqueue_non_function_referents(cur: Any, cur_type: type, stack: list[Any]) -> None:
+    if cur_type is memoryview and cur.obj is not None:
+        stack.append(cur.obj)
+    elif _is_weakref_type(cur_type):
+        target = weakref.ReferenceType.__call__(cur)
+        if target is not None:
+            stack.append(target)
+    stack.extend(gc.get_referents(cur))
+
+
+def _collect_forbidden_external_ids(
+    opener: Any = None,
+    *,
+    request_bound_ids: frozenset[int] = frozenset(),
+) -> tuple[frozenset[int], tuple[Any, ...]]:
     forbidden: set[int] = set()
-    watched_classes = (
-        urllib.request.Request,
-        urllib.request.BaseHandler,
-        urllib.request.OpenerDirector,
-        urllib.request.AbstractHTTPHandler,
-        urllib.request.HTTPHandler,
-        _HTTPS_HANDLER_CLS,
-        urllib.request.ProxyHandler,
-        *_STOCK_HTTP_CONNECTION_CLASSES,
-    )
-    for cls in watched_classes:
-        if cls is None or type(cls) is not type:
+    held_refs: list[Any] = []
+    seen: set[int] = set()
+    stack: list[Any] = []
+    _seed_external_roots(opener, stack, forbidden, held_refs)
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in request_bound_ids:
+            raise TypeError("external state pre-binds request")
+        if cid in seen or cid in _STDLIB_SKIP_CLASS_IDS:
             continue
-        forbidden.add(id(cls))
-        for _k, val in vars(cls).items():
-            if id(type(val)) not in _ATOMIC_IMMUTABLE_TYPE_IDS:
-                forbidden.add(id(val))
-    if type(opener) is urllib.request.OpenerDirector:
-        forbidden.add(id(opener))
-        op_vars = vars(opener)
-        _record_non_atomic_dict_values(op_vars, forbidden)
-        handlers = op_vars.get("handlers")
-        if type(handlers) is list:
-            for handler in handlers:
-                forbidden.add(id(handler))
-                try:
-                    h_vars = _BASE_HANDLER_RAW_DICT_GET(handler)
-                    if type(h_vars) is dict:
-                        _record_non_atomic_dict_values(h_vars, forbidden)
-                except Exception:  # health: allow BLE001 -- custom handler instances may not use BaseHandler dict slot
-                    continue
-    return frozenset(forbidden)
+        cur_type = type(cur)
+        if cur_type is int and cur >= 65536:
+            forbidden.add(cur)
+            continue
+        ctid = id(cur_type)
+        if ctid in _GC_ATOMIC_OR_CODE_TYPE_IDS or ctid in _GC_SKIP_TRAVERSE_TYPE_IDS:
+            continue
+        seen.add(cid)
+        if ctid in _RECONSTRUCTED_GRAPH_TYPE_IDS:
+            _record_forbidden_obj(cur, forbidden, held_refs)
+        if cur_type is types.FunctionType:
+            _enqueue_function_referents(cur, stack, forbidden, held_refs)
+        else:
+            _enqueue_non_function_referents(cur, cur_type, stack)
+    return frozenset(forbidden), tuple(held_refs)
+
+
+def _collect_reconstructed_graph_nodes(
+    raw_vars: dict[str, Any],
+    sentinel_ids: frozenset[int],
+) -> tuple[frozenset[int], tuple[Any, ...]]:
+    ids: set[int] = set()
+    refs: list[Any] = []
+    seen = set(sentinel_ids)
+    stack: list[Any] = [item for pair in raw_vars.items() for item in pair]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        cur_type = type(cur)
+        ctid = id(cur_type)
+        if ctid in _ATOMIC_IMMUTABLE_TYPE_IDS:
+            continue
+        seen.add(cid)
+        if ctid in _RECONSTRUCTED_GRAPH_TYPE_IDS:
+            ids.add(cid)
+            refs.append(cur)
+        if cur_type is dict:
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+        elif ctid in _ITERABLE_CONTAINER_TYPE_IDS:
+            stack.extend(cur)
+        elif cur_type is memoryview and cur.obj is not None:
+            stack.append(cur.obj)
+        elif cur_type is types.SimpleNamespace:
+            ns_dict = _resolve_simplenamespace_dict(cur)
+            if ns_dict is not None:
+                stack.append(ns_dict)
+    return frozenset(ids), tuple(refs)
 
 
 def _resolve_simplenamespace_dict(obj: Any) -> dict[str, Any] | None:
@@ -856,11 +1036,13 @@ def _preseed_graph_namespaces(
     obj_id = id(obj)
     if obj_id in seen or obj_id in memo:
         return
-    if obj_id in forbidden_ids:
-        raise TypeError("request graph aliases external state")
     obj_type = type(obj)
     obj_type_id = id(obj_type)
-    if obj_type_id in _ATOMIC_IMMUTABLE_TYPE_IDS or obj_type_id in _BUFFER_LEAF_EXACT_TYPE_IDS:
+    if obj_type_id in _ATOMIC_IMMUTABLE_TYPE_IDS:
+        return
+    if obj_id in forbidden_ids:
+        raise TypeError("request graph aliases external state")
+    if obj_type_id in _BUFFER_LEAF_EXACT_TYPE_IDS:
         return
     if obj_type is dict:
         seen.add(obj_id)
@@ -1028,11 +1210,11 @@ def _clone_graph_node(obj: Any, ctx: _GraphCloneContext) -> Any:
     obj_id = id(obj)
     if obj_id in ctx.memo:
         return ctx.memo[obj_id]
-    if obj_id in ctx.forbidden_ids:
-        raise TypeError("request graph aliases external state")
     obj_type_id = id(type(obj))
     if obj_type_id in _ATOMIC_IMMUTABLE_TYPE_IDS:
         return obj
+    if obj_id in ctx.forbidden_ids:
+        raise TypeError("request graph aliases external state")
     cloner = _EXACT_TYPE_CLONERS_BY_ID.get(obj_type_id)
     if cloner is not None:
         return cloner(obj, ctx)
@@ -1153,9 +1335,12 @@ def _capture_request_attempt_snapshot(
         return _RequestAttemptSnapshot(can_restore=False)
     try:
         req_items = tuple(vars(urllib.request.Request).items())
-        forbidden_ids = _collect_forbidden_external_ids(opener)
+        bound_ids = frozenset({id(request), id(resolved_vars)})
+        forbidden_ids, held_refs = _collect_forbidden_external_ids(opener, request_bound_ids=bound_ids)
         memo_seed = {id(request): _REQ_SELF_SENTINEL, id(resolved_vars): _REQ_VARS_SENTINEL}
         cloned_vars = _clone_request_vars_graph(resolved_vars, memo_seed, forbidden_ids)
+        del held_refs
+        orig_ids, orig_refs = _collect_reconstructed_graph_nodes(resolved_vars, bound_ids)
     except Exception:  # health: allow BLE001 -- custom Request attributes fail closed when graph is outside supported algebra
         return _RequestAttemptSnapshot(can_restore=False)
     return _RequestAttemptSnapshot(
@@ -1163,7 +1348,8 @@ def _capture_request_attempt_snapshot(
         target_vars=resolved_vars,
         saved_vars=cloned_vars,
         request_items_snapshot=req_items,
-        forbidden_ids=forbidden_ids,
+        orig_graph_ids=orig_ids,
+        orig_graph_refs=orig_refs,
     )
 
 
@@ -1184,6 +1370,8 @@ def _can_commit_restored_request_vars(
 def _prepare_restored_request_vars(
     request: urllib.request.Request,
     snapshot: _RequestAttemptSnapshot | None,
+    *,
+    opener: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     if (
         snapshot is None
@@ -1194,8 +1382,13 @@ def _prepare_restored_request_vars(
         return None
     live_vars = snapshot.target_vars
     try:
+        post_forbidden, post_refs = _collect_forbidden_external_ids(opener)
+        disjoint = snapshot.orig_graph_ids.isdisjoint(post_forbidden)
+        del post_refs
+        if not disjoint:
+            return None
         memo_seed = {_REQ_SELF_SENTINEL_ID: request, _REQ_VARS_SENTINEL_ID: live_vars}
-        restored_vars = _clone_request_vars_graph(snapshot.saved_vars, memo_seed, snapshot.forbidden_ids)
+        restored_vars = _clone_request_vars_graph(snapshot.saved_vars, memo_seed, frozenset())
     except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if second-pass graph reconstruction fails
         return None
     return live_vars, restored_vars
@@ -1319,7 +1512,7 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 state.preconnect_reason = None
                 if not eligible:
                     raise
-                prepared = _prepare_restored_request_vars(request, request_snapshot)
+                prepared = _prepare_restored_request_vars(request, request_snapshot, opener=opener)
                 if prepared is None:
                     raise
                 target_vars, restored_vars = prepared
