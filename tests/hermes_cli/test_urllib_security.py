@@ -1614,24 +1614,13 @@ def test_request_preprocessor_using_fresh_executor_preserves_preconnect_dns_retr
 
 
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
-def test_concurrent_stock_posts_synchronized_before_do_open_both_retry_and_succeed(
-    monkeypatch: pytest.MonkeyPatch,
-    opener_fn,
-) -> None:
+def test_concurrent_stock_posts_synchronized_before_do_open_both_retry_and_succeed(monkeypatch: pytest.MonkeyPatch, opener_fn) -> None:
     """Codex v16 A1-B5: Two concurrent stock byte-bearing POST requests synchronized between OpenerDirector.open() and do_open() MUST BOTH retry once and return 202."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
-    slept_lock = Lock()
+    slept_lock, port_dns_attempts_lock, barrier = Lock(), Lock(), Barrier(2)
     slept: list[float] = []
-
-    def _record_sleep(seconds: float) -> None:
-        with slept_lock:
-            slept.append(seconds)
-
-    monkeypatch.setattr(urllib_security, "_urllib_sleep", _record_sleep, raising=False)
-
-    barrier = Barrier(2)
-    port_dns_attempts_lock = Lock()
+    monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: (slept_lock.acquire(), slept.append(s), slept_lock.release()), raising=False)
     port_dns_attempts: dict[int, int] = {18081: 0, 18082: 0}
     port_wire_bodies: dict[int, list[bytes]] = {18081: [], 18082: []}
     seen_first_preprocess: set[int] = set()
@@ -1774,13 +1763,13 @@ def test_installed_httpx_custom_transport_never_replays_accepted_post(
 
 @pytest.mark.parametrize(
     "mutation_mode",
-    ["stream_to_bytes", "bytes_to_cloned_stream", "bytes_to_inplace_stream", "non_contiguous_memoryview", "uncopyable_request_attr", "pickling_error_attr", "copy_once_then_typeerror_attr"],
+    ["stream_to_bytes", "bytes_to_cloned_stream", "bytes_to_inplace_stream", "non_contiguous_memoryview", "shared_backing_writable_slices", "uncopyable_request_attr", "pickling_error_attr", "copy_once_then_typeerror_attr"],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_streaming_body_preprocessor_mutations_never_retry(
     monkeypatch: pytest.MonkeyPatch, mutation_mode: str, opener_fn
 ) -> None:
-    """Codex v18/v22/v24 A2-B6 & A2-B7a.2 fail-closed: Stream mutations, non-contiguous memoryviews, PicklingError attrs, and second-copy TypeError attrs MUST perform 0 retries and preserve original behavior/URLError."""
+    """Codex v18/v22/v24/v26 A2-B6 & A2-B7 fail-closed: Stream mutations, non-contiguous or shared-slice memoryviews, PicklingError attrs, and second-copy TypeError attrs MUST perform 0 retries and preserve original behavior/URLError."""
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     processor_inputs: list[type] = []
@@ -1800,24 +1789,34 @@ def test_streaming_body_preprocessor_mutations_never_retry(
                 raise TypeError("second deepcopy failed")
             return _CopyOnceThenTypeErrorAttr(self._remaining - 1)
 
+    def _clone_stream_req(r: urllib.request.Request) -> urllib.request.Request:
+        cloned = urllib.request.Request(r.full_url, data=io.BytesIO(bytes(r.data or b"")), headers=dict(r.header_items()), method=r.get_method())
+        cloned.timeout = r.timeout  # type: ignore[attr-defined]
+        return cloned
+
+    shared_slice_buf = bytearray(b"AA")
+    mode_table: dict[str, tuple[Any, Any, Any]] = {
+        "stream_to_bytes": (lambda: io.BytesIO(b"payload"), lambda _r: None, lambda r: (setattr(r, "data", r.data.read()), r)[1]),
+        "bytes_to_inplace_stream": (lambda: b"payload", lambda _r: None, lambda r: (setattr(r, "data", io.BytesIO(bytes(r.data or b""))), r)[1]),
+        "bytes_to_cloned_stream": (lambda: b"payload", lambda _r: None, _clone_stream_req),
+        "non_contiguous_memoryview": (lambda: memoryview(bytearray(b"01234567"))[::2], lambda _r: None, lambda r: r),
+        "shared_backing_writable_slices": (
+            lambda: memoryview(shared_slice_buf)[1:],
+            lambda r: setattr(r, "slice_peer", memoryview(shared_slice_buf)[:1]),
+            lambda r: (r.slice_peer.__setitem__(0, 66), r)[1],
+        ),
+        "uncopyable_request_attr": (lambda: b"payload", lambda r: setattr(r, "_custom_lock", Lock()), lambda r: r),
+        "pickling_error_attr": (lambda: b"payload", lambda r: setattr(r, "_bad_attr", _RaisesPicklingErrorAttr()), lambda r: r),
+        "copy_once_then_typeerror_attr": (lambda: b"payload", lambda r: setattr(r, "_fragile_attr", _CopyOnceThenTypeErrorAttr()), lambda r: r),
+    }
+    body_fn, attach_fn, proc_fn = mode_table[mutation_mode]
+
     class _BodyMutatingPreprocessor(urllib.request.BaseHandler):
         handler_order = 100
 
         def https_request(self, req):
             processor_inputs.append(type(req.data))
-            match mutation_mode:
-                case "non_contiguous_memoryview" | "uncopyable_request_attr" | "pickling_error_attr" | "copy_once_then_typeerror_attr":
-                    return req
-                case "stream_to_bytes":
-                    req.data = req.data.read()  # type: ignore[union-attr]
-                    return req
-                case "bytes_to_inplace_stream":
-                    req.data = io.BytesIO(bytes(req.data or b""))
-                    return req
-                case _:
-                    cloned = urllib.request.Request(req.full_url, data=io.BytesIO(bytes(req.data or b"")), headers=dict(req.header_items()), method=req.get_method())
-                    cloned.timeout = req.timeout  # type: ignore[attr-defined]
-                    return cloned
+            return proc_fn(req)
 
     monkeypatch.setattr(
         urllib.request,
@@ -1838,23 +1837,9 @@ def test_streaming_body_preprocessor_mutations_never_retry(
         raise dns_exc
 
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", _timeout_connect)
-    match mutation_mode:
-        case "stream_to_bytes":
-            initial_body: Any = io.BytesIO(b"payload")
-        case "non_contiguous_memoryview":
-            initial_body = memoryview(bytearray(b"01234567"))[::2]
-        case _:
-            initial_body = b"payload"
-    req = urllib.request.Request("https://relay.example.test/v1/push", data=initial_body, headers={"Content-Length": "7"}, method="POST")
-    match mutation_mode:
-        case "uncopyable_request_attr":
-            req._custom_lock = Lock()  # type: ignore[attr-defined]
-        case "pickling_error_attr":
-            req._bad_attr = _RaisesPicklingErrorAttr()  # type: ignore[attr-defined]
-        case "copy_once_then_typeerror_attr":
-            req._fragile_attr = _CopyOnceThenTypeErrorAttr()  # type: ignore[attr-defined]
-        case _:
-            pass
+    initial_body = body_fn()
+    req = urllib.request.Request("https://relay.example.test/v1/push", data=initial_body, headers={"Content-Length": str(len(initial_body) if not isinstance(initial_body, io.BytesIO) else 7)}, method="POST")
+    attach_fn(req)
     with pytest.raises(urllib.error.URLError) as exc_info:
         opener_fn(req, timeout=15.0)
     assert exc_info.value.reason is dns_exc
@@ -1863,51 +1848,96 @@ def test_streaming_body_preprocessor_mutations_never_retry(
     assert slept == []
 
 
+def _configure_transform_case(raw_json: bytes) -> dict[str, tuple[Any, Any, Any]]:
+    def _gzip_apply(req):
+        req.data = gzip.compress(bytes(req.data), mtime=0)
+        req.add_header("Content-Encoding", "gzip")
+
+    def _guarded_gzip_apply(req):
+        if not getattr(req, "encoded", False):
+            _gzip_apply(req)
+            req.encoded = True
+
+    def _guarded_env_apply(req):
+        if not getattr(req, "_enveloped", False):
+            req.data = json.dumps({"wrapped": json.loads(bytes(req.data).decode("utf-8"))}).encode("utf-8")
+            req._enveloped = True
+
+    def _typed_mv_apply(req):
+        assert isinstance(req.data, memoryview) and req.data.format == "H" and req.data.shape == (2,)
+        req.data[1] = 2
+
+    def _shared_dict_init(req):
+        shared = {"tag": "A"}
+        req.payload = shared
+        req.meta = shared
+
+    def _shared_dict_apply(req):
+        req.meta["tag"] = "B"
+        req.data = req.payload["tag"].encode("ascii")
+
+    def _shared_buf_init(req):
+        buf = bytearray(b"x")
+        req.data = buf
+        req.buffer = buf
+
+    def _readonly_mv_init(req):
+        req.buf = bytearray(b"A")
+        req.data = memoryview(req.buf).toreadonly()
+
+    def _self_ref_init(req):
+        req.owner = req
+        req.value = b"A"
+
+    def _self_ref_apply(req):
+        req.value = b"B"
+        req.data = req.owner.value
+
+    def _vars_ref_init(req):
+        req.meta = vars(req)
+        req.value = b"A"
+
+    def _vars_ref_apply(req):
+        req.value = b"B"
+        req.data = req.meta["value"]
+
+    return {
+        "gzip_bytes": (lambda req: setattr(req, "data", raw_json), _gzip_apply, lambda body: gzip.decompress(body) == raw_json),
+        "guarded_gzip_attr": (lambda req: setattr(req, "data", raw_json), _guarded_gzip_apply, lambda body: gzip.decompress(body) == raw_json),
+        "guarded_json_envelope": (lambda req: setattr(req, "data", raw_json), _guarded_env_apply, lambda body: json.loads(body.decode("utf-8")) == {"wrapped": {"ok": True}}),
+        "inplace_bytearray": (lambda req: setattr(req, "data", bytearray(raw_json)), lambda req: req.data.extend(b"\n"), lambda body: body == raw_json + b"\n"),
+        "typed_uint16_memoryview": (lambda req: setattr(req, "data", memoryview(array.array("H", [1, 0]))), _typed_mv_apply, lambda body: body == array.array("H", [1, 2]).tobytes()),
+        "shared_dict_refs": (_shared_dict_init, _shared_dict_apply, lambda body: body == b"B"),
+        "shared_bytearray_buffer": (_shared_buf_init, lambda req: req.buffer.extend(b"y"), lambda body: body == b"xy"),
+        "readonly_view_mutable_backing": (_readonly_mv_init, lambda req: req.buf.__setitem__(0, 66), lambda body: body == b"B"),
+        "self_request_ref": (_self_ref_init, _self_ref_apply, lambda body: body == b"B"),
+        "request_vars_ref": (_vars_ref_init, _vars_ref_apply, lambda body: body == b"B"),
+    }
+
+
 @pytest.mark.parametrize("scheme", ["http", "https"])
 @pytest.mark.parametrize(
     "transform_kind",
-    ["gzip_bytes", "guarded_gzip_attr", "guarded_json_envelope", "inplace_bytearray", "typed_uint16_memoryview", "shared_dict_refs", "shared_bytearray_buffer"],
+    ["gzip_bytes", "guarded_gzip_attr", "guarded_json_envelope", "inplace_bytearray", "typed_uint16_memoryview", "shared_dict_refs", "shared_bytearray_buffer", "readonly_view_mutable_backing", "self_request_ref", "request_vars_ref"],
 )
 @pytest.mark.parametrize("opener_fn", [open_credentialed_url, open_tls_or_loopback_url])
 def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
     monkeypatch: pytest.MonkeyPatch, scheme: str, transform_kind: str, opener_fn
 ) -> None:
-    """Codex v20/v22/v24 A2-B7/B7a/B7b: Request processors mutating req.data, setting request attrs, mutating typed memoryviews, or relying on shared Request object references MUST produce byte-identical wire payloads on retry vs direct success."""
+    """Codex v20..v26 A2-B7: Processors mutating req.data, setting request attrs, mutating typed/readonly memoryviews, or aliasing Request/vars(Request) MUST match direct-success wire output."""
     hb = _live_bootstrap()
     hb.invalidate_dns_cache()
     slept: list[float] = []
     monkeypatch.setattr(urllib_security, "_urllib_sleep", lambda s: slept.append(s), raising=False)
     raw_json = b'{"ok":true}'
     host = "localhost" if scheme == "http" else "relay.example.test"
+    init_fn, apply_fn, check_body_fn = _configure_transform_case(raw_json)[transform_kind]
 
     class _EncodePreprocessor(urllib.request.BaseHandler):
         handler_order = 100
 
         def _apply(self, req):
-            match transform_kind:
-                case "gzip_bytes":
-                    req.data = gzip.compress(bytes(req.data), mtime=0)
-                    req.add_header("Content-Encoding", "gzip")
-                case "guarded_gzip_attr":
-                    if not getattr(req, "encoded", False):
-                        req.data = gzip.compress(bytes(req.data), mtime=0)
-                        req.add_header("Content-Encoding", "gzip")
-                        req.encoded = True  # type: ignore[attr-defined]
-                case "guarded_json_envelope":
-                    if not getattr(req, "_enveloped", False):
-                        req.data = json.dumps({"wrapped": json.loads(bytes(req.data).decode("utf-8"))}).encode("utf-8")
-                        req._enveloped = True  # type: ignore[attr-defined]
-                case "typed_uint16_memoryview":
-                    assert isinstance(req.data, memoryview) and req.data.format == "H" and req.data.shape == (2,)
-                    req.data[1] = 2
-                case "shared_dict_refs":
-                    req.meta["tag"] = "B"  # type: ignore[attr-defined]
-                    req.data = req.payload["tag"].encode("ascii")  # type: ignore[attr-defined]
-                case "shared_bytearray_buffer":
-                    req.buffer.extend(b"y")  # type: ignore[attr-defined]
-                case _:
-                    assert isinstance(req.data, bytearray)
-                    req.data.extend(b"\n")
+            apply_fn(req)
             return req
 
         http_request = _apply
@@ -1940,22 +1970,8 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
         monkeypatch.setattr(socket, "getaddrinfo", _fake_dns)
         monkeypatch.setattr(http.client.HTTPConnection, "connect", _fake_connect)
         monkeypatch.setattr(http.client.HTTPSConnection, "connect", _fake_connect)
-        match transform_kind:
-            case "inplace_bytearray":
-                payload: Any = bytearray(raw_json)
-            case "typed_uint16_memoryview":
-                payload = memoryview(array.array("H", [1, 0]))
-            case "shared_bytearray_buffer":
-                payload = bytearray(b"x")
-            case _:
-                payload = raw_json
-        req = urllib.request.Request(f"{scheme}://{host}/v1/push", data=payload, headers={"Content-Type": "application/octet-stream"})
-        if transform_kind == "shared_dict_refs":
-            shared = {"tag": "A"}
-            req.payload = shared  # type: ignore[attr-defined]
-            req.meta = shared  # type: ignore[attr-defined]
-        elif transform_kind == "shared_bytearray_buffer":
-            req.buffer = payload  # type: ignore[attr-defined]
+        req = urllib.request.Request(f"{scheme}://{host}/v1/push", headers={"Content-Type": "application/octet-stream"}, method="POST")
+        init_fn(req)
         with opener_fn(req, timeout=15.0) as resp:
             assert resp.status == 202
             resp.read()
@@ -1968,18 +1984,6 @@ def test_inplace_bytes_transform_preprocessor_retries_without_double_encoding(
         retried_wire = _execute(fail_first_dns=True)
         assert retried_wire == control_wire
         _hdr_block, wire_body = retried_wire.split(b"\r\n\r\n", 1)
-        match transform_kind:
-            case "gzip_bytes" | "guarded_gzip_attr":
-                assert gzip.decompress(wire_body) == raw_json
-            case "guarded_json_envelope":
-                assert json.loads(wire_body.decode("utf-8")) == {"wrapped": {"ok": True}}
-            case "typed_uint16_memoryview":
-                assert wire_body == array.array("H", [1, 2]).tobytes()
-            case "shared_dict_refs":
-                assert wire_body == b"B"
-            case "shared_bytearray_buffer":
-                assert wire_body == b"xy"
-            case _:
-                assert wire_body == raw_json + b"\n"
+        assert check_body_fn(wire_body)
     finally:
         hb.invalidate_dns_cache()

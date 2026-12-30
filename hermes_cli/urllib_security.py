@@ -547,6 +547,10 @@ def _clear_host_dns_timeout_negative_cache(host: str) -> None:
         clear_fn(host)
 
 
+_REQ_SELF_SENTINEL = object()
+_REQ_VARS_SENTINEL = object()
+
+
 @dataclass(frozen=True, slots=True)
 class _RequestAttemptSnapshot:
     """Pristine pre-Attempt-1 Request object-graph snapshot restored before DNS retry."""
@@ -584,7 +588,8 @@ def _build_standalone_memoryview(mv: memoryview, raw: bytes) -> memoryview:
 def _clone_memoryview_into_memo(
     mv: memoryview,
     memo: dict[int, Any],
-    unshared_mutable_backing_ids: set[int],
+    backing_ref_counts: dict[int, int],
+    standalone_mutable_backing_ids: set[int],
 ) -> None:
     if id(mv) in memo:
         return
@@ -595,13 +600,17 @@ def _clone_memoryview_into_memo(
     backing_obj = mv.obj
     if backing_obj is not None:
         orig_view = memoryview(backing_obj)
-        if orig_view.readonly == mv.readonly and orig_view.nbytes == len(raw) and orig_view.tobytes() == raw:
+        backing_id = id(backing_obj)
+        if not orig_view.readonly:
+            backing_ref_counts[backing_id] = backing_ref_counts.get(backing_id, 0) + 1
+        if (not orig_view.readonly or mv.readonly) and orig_view.nbytes == len(raw) and orig_view.tobytes() == raw:
             copied_obj = copy.deepcopy(backing_obj, memo)
-            rebuilt = _cast_memoryview_layout(
+            cand = _cast_memoryview_layout(
                 memoryview(copied_obj), mv.format, tuple(mv.shape), mv.ndim, len(raw)
             )
-        elif not mv.readonly:
-            unshared_mutable_backing_ids.add(id(backing_obj))
+            rebuilt = cand.toreadonly() if (mv.readonly and not cand.readonly) else cand
+        elif not orig_view.readonly:
+            standalone_mutable_backing_ids.add(backing_id)
     if rebuilt is None:
         rebuilt = _build_standalone_memoryview(mv, raw)
     if not (
@@ -615,12 +624,17 @@ def _clone_memoryview_into_memo(
     ):
         raise ValueError("memoryview layout mismatch")
     memo[id(mv)] = rebuilt
-    memo.setdefault(id(memo), []).append(mv)
+    memo.setdefault(id(memo), []).append((mv, backing_obj))
 
 
-def _collect_graph_memoryviews(obj: Any, seen: set[int], out: list[memoryview]) -> None:
+def _collect_graph_memoryviews(
+    obj: Any,
+    seen: set[int],
+    stop_ids: frozenset[int],
+    out: list[memoryview],
+) -> None:
     obj_id = id(obj)
-    if obj_id in seen:
+    if obj_id in seen or obj_id in stop_ids:
         return
     if isinstance(obj, memoryview):
         seen.add(obj_id)
@@ -629,25 +643,42 @@ def _collect_graph_memoryviews(obj: Any, seen: set[int], out: list[memoryview]) 
     if isinstance(obj, dict):
         seen.add(obj_id)
         for key, val in obj.items():
-            _collect_graph_memoryviews(key, seen, out)
-            _collect_graph_memoryviews(val, seen, out)
+            _collect_graph_memoryviews(key, seen, stop_ids, out)
+            _collect_graph_memoryviews(val, seen, stop_ids, out)
     elif isinstance(obj, (list, tuple, set, frozenset)):
         seen.add(obj_id)
         for item in obj:
-            _collect_graph_memoryviews(item, seen, out)
+            _collect_graph_memoryviews(item, seen, stop_ids, out)
+    elif hasattr(obj, "__dict__") and not isinstance(obj, type):
+        seen.add(obj_id)
+        _collect_graph_memoryviews(vars(obj), seen, stop_ids, out)
 
 
-def _clone_request_vars_graph(raw_vars: dict[str, Any]) -> dict[str, Any]:
-    memo: dict[int, Any] = {}
+def _clone_request_vars_graph(
+    raw_vars: dict[str, Any],
+    memo_seed: dict[int, Any],
+    keepalive: list[Any],
+) -> dict[str, Any]:
+    memo: dict[int, Any] = dict(memo_seed)
+    memo[id(memo)] = list(keepalive)
+    stop_ids = frozenset(
+        {_REQ_SELF_SENTINEL_ID, _REQ_VARS_SENTINEL_ID, *(id(x) for x in keepalive if x is not raw_vars)}
+    )
     mvs: list[memoryview] = []
-    _collect_graph_memoryviews(raw_vars, set(), mvs)
-    unshared_mutable_backing_ids: set[int] = set()
+    _collect_graph_memoryviews(raw_vars, set(), stop_ids, mvs)
+    backing_ref_counts: dict[int, int] = {}
+    standalone_mutable_backing_ids: set[int] = set()
     for mv in mvs:
-        _clone_memoryview_into_memo(mv, memo, unshared_mutable_backing_ids)
-    cloned = copy.deepcopy(raw_vars, memo)
-    if unshared_mutable_backing_ids & memo.keys():
-        raise ValueError("shared mutable sub-slice memoryview")
+        _clone_memoryview_into_memo(mv, memo, backing_ref_counts, standalone_mutable_backing_ids)
+    cloned = {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in raw_vars.items()}
+    for bid in standalone_mutable_backing_ids:
+        if bid in memo or backing_ref_counts.get(bid, 0) > 1:
+            raise ValueError("shared mutable sub-slice memoryview")
     return cloned
+
+
+_REQ_SELF_SENTINEL_ID = id(_REQ_SELF_SENTINEL)
+_REQ_VARS_SENTINEL_ID = id(_REQ_VARS_SENTINEL)
 
 
 def _request_has_non_dict_slots(request: urllib.request.Request) -> bool:
@@ -665,20 +696,25 @@ def _request_has_non_dict_slots(request: urllib.request.Request) -> bool:
 def _capture_request_attempt_snapshot(request: urllib.request.Request) -> _RequestAttemptSnapshot:
     if _request_has_non_dict_slots(request):
         return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
+    live_vars = vars(request)
+    memo_seed = {id(request): _REQ_SELF_SENTINEL, id(live_vars): _REQ_VARS_SENTINEL}
     try:
-        cloned_vars = _clone_request_vars_graph(dict(vars(request)))
+        cloned_vars = _clone_request_vars_graph(live_vars, memo_seed, [request, live_vars])
     except Exception:  # health: allow BLE001 -- custom Request attributes can raise arbitrary Exception subclasses during copy/pickle
         return _RequestAttemptSnapshot(can_restore=False, saved_vars=None)
     return _RequestAttemptSnapshot(can_restore=True, saved_vars=cloned_vars)
 
 
 def _prepare_restored_request_vars(
+    request: urllib.request.Request,
     snapshot: _RequestAttemptSnapshot | None,
 ) -> dict[str, Any] | None:
     if snapshot is None or not snapshot.can_restore or snapshot.saved_vars is None:
         return None
+    live_vars = vars(request)
+    memo_seed = {_REQ_SELF_SENTINEL_ID: request, _REQ_VARS_SENTINEL_ID: live_vars}
     try:
-        return _clone_request_vars_graph(snapshot.saved_vars)
+        return _clone_request_vars_graph(snapshot.saved_vars, memo_seed, [request, live_vars])
     except Exception:  # health: allow BLE001 -- fail closed before backoff/mutation if second-pass attribute copy raises
         return None
 
@@ -779,7 +815,7 @@ def _open_with(opener, request: urllib.request.Request, timeout: float):
                 state.preconnect_reason = None
                 if not eligible:
                     raise
-                restored_vars = _prepare_restored_request_vars(request_snapshot)
+                restored_vars = _prepare_restored_request_vars(request, request_snapshot)
                 if restored_vars is None:
                     raise
                 budget_ok, retry_timeout = _compute_post_backoff_retry_timeout(deadline, timeout)
