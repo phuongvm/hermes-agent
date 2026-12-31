@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 SCHEMA_VERSION = 1
-MACHINE_ORIGIN_MARKERS_VERSION = 2
+MACHINE_ORIGIN_MARKERS_VERSION = 3
 MACHINE_ORIGIN_MARKERS: tuple[str, ...] = (
     "[HERMES <-> ANTIGRAVITY SESSION BRIDGE HANDOFF]",
     "[HERMES <-> HERMES OPERATOR SESSION HANDOFF]",
@@ -33,6 +33,8 @@ MACHINE_ORIGIN_MARKERS: tuple[str, ...] = (
     "[IMPORTANT: Background process",
     "[Background process ",
     "[SYSTEM NOTICE",
+    "[ASYNC DELEGATION",
+    "You've reached the maximum number of tool-calling iterations",
 )
 
 DEFAULT_ROUNDS_PER_PHASE = 3

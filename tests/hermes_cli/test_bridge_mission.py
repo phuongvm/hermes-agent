@@ -71,6 +71,26 @@ class TestPrincipalClassifier:
             == "machine_origin"
         )
 
+    def test_classifier_v3_markers_cover_async_delegation_and_max_iterations_summary_request(self) -> None:
+        from hermes_cli import bridge_mission as bm
+        from session_rules.turns import MAX_ITERATIONS_SUMMARY_REQUEST
+
+        assert bm.MACHINE_ORIGIN_MARKERS_VERSION == 3
+        assert "[ASYNC DELEGATION" in bm.MACHINE_ORIGIN_MARKERS
+        assert "You've reached the maximum number of tool-calling iterations" in bm.MACHINE_ORIGIN_MARKERS
+        assert bm.classify_principal_message("user", "[ASYNC DELEGATION COMPLETE — x]") == "machine_origin"
+        assert (
+            bm.classify_principal_message("user", "[ASYNC DELEGATION TASK FAILED — x, task 1/2]")
+            == "machine_origin"
+        )
+        assert bm.classify_principal_message("user", MAX_ITERATIONS_SUMMARY_REQUEST) == "machine_origin"
+        assert (
+            bm.classify_principal_message(
+                "user", "Why did [ASYNC DELEGATION COMPLETE — x] appear in the transcript?"
+            )
+            == "human_principal"
+        )
+
 
 def _write_corr_doc(
     hermes_home: Path,

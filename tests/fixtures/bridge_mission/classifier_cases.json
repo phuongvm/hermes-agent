@@ -1,5 +1,5 @@
 {
-  "markers_version": 2,
+  "markers_version": 3,
   "cases": [
     {
       "name": "incident_a_commander_two_phase_mission",
@@ -109,6 +109,38 @@
       "name": "system_notice_content",
       "role": "user",
       "content": "[SYSTEM NOTICE — run time budget nearly exhausted] wrap up.",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "async_delegation_complete_notice",
+      "role": "user",
+      "content": "[ASYNC DELEGATION COMPLETE — x]",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "async_delegation_batch_complete_notice",
+      "role": "user",
+      "content": "[ASYNC DELEGATION BATCH COMPLETE — x]",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "async_delegation_task_failed_notice",
+      "role": "user",
+      "content": "[ASYNC DELEGATION TASK FAILED — x, task 1/2]",
+      "display_kind": null,
+      "display_metadata": null,
+      "expected": "machine_origin"
+    },
+    {
+      "name": "max_iterations_summary_request",
+      "role": "user",
+      "content": "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response summarizing what you've found and accomplished so far, without calling any more tools.",
       "display_kind": null,
       "display_metadata": null,
       "expected": "machine_origin"
