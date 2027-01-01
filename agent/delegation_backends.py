@@ -80,6 +80,23 @@ def saved_backend() -> str:
     return configured_backend(_load_config())
 
 
+def offered_task_parameters() -> dict[str, dict[str, Any]]:
+    """The per-task parameters a tool build would add to ``delegate_task`` now, from the function that adds them;
+    empty when it would add none. Unlike a tool build it never sweeps for plugins: a backend no loaded
+    plugin registered, ``default`` included, offers nothing."""
+    from agent.subagents.config import _load_config
+    from agent.subagents.routes import schema_extension
+    config = _load_config()
+    name = configured_backend(config)
+    if _registry.get_provider(name) is None:  # the bundled default too: it declares none
+        return {}
+    try:
+        return schema_extension(config)[0]
+    except Exception:  # health: allow BLE001 -- a tool build that raises falls back to the static schema (tools/registry.py)
+        logger.warning("delegation backend %s: its task parameters could not be read", name, exc_info=True)
+        return {}
+
+
 def _delegate_def(tools: Any) -> Any:
     return next((t for t in tools or () if isinstance(t, dict)
                  and (t.get("function") or {}).get("name") == "delegate_task"), None)

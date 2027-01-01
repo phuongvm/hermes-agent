@@ -141,6 +141,7 @@ def _approve(subsystem: str, rest: list[str], memory_store) -> str:
     applied, failed, overwritten, patched, removed = 0, [], [], [], []
     warnings = []
     for rec in targets:
+        # Native replay reloads by id, including changes made by earlier approvals in this batch.
         result = approve_pending_native(subsystem, rec["id"], memory_store)
         if result.get("success"):
             applied += 1
@@ -361,6 +362,7 @@ def _dispose_pending_native(
         result["replayed"] = True
         if isinstance(applier_result, dict):
             for k in (
+                "cron_warning",
                 "replaced_entry",
                 "replaced_entries",
                 "patched_entry",

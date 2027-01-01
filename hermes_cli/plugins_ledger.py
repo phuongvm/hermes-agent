@@ -421,7 +421,7 @@ class PluginLedgerMixin:
             self._hook_abandoned.clear()
             self._hook_timeout_suppressed_until.clear()
         self._hook_failures_reported.clear()
-        self._discovered = False
+        self._discovered = self._sweep_finished = False
         if not getattr(self, "_in_discovery_sweep", False):
             publish = getattr(self, "_publish_platform_factories", None)
             if callable(publish):

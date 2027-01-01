@@ -285,7 +285,8 @@ class LSPClient:
                         exe = exe + sfx
                         break
             if exe.lower().endswith((".cmd", ".bat")):
-                cmd = ["cmd.exe", "/c", exe, *cmd[1:]]  # CreateProcess can't run .cmd/.bat shims directly
+                from hermes_platform.resolver.windows_system import system_tool
+                cmd = [system_tool("cmd"), "/c", exe, *cmd[1:]]
             elif exe != cmd[0]:
                 cmd = [exe, *cmd[1:]]
         try:

@@ -33,6 +33,7 @@ _APPROVAL_DENY_SUBSTRINGS = (
 def reset(agent):
     with _lock:
         agent._turn_tool_tally = {
+            "issued": 0,
             "attempted": 0,
             "refused": 0,
             "refused_names": [],
@@ -69,6 +70,26 @@ def unsaved_after_run(agent) -> bool:
     with _lock:
         tally = _tally(agent)
         return tally is not None and tally["unsaved_after_run"]
+
+
+def count_issued(agent, row) -> None:
+    """Book the tool calls of one assistant row the turn staged into history (a model tool round, a
+    scripted prelude step, a projected Codex row), counted when issued so later history rewrites
+    (mid-turn user notes, compaction) cannot lose them."""
+    calls = row.get("tool_calls") if isinstance(row, dict) else None
+    if not isinstance(calls, list) or not calls:
+        return
+    with _lock:
+        tally = _tally(agent)
+        if tally is not None:
+            tally["issued"] += len(calls)
+
+
+def issued(agent) -> int:
+    """Tool calls issued this turn (0 outside a turn)."""
+    with _lock:
+        tally = _tally(agent)
+        return tally.get("issued", 0) if tally is not None else 0
 
 
 def count_not_started(tally) -> None:

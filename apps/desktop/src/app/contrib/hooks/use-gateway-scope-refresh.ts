@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 
+import { $configSaved } from '@/store/config-saved'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $bareComposerWriteSeq, getComposerSelectionScope } from '@/store/session'
 
@@ -49,6 +50,9 @@ export function useGatewayScopeRefresh({
   )
   const pendingGatewayScopeRefreshRef = useRef(false)
   const pendingForceModelReseedRef = useRef(false)
+
+  // A setting changed from a chat reply should reach the same live stores as a Settings save.
+  useEffect(() => $configSaved.listen(() => void refreshHermesConfig()), [refreshHermesConfig])
 
   useEffect(() => {
     return $bareComposerWriteSeq?.listen?.(() => {

@@ -39,6 +39,8 @@ import { pendingSessionReplay, requestGatewayForAgent, retainGatewayForAgent } f
 import { noteDesktopChatSession } from '@/store/native-notifications'
 import { setNewSessionTitle } from '@/store/new-session-title'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
+import { $composerDraftOwner } from '@/store/portal-project-draft'
+import { $pendingPortalProjectForNewChat, clearPendingPortalProjectNewChat } from '@/store/portal-projects'
 import { flushPresenceForSubmit } from '@/store/presence'
 import {
   $newChatProfile,
@@ -142,6 +144,7 @@ import { clearNotificationsForDeletion, sessionDeletionPolicy } from './deletion
 import { captureDisplayHydration } from './display-hydration'
 import { paintFallbackRecovery, recoverFallbackInFlightTurn, shouldPaintSnapshot } from './fallback-journal-recovery'
 import { type FreshSessionDraftOptions, normalizeNewChatWorkspaceTarget, revealWorkspaceOnFreshDraft } from './fresh-draft-options'
+import { settledFreshDraftCwd } from './fresh-draft-workspace'
 import { applyNewSessionTitle } from './new-session-title'
 import type { BranchLoadedSessionOptions, BranchTarget, SessionActionsOptions } from './options'
 import {
@@ -511,6 +514,11 @@ export function useSessionActions({
       restoreComposerModelSelection()
       // Keep effort/fast/service tier: clearing the tier could downgrade Ultrafast.
       setYoloActive(false)
+      // A project picked in the outgoing composer belongs to that draft alone.
+      if ($pendingPortalProjectForNewChat.get()?.fromComposer) {
+        clearPendingPortalProjectNewChat()
+      }
+      $composerDraftOwner.set(null)
       setNewChatWorkspaceTarget(hasWorkspaceTarget ? workspaceTarget : undefined)
       // #52589 provenance: only a deliberate string workspace target is an explicit
       // cwd choice. A plain new chat (or a detached `null`) is not — its inherited
@@ -550,6 +558,11 @@ export function useSessionActions({
       creatingSessionRef.current = true
 
       try {
+        // Wait for the project pick before resolving the route-specific folder for this draft.
+        if ((await settledFreshDraftCwd()) === null) {
+          return null
+        }
+
         // The EXACT owner for this create: an explicit agent route, else the
         // (registry source, profile) pair the draft was made on. Read ONCE at
         // the send linearization point and threaded through the create RPC,
@@ -575,6 +588,7 @@ export function useSessionActions({
 
         let created: SessionCreateResponse
         let stored: null | string
+        let filing: Promise<unknown> | undefined
 
         try {
           created = await createGatewaySessionForSend(capturedRoute, params, requestGateway, pendingProject)
@@ -656,7 +670,7 @@ export function useSessionActions({
           // The row carries the create route's exact owner (backend profile + connection), never
           // the ambient profile — the first turn's routing reads it. See upsertOptimisticSession.
           upsertOptimisticSession(created, stored, null, preview?.trim() || null, null, undefined, capturedRoute)
-          settlePendingProjectAfterCreate(pendingProject, stored)
+          filing = settlePendingProjectAfterCreate(pendingProject, stored)
           // Hold creatingSessionRef until the route lands on `stored` (release
           // effect above). setTimeout(0) raced use-route-resume back onto the
           // previous session (#66057).
@@ -691,6 +705,7 @@ export function useSessionActions({
         }
 
         await applyNewSessionTitle(created.session_id, stored, capturedRoute, requestGateway, createOverrides?.voiceChat)
+        await filing
 
         return created.session_id
       } finally {
@@ -1024,7 +1039,7 @@ export function useSessionActions({
           upsertUnlistedSessionOwner(created, stored, capturedRoute)
         }
 
-        settlePendingProjectAfterCreate(pendingProject, stored)
+        void settlePendingProjectAfterCreate(pendingProject, stored)
 
         // A tile lives in its OWN worktree, so it must not run the full
         // foreground composer publish. A CENTER tile is the focused surface,

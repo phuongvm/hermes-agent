@@ -302,13 +302,10 @@ export function UpdatesOverlay() {
       {/* This dialog has no inputs, so Radix's default autofocus would land on
           the close button and trigger its tooltip immediately on open. */}
       <DialogContent
-        // The error box grows (output, inline report notice), and so does a
-        // failed check's message: let the body scroll there so short windows
-        // still reach Upload and the end of the error. The running-work notice grows too.
-        bodyClassName={cn(
-          'p-0 gap-0',
-          phase !== 'error' && !isBackend && !status?.error && runningWork.length === 0 && 'overflow-hidden'
-        )}
+        // Never `overflow-hidden`: every view can outgrow a short or zoomed window, and the
+        // body's own scroll is then the only way to its end. The scroll padding is the height of
+        // the pitch's pinned actions, so what focus or a script scrolls to stops above them.
+        bodyClassName="gap-0 p-0 scroll-pb-28"
         className={dialogClassName}
         onOpenAutoFocus={preventCloseButtonAutoFocus}
         showCloseButton={phase !== 'applying' || canCloseApplying}
