@@ -15193,7 +15193,7 @@
       },
       "CompressionSummary": {
         "additionalProperties": true,
-        "description": "``agent.compaction.manual_compression_feedback.summarize_manual_compression``.",
+        "description": "``agent.compaction.ui.display.summarize_manual_compression``.",
         "properties": {
           "noop": {
             "default": false,
@@ -18196,6 +18196,19 @@
             },
             "title": "Connectors",
             "type": "array"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "const": "NEEDS_NOUS_AUTH",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
           }
         },
         "required": [
@@ -28288,6 +28301,18 @@
             ],
             "default": null,
             "title": "Unsaved"
+          },
+          "runtime_footer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Runtime Footer"
           }
         },
         "title": "MessageCompletePayload",
@@ -34435,6 +34460,30 @@
             "default": null,
             "title": "Allow Shortcut"
           },
+          "room_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Room Id"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
           "vault": {
             "anyOf": [
               {
@@ -34572,6 +34621,56 @@
           "text"
         ],
         "title": "PreviewRestartProgressPayload",
+        "type": "object"
+      },
+      "PreviewTabRequestParams": {
+        "additionalProperties": false,
+        "description": "``gateway/room_windows.py``: a group-chat member's ``desktop_preview`` open or close. ``cwd`` and\n``profile`` are the member's own, for a relative path and for the machine its files are on. ``claim``\nchanges nothing: of the windows showing the group chat, the first to answer it gets the real request.",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "open",
+              "close",
+              "claim"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "profile": {
+            "title": "Profile",
+            "type": "string"
+          },
+          "cwd": {
+            "default": "",
+            "title": "Cwd",
+            "type": "string"
+          },
+          "url": {
+            "default": "",
+            "title": "Url",
+            "type": "string"
+          },
+          "label": {
+            "default": "",
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "action",
+          "room_id",
+          "profile"
+        ],
+        "title": "PreviewTabRequestParams",
         "type": "object"
       },
       "PreviewVaultOperation": {
@@ -37554,6 +37653,18 @@
             ],
             "default": null,
             "title": "Profile"
+          },
+          "is_running": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Is Running"
           }
         },
         "required": [
@@ -40025,6 +40136,30 @@
             ],
             "default": null,
             "title": "Count"
+          },
+          "room_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Room Id"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
           }
         },
         "required": [
@@ -43866,7 +44001,7 @@
       },
       "SessionContextBreakdownResult": {
         "additionalProperties": false,
-        "description": "``agent.compaction.context_breakdown.compute_session_context_breakdown`` (empty categories before the agent builds)\nplus the per-file context manifest (empty until the agent exists).",
+        "description": "``agent.compaction.ui.display.compute_session_context_breakdown`` (empty categories before the agent builds)\nplus the per-file context manifest (empty until the agent exists).",
         "properties": {
           "categories": {
             "items": {
@@ -54412,7 +54547,7 @@
       },
       "Usage": {
         "additionalProperties": true,
-        "description": "``tui_gateway/server.py::_get_usage`` + ``agent/compaction/context_breakdown.py::context_usage_fields``.",
+        "description": "``tui_gateway/server.py::_get_usage`` + ``agent/compaction/ui/display.py::context_usage_fields``.",
         "properties": {
           "model": {
             "default": "",
@@ -59216,6 +59351,24 @@
           "name": "params",
           "schema": {
             "$ref": "#/components/schemas/ReadRangeRequestParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ValueResult"
+        }
+      }
+    },
+    {
+      "name": "preview.tab",
+      "summary": "Open or close a preview tab in the window showing the member's group chat (JSON text answer).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/PreviewTabRequestParams"
           }
         }
       ],

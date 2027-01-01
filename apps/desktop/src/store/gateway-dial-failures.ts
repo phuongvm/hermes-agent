@@ -1,13 +1,15 @@
 // Dial failures the secondary redial ladder (store/gateway.ts reconnectSecondary)
 // treats as permanent for a scoped socket, and the stalled dials it budgets.
 
-import { isGatewayReauthRequired, isRelayGatewayCloseCode, isStableOpen, reconnectBackoffDelayMs } from '@hermes/shared'
+import { isRelayGatewayCloseCode, isStableOpen, reconnectBackoffDelayMs } from '@hermes/shared'
 
+import { isGatewayReauthError } from '@/lib/gateway-reauth-error'
 import { errorKind } from '@/lib/identity-trace'
 import { isTimeoutError } from '@/lib/with-timeout'
 import { noteCloudRowDialOutcome } from '@/store/cloud-dial-failure'
 import { gatewayState } from '@/store/gateway-registry-state'
 import { clearTimer, isOpen, type Secondary } from '@/store/gateway-socket-entry'
+import { noteMachineUpdating } from '@/store/machine-updating'
 
 export const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error ?? ''))
 
@@ -206,8 +208,12 @@ export function recordDialFailure(
   ownerProbe = false
 ): void {
   // Auth rejection has its own ledger (reauthFailures) that already fails background callers fast.
-  if (error !== undefined && isGatewayReauthRequired(error)) {
+  if (error !== undefined && isGatewayReauthError(error)) {
     return
+  }
+
+  if (gatewayState().activeKey === entry.scope) {
+    noteMachineUpdating(error)
   }
 
   const previous = gatewayState().dialFailures.get(entry.scope)

@@ -24,7 +24,7 @@ from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.compaction.assembly import canonicalize_replay_history
 from agent.stream_diag import turn_trace_begin, turn_trace_mark, turn_trace_span
-from agent.turn_facade_lease import STOPPED_BEFORE_START
+from agent.turn_facade_lease import STOPPED_BEFORE_START, STOPPED_BEFORE_START_EXIT
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
@@ -174,7 +174,7 @@ class _ExecApprovalDeclined(RuntimeError):
 
 
 from gateway.run_turn_progress import GatewayTurnProgressMixin
-from gateway.session_execution import GatewaySessionAgentMixin, wait_for_mcp_servers
+from gateway.session_execution import GatewaySessionAgentMixin, ready_to_build_agent
 
 
 def _settle_api_runtime_lock(agent, result, captured):
@@ -211,13 +211,15 @@ def _cause_chain(exc: BaseException):
         link = link.__cause__ or link.__context__
 
 
-def _resolution_failure_identity(exc: Exception, policy, runner) -> dict[str, str]:
+def _resolution_failure_identity(exc: Exception, policy, runner) -> dict[str, Any]:
     """Best-effort ``{"provider", "model"}`` for a pre-agent resolution failure so ``error_surface``
     can classify OAuth vs API-key recovery instead of defaulting to "Update API key"."""
     from hermes_cli.auth import AuthError
 
     auth_links = [link for link in _cause_chain(exc) if isinstance(link, AuthError)]
-    if any(link.code in ("no_provider_configured", "invalid_provider") for link in auth_links):
+    if any(link.code == "no_provider_configured" for link in auth_links):
+        return {"provider_missing": True}
+    if any(link.code == "invalid_provider" for link in auth_links):
         return {}
     auth_provider = next(
         (p for link in auth_links if (p := str(link.provider or "").strip().lower()) not in ("", "auto")), "")
@@ -1597,9 +1599,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 from gateway.session_terminal_cwd import persist_turn_cwd, restore_turn_cwd
                 cwd_owner = restore_turn_cwd(self._runner, self._ctx.session_key, policy)
                 try:
-                    result = self._run_sync_scoped() if wait_for_mcp_servers(self) else {
+                    result = self._run_sync_scoped() if ready_to_build_agent(self) else {
                         "final_response": STOPPED_BEFORE_START, "messages": [], "api_calls": 0, "tools": [],
-                        "completed": False, "interrupted": True, "agent_persisted": False}
+                        "completed": False, "interrupted": True, "agent_persisted": False,
+                        "turn_exit_reason": STOPPED_BEFORE_START_EXIT}
                 finally:
                     persist_turn_cwd(self._runner, self._ctx.session_key, cwd_owner)
             # Every return of a built agent says who wrote the turn. A result without the flag ended

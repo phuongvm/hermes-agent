@@ -147,6 +147,7 @@ import { useOwnerQueueReconcile } from '../session/hooks/use-owner-queue-reconci
 import { usePreviewRouting } from '../session/hooks/use-preview-routing'
 import { usePromptActions } from '../session/hooks/use-prompt-actions'
 import { retryManualRouteResume, useRouteResume } from '../session/hooks/use-route-resume'
+import { useRouteResumeLocation } from '../session/hooks/use-route-resume-location'
 import { useSavedChatPreview } from '../session/hooks/use-saved-chat-preview'
 import { useSessionActions } from '../session/hooks/use-session-actions'
 import type { BranchTarget } from '../session/hooks/use-session-actions/options'
@@ -180,6 +181,7 @@ import { UpdatesOverlay } from '../updates-overlay'
 import { archiveSessionActions } from './archive-session-actions'
 import { ContribWiringContext } from './context'
 import { submitToFrontChat } from './front-chat'
+import { useAskHermesRun } from './hooks/use-ask-hermes-run'
 import {
   hydrateStoredSessionTranscript,
   profileScopeForTranscriptSession,
@@ -685,6 +687,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     branchCurrentSession,
     branchLoadedSession,
     branchStoredSession,
+    closeSettings,
     createBackendSessionForSend,
     openNewSessionTile,
     removeSession,
@@ -815,6 +818,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   useWakeWordAutoArm(gatewayState)
   useFollowDesktopHalves()
   useNewProjectSessionRequest(openNewSessionTile)
+  useAskHermesRun(openNewSessionTile, closeSettings)
 
   const composer = useComposerActions({ activeSessionId, currentCwd, requestGateway })
 
@@ -889,9 +893,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   // The popped-out pet overlay's bridge back into the app.
   usePetBridge({ requestGateway, resumeSession, submitText: submitToFrontChat(submitText) })
 
-  // The Quick Entry window's captured text, and a message held until sign up (held-prompt-run.ts),
-  // ride the SAME submit machinery the normal composer uses (current chat / picked session / new
-  // session), hearing gateway truth from this window.
+  // Quick Entry text and a message held until sign up ride the same submit path the composer uses.
   useQuickEntryBridge({ submitText: submitToFrontChat(submitText), submitTextToNewSession })
   useHeldPromptRun(submitTextToNewSession)
 
@@ -944,8 +946,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     currentView,
     freshDraftReady,
     gatewayState,
-    locationPathname: location.pathname,
-    locationSearch: location.search,
+    ...useRouteResumeLocation(),
     resumeSession,
     resumeFailedSessionId,
     resumeExhaustedSessionId,

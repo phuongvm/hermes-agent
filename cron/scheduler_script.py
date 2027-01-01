@@ -526,6 +526,9 @@ def _run_job_script(
             for key, val in extra_env.items():
                 if isinstance(key, str) and key and val is not None:
                     env[key] = str(val)
+        # Tells a `hermes kanban` command in the script that no person ran it. Not HERMES_CRON_SESSION: that
+        # would also put `hermes chat -q` in a script under approvals.cron_mode.
+        env["HERMES_CRON_SCRIPT"] = "1"
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent

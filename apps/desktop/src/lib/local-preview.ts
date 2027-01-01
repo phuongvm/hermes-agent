@@ -1,7 +1,9 @@
 import { fileUrlToNativePath, pathToFileUrl } from '@hermes/shared'
 import DOMPurify from 'dompurify'
 
+import { resolveAgentHostPath } from '@/lib/agent-path'
 import {
+  desktopFsSessionOwner,
   type DesktopFsSessionScope,
   isDesktopFsRemoteMode,
   readDesktopFileDataUrl,
@@ -9,6 +11,7 @@ import {
 } from '@/lib/desktop-fs'
 import { isWindowsAbsolutePath } from '@/lib/path-compare'
 import { classifyLocalPreviewFile, fileBasename } from '@/lib/preview-file-target'
+import { chatRunsElsewhere } from '@/lib/profile-override'
 import type { PreviewTarget } from '@/store/preview'
 
 // Mirrors `_FS_HTML_DATA_URL_MAX_BYTES` in the backend filesystem endpoint (supports large HTML artifacts with embedded images).
@@ -869,7 +872,7 @@ export function localPreviewTarget(rawTarget: string, cwd?: string | null): Prev
   if (/^file:\/\//i.test(raw)) {
     // A URL that does not parse, or encodes a separator, keeps its text undecoded.
     path = fileUrlToNativePath(raw) ?? raw.replace(/^file:\/\//i, '')
-  } else if (!raw.startsWith('/') && !isWindowsAbsolutePath(raw) && cwd) {
+  } else if (!/^(?:\/|~[\\/])/.test(raw) && !isWindowsAbsolutePath(raw) && cwd) {
     path = joinPath(cwd, raw)
   }
 
@@ -904,9 +907,13 @@ export async function prepareRemoteHtmlTarget(
   }
 }
 
-async function enrichPreviewTarget(target: PreviewTarget | null, scope?: DesktopFsSessionScope): Promise<PreviewTarget | null> {
+async function enrichPreviewTarget(
+  target: PreviewTarget | null,
+  scope?: DesktopFsSessionScope,
+  onGateway = isDesktopFsRemoteMode(scope)
+): Promise<PreviewTarget | null> {
   if (
-    !isDesktopFsRemoteMode() ||
+    !onGateway ||
     !target ||
     target.kind !== 'file' ||
     target.previewKind === 'image' ||
@@ -940,50 +947,85 @@ export interface PreviewTargetOptions extends DesktopFsSessionScope {
   authority?: 'gateway' | 'local-first'
 }
 
+// A docker agent's container path misses on this disk; retry once with its host path (#143098). Only reads use
+// that path: saves keep the chat's own (`agentFile`), and `source` is how the file card finds its open preview.
+async function agentHostPreviewTarget(
+  rawTarget: string,
+  scope?: DesktopFsSessionScope
+): Promise<PreviewTarget | null> {
+  const path = rawTarget.trim()
+  const hostPath = await resolveAgentHostPath(path, scope)
+  const target = hostPath ? await window.hermesDesktop?.normalizePreviewTarget?.(hostPath) : null
+
+  return target
+    ? {
+        ...target,
+        agentFile: { owner: desktopFsSessionOwner(scope), path, sessionId: scope?.sessionId },
+        source: rawTarget
+      }
+    : null
+}
+
 export async function normalizeOrLocalPreviewTarget(
   rawTarget: string,
   cwd?: string | null,
   options: PreviewTargetOptions = {},
   localOptions?: { includeLocalDirectory?: boolean }
 ): Promise<PreviewTarget | null> {
-  const gatewayOwned = options.authority === 'gateway' && isDesktopFsRemoteMode()
   const scope: DesktopFsSessionScope | undefined =
-    options.sessionId !== undefined ? { sessionId: options.sessionId } : undefined
+    options.sessionId !== undefined || options.owner ? { sessionId: options.sessionId, owner: options.owner } : undefined
+  const remote = isDesktopFsRemoteMode()
 
-  if (!gatewayOwned) {
-    try {
-      const normalized = await window.hermesDesktop?.normalizePreviewTarget?.(rawTarget, cwd || undefined)
+  if (remote && options.authority === 'gateway') {
+    return enrichPreviewTarget(localPreviewTarget(rawTarget, cwd), scope, true)
+  }
 
-      if (normalized) {
-        // Directories and dead links arrive as typed non-previewable results
-        // (#101683). Locally they must not fall through to the renderer's blind
-        // classification below, which would fabricate a text tab for a path
-        // that cannot be previewed. A remote backend's paths are not on this
-        // machine, so remote mode keeps the fabricated fallback the gateway
-        // read resolves later.
-        if (localOptions?.includeLocalDirectory && normalized.previewKind === 'directory' && !isDesktopFsRemoteMode()) {
-          return normalized
-        }
-        if (normalized.previewKind === 'directory' || normalized.previewKind === 'missing') {
-          return isDesktopFsRemoteMode() ? enrichPreviewTarget(localPreviewTarget(rawTarget, cwd), scope) : null
-        }
+  // From a window on this computer, another machine's chat names files this disk either lacks or
+  // holds a different file for: its own gateway answers for them.
+  if (!remote && (isDesktopFsRemoteMode(scope) || (await chatRunsElsewhere(scope)))) {
+    const target = localPreviewTarget(rawTarget, cwd)
 
-        return enrichPreviewTarget(normalized, scope)
-      }
-
-      // The main process resolved the target against the real filesystem and
-      // found nothing openable (`null`); an absent bridge yields `undefined` from
-      // the optional call above instead. In local mode the main process's answer
-      // is authoritative — the fallback below can only fabricate a broken
-      // preview tab (#101683). Remote-backend paths, and a dev server without
-      // the bridge, keep it.
-      if (!isDesktopFsRemoteMode() && normalized === null) {
-        return null
-      }
-    } catch {
-      // Running Electron may still have the old HTML-only preview IPC. Fall
-      // through to renderer-side local classification so text/images still open.
+    if (target?.kind === 'file') {
+      return enrichPreviewTarget(target, scope, true)
     }
+  }
+
+  try {
+    const normalized = await window.hermesDesktop?.normalizePreviewTarget?.(rawTarget, cwd || undefined)
+
+    if (normalized) {
+      // Directories and dead links arrive as typed non-previewable results
+      // (#101683). Locally they must not fall through to the renderer's blind
+      // classification below, which would fabricate a text tab for a path
+      // that cannot be previewed. A remote backend's paths are not on this
+      // machine, so remote mode keeps the fabricated fallback the gateway
+      // read resolves later.
+      if (localOptions?.includeLocalDirectory && normalized.previewKind === 'directory' && !remote) {
+        return normalized
+      }
+
+      if (normalized.previewKind === 'directory' || normalized.previewKind === 'missing') {
+        if (remote) {
+          return enrichPreviewTarget(localPreviewTarget(rawTarget, cwd), scope)
+        }
+
+        return normalized.previewKind === 'missing' ? agentHostPreviewTarget(rawTarget, scope) : null
+      }
+
+      return enrichPreviewTarget(normalized, scope)
+    }
+
+    // The main process resolved the target against the real filesystem and
+    // found nothing openable (`null`); an absent bridge yields `undefined` from
+    // the optional call above instead. In local mode the main process's answer
+    // is authoritative — the fallback below can only fabricate a broken
+    // preview tab (#101683). Remote-backend paths, and a dev server without
+    // the bridge, keep it.
+    if (!remote && normalized === null) {
+      return agentHostPreviewTarget(rawTarget, scope)
+    }
+  } catch {
+    // Older Electron bridges may only support HTML. Fall back to renderer classification.
   }
 
   return enrichPreviewTarget(localPreviewTarget(rawTarget, cwd), scope)

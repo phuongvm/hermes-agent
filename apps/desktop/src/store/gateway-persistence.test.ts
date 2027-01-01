@@ -7,10 +7,12 @@ import type { DesktopConnectionsRegistry } from '@/global'
 const released: string[] = []
 const keepRoute = vi.fn((connectionId: string, _profile: string) => () => released.push(connectionId))
 const openGatewayForAgent = vi.fn(async (_connectionId: string, _profile: string, _options: unknown) => undefined)
+const disposeSecondariesForConnection = vi.fn()
 // The gateways whose kept default-profile route is open.
 const live = new Set<string>()
 
 vi.mock('@/store/gateway', () => ({
+  disposeSecondariesForConnection,
   gatewayRouteState: (connectionId: string, profile: string) => ({
     key: `${connectionId}:${profile}`,
     open: profile === 'default' && live.has(connectionId)
@@ -54,6 +56,7 @@ beforeEach(() => {
   keepRoute.mockClear()
   openGatewayForAgent.mockReset()
   openGatewayForAgent.mockResolvedValue(undefined)
+  disposeSecondariesForConnection.mockClear()
   $primaryGatewayRoute.set({ connectionId: 'local', mode: 'local' })
   $connectionsRegistry.set(registry(['local', 'homelab', 'vps']))
   $fleetRoster.set(null)
@@ -86,6 +89,27 @@ it('keeps every registered gateway the primary socket does not serve connected, 
   $connectionsRegistry.set(registry(['local', 'homelab']))
   expect(released).toEqual(['vps'])
   expect(keepRoute).toHaveBeenCalledTimes(2)
+})
+
+it('keeps no socket for a tool-only SSH machine, and closes one dialed before that was known', () => {
+  const hass = (agentToolsOnly: boolean): DesktopConnectionsRegistry => ({
+    ...registry(['local']),
+    connections: [
+      ...registry(['local']).connections,
+      { agentExec: true, agentToolsOnly, id: 'hass', kind: 'ssh', label: 'hass', tokenPreview: null, tokenSet: false }
+    ]
+  })
+
+  $connectionsRegistry.set(hass(false))
+  stop = startPersistentGateways()
+  expect(openGatewayForAgent).toHaveBeenCalledTimes(1)
+
+  $connectionsRegistry.set(hass(true))
+  vi.advanceTimersByTime(60_000)
+
+  expect(released).toEqual(['hass'])
+  expect(disposeSecondariesForConnection.mock.calls).toEqual([['hass']])
+  expect(openGatewayForAgent).toHaveBeenCalledTimes(1)
 })
 
 it('with a remote primary, keeps This device only where Hermes is installed (never starts the installer)', async () => {

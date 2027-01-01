@@ -9,38 +9,59 @@ import { useI18n } from '@/i18n'
 import { createRemoteDir, type DesktopFsSessionScope, readDesktopDir, setDesktopFsRemotePicker } from '@/lib/desktop-fs'
 import { displayPath, pathLeaf } from '@/lib/display-path'
 import { isSubmitEnter } from '@/lib/ime'
+import { isWindowsAbsolutePath } from '@/lib/path-compare'
 import { cn } from '@/lib/utils'
 
-function clean(path: string) {
-  const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '')
+interface PathStep {
+  label: string
+  path: string
+}
 
-  if (/^[A-Za-z]:$/.test(normalized)) {
-    return `${normalized}/`
+/** The folders of a Windows path, from its drive or network share down. */
+function windowsSteps(path: string): PathStep[] {
+  const parts = path.split(/[\\/]+/).filter(Boolean)
+  // Neither half of `\\server\share` opens alone, so the share is the top folder.
+  const share = path.startsWith('\\\\')
+  const top = share ? `\\\\${parts.splice(0, 2).join('\\')}` : parts.splice(0, 1)[0]
+  const steps = [{ label: top, path: share ? top : `${top}\\` }]
+  let folder = top
+
+  for (const label of parts) {
+    folder += `\\${label}`
+    steps.push({ label, path: folder })
   }
 
-  return normalized || '/'
+  return steps
+}
+
+/** Each folder from the top down to `path`. On a Windows host the top is `/`, the list of its drives. */
+function pathSteps(path: string): PathStep[] {
+  const steps = [{ label: '/', path: '/' }]
+
+  if (isWindowsAbsolutePath(path)) {
+    return [...steps, ...windowsSteps(path)]
+  }
+
+  let folder = ''
+
+  for (const label of path.split('/').filter(Boolean)) {
+    folder += `/${label}`
+    steps.push({ label, path: folder })
+  }
+
+  return steps
+}
+
+function clean(path: string) {
+  if (/^[A-Za-z]:$/.test(path)) {
+    return `${path}\\`
+  }
+
+  return isWindowsAbsolutePath(path) ? windowsSteps(path).at(-1)!.path : path.replace(/\/+$/, '') || '/'
 }
 
 function parentDir(path: string) {
-  const value = clean(path)
-
-  if (value === '/' || /^[A-Za-z]:\/$/.test(value)) {
-    return '/'
-  }
-
-  const lastSlash = value.lastIndexOf('/')
-
-  if (lastSlash === -1) {
-    return '/'
-  }
-
-  const parent = value.slice(0, lastSlash)
-
-  if (/^[A-Za-z]:$/.test(parent)) {
-    return `${parent}/`
-  }
-
-  return parent || '/'
+  return pathSteps(path).at(-2)?.path ?? '/'
 }
 
 function pathName(path: string) {
@@ -54,8 +75,9 @@ function validFolderName(name: string) {
 
 function childPath(parent: string, name: string) {
   const base = clean(parent)
+  const separator = isWindowsAbsolutePath(base) ? '\\' : '/'
 
-  return base === '/' ? `/${name}` : `${base}/${name}`
+  return base.endsWith(separator) ? `${base}${name}` : `${base}${separator}${name}`
 }
 
 interface PendingSelection {
@@ -148,48 +170,9 @@ export function RemoteFolderPicker() {
     }
   }, [currentPath, pending])
 
-  const crumbs = useMemo(() => {
-    const value = clean(currentPath)
-
-    if (value === '/') {
-      return [{ label: '/', path: '/' }]
-    }
-
-    const driveMatch = value.match(/^([A-Za-z]:)(\/.*)?$/)
-
-    if (driveMatch) {
-      const drive = `${driveMatch[1]}/`
-      const rest = (driveMatch[2] || '').replace(/^\/+/, '')
-
-      const out = [
-        { label: '/', path: '/' },
-        { label: driveMatch[1], path: drive }
-      ]
-
-      if (rest) {
-        const parts = rest.split('/').filter(Boolean)
-        let acc = drive
-
-        for (const part of parts) {
-          acc = acc.endsWith('/') ? `${acc}${part}` : `${acc}/${part}`
-          out.push({ label: part, path: acc })
-        }
-      }
-
-      return out
-    }
-
-    const parts = value.split('/').filter(Boolean)
-    const out = [{ label: '/', path: '/' }]
-    let acc = ''
-
-    for (const part of parts) {
-      acc += `/${part}`
-      out.push({ label: part, path: acc })
-    }
-
-    return out
-  }, [currentPath])
+  const crumbs = useMemo(() => pathSteps(currentPath), [currentPath])
+  // The list of drives is not a folder: nothing can be picked or created there.
+  const onDriveList = currentPath === '/' && entries.some(entry => /^[A-Za-z]:[\\/]?$/.test(entry.path))
 
   const cancelNewFolder = () => {
     setNewFolderName(null)
@@ -198,7 +181,7 @@ export function RemoteFolderPicker() {
 
   const navigate = (path: string) => {
     cancelNewFolder()
-    setCurrentPath(path)
+    setCurrentPath(clean(path))
   }
 
   const close = (paths: string[] = []) => {
@@ -238,7 +221,7 @@ export function RemoteFolderPicker() {
       const created = await (pending?.scope ? createRemoteDir(target, pending.scope) : createRemoteDir(target))
 
       if (current()) {
-        navigate(clean(created))
+        navigate(created)
       }
     } catch (err) {
       if (current()) {
@@ -349,7 +332,7 @@ export function RemoteFolderPicker() {
           <div className="min-w-0 truncate text-xs text-muted-foreground">{displayPath(currentPath)}</div>
           <div className="flex shrink-0 items-center gap-2">
             <Button
-              disabled={newFolderName !== null || Boolean(error)}
+              disabled={newFolderName !== null || Boolean(error) || onDriveList}
               onClick={() => setNewFolderName('')}
               size="sm"
               variant="ghost"
@@ -360,7 +343,7 @@ export function RemoteFolderPicker() {
             <Button onClick={() => close()} size="sm" variant="ghost">
               {t.common.cancel}
             </Button>
-            <Button onClick={() => close([currentPath])} size="sm">
+            <Button disabled={onDriveList} onClick={() => close([currentPath])} size="sm">
               {r.remotePickerSelect}
             </Button>
           </div>

@@ -26,6 +26,8 @@ from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_graph import decompose_triage_task
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import profiles as profiles_mod
+from hermes_cli.kanban_triage.hold import list_automatic_triage_ids
+from hermes_cli.kanban_triage.promote import specify_triage_task
 from hermes_cli.kanban_specify import (
     _call_aux, _extract_json_blob, _load_triage_task, _task_prompt_fields, _title_body,
 )
@@ -125,6 +127,7 @@ class DecomposeOutcome:
     fanout: bool = False
     child_ids: list[str] | None = None
     new_title: Optional[str] = None
+    has_graph: bool = False  # refused: this root already owns a child graph, so another graph cannot help
 
 
 def _profile_author() -> str:
@@ -231,6 +234,7 @@ def _apply_single(
     author: str,
     *,
     force: bool = False,
+    allow_loop_parked: bool = False,
 ) -> DecomposeOutcome:
     """``fanout=false``: single-task spec promotion (same effect as specify)."""
     guarded, guard_reason = guard_triage_task_on_active_board(task, force=force)
@@ -245,8 +249,9 @@ def _apply_single(
     if title_val is None and body_val is None:
         return DecomposeOutcome(task.id, False, "decomposer returned fanout=false with no title/body")
     with kbc.connect_closing() as conn:
-        ok = kb.specify_triage_task(
+        ok = specify_triage_task(
             conn, task.id, title=title_val, body=body_val, assignee=assignee_val, author=author,
+            allow_loop_parked=allow_loop_parked,
         )
     if not ok:
         return DecomposeOutcome(task.id, False, "task moved out of triage before promotion")
@@ -294,6 +299,7 @@ def _apply_fanout(
     author: str,
     *,
     force: bool = False,
+    allow_loop_parked: bool = False,
 ) -> DecomposeOutcome:
     with kbc.connect_closing() as conn:
         task_row = kb.get_task(conn, task_id)
@@ -316,6 +322,7 @@ def _apply_fanout(
                 children=children,
                 author=author,
                 auto_promote=routing.auto_promote,
+                allow_loop_parked=allow_loop_parked,
             )
     except ValueError as exc:
         return DecomposeOutcome(task_id, False, f"DB rejected graph: {exc}")
@@ -323,7 +330,7 @@ def _apply_fanout(
         logger.exception("decompose: DB error on task %s", task_id)
         return DecomposeOutcome(task_id, False, f"DB error: {type(exc).__name__}")
     if child_ids is None:
-        return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage")
+        return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage", has_graph=True)
     return DecomposeOutcome(
         task_id, True, f"decomposed into {len(child_ids)} children", fanout=True, child_ids=child_ids,
     )
@@ -335,11 +342,13 @@ def decompose_task(
     author: Optional[str] = None,
     timeout: Optional[int] = None,
     force: bool = False,
+    allow_loop_parked: bool = False,
 ) -> DecomposeOutcome:
     """Decompose a triage task into a graph of child tasks. Expected failures
     (not in triage, no aux client, API error, malformed/empty reply) surface
-    as ``ok=False``."""
-    task, reason = _load_triage_task(task_id)
+    as ``ok=False``. ``allow_loop_parked``: a person named this card, so it may also be
+    one held for them."""
+    task, reason = _load_triage_task(task_id, allow_loop_parked=allow_loop_parked)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
     guarded, guard_reason = guard_triage_task_on_active_board(task, force=force)
@@ -365,12 +374,15 @@ def decompose_task(
 
     audit_author = author or _profile_author()
     if not parsed.get("fanout"):
-        return _apply_single(task, parsed, routing, audit_author, force=force)
-    return _apply_fanout(task_id, parsed, routing, audit_author, force=force)
+        return _apply_single(
+            task, parsed, routing, audit_author, force=force, allow_loop_parked=allow_loop_parked,
+        )
+    return _apply_fanout(
+        task_id, parsed, routing, audit_author, force=force, allow_loop_parked=allow_loop_parked,
+    )
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
-    """Return task ids currently in the triage column."""
+    """Triage cards a sweep may take; ``tenant`` narrows it."""
     with kbc.connect_closing() as conn:
-        rows = kb.list_tasks(conn, status="triage", tenant=tenant, limit=1000)
-    return [row.id for row in rows]
+        return list_automatic_triage_ids(conn, tenant=tenant, limit=1000)

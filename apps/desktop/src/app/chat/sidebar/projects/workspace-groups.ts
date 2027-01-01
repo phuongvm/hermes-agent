@@ -811,6 +811,10 @@ function nextUnloadedCount(
   return Boolean(knownSnapshotIds?.has(session.id)) || isOlderThanPageTail(session, pageTail) ? unloaded - 1 : unloaded
 }
 
+function isRunningShelfRow(session: SessionInfo): boolean {
+  return session.is_running !== undefined ? Boolean(session.is_running) : Boolean(session.is_active)
+}
+
 function isBehindPagedTail(
   session: SessionInfo,
   hasMore: boolean | undefined,
@@ -818,7 +822,7 @@ function isBehindPagedTail(
   lanes: readonly SidebarSessionGroup[],
   isSame: (candidate: SessionInfo) => boolean
 ): boolean {
-  if (!hasMore || !pageTail || session.is_active || !isOlderThanPageTail(session, pageTail)) {
+  if (!hasMore || !pageTail || session.is_running || !isOlderThanPageTail(session, pageTail)) {
     return false
   }
 
@@ -1029,7 +1033,7 @@ function overlayHomeLane(
     if (
       project.hasMore &&
       pageTail &&
-      !session.is_active &&
+      !session.is_running &&
       isOlderThanPageTail(session, pageTail) &&
       !kept.some(sameConversationAs(session, ownerKey))
     ) {
@@ -1191,9 +1195,9 @@ export function overlayLiveLanes(
   authoritativeOwners: ReadonlyMap<string, string> = NO_OWNERS,
   ownerKey?: SessionOwnerKey
 ): SidebarProjectTree {
-  const shelfActive = (project.shelfSessions ?? []).filter(
-    session => session.is_active && !removed.has(session.id)
-  )
+  const shelfActive = (project.shelfSessions ?? [])
+    .filter(session => isRunningShelfRow(session) && !removed.has(session.id))
+    .map(session => (session.is_running ? session : { ...session, is_running: true }))
   const combinedLive = shelfActive.length ? uniqueConversations([...live, ...shelfActive], ownerKey) : live
 
   if (project.isNoProject) {
@@ -1298,7 +1302,9 @@ export function overlayLivePreviews(
   for (const node of projects) {
     const liveRows = byProject.get(node.id) ?? []
     const base = (node.previewSessions ?? []).filter(session => !removed.has(session.id))
-    const runningShelf = (node.shelfSessions ?? []).filter(session => session.is_active && !removed.has(session.id))
+    const runningShelf = (node.shelfSessions ?? []).filter(
+      session => isRunningShelfRow(session) && !removed.has(session.id)
+    )
 
     if (!liveRows.length && !base.length && !runningShelf.length) {
       continue
