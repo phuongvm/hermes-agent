@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
-from agent.replay_cleanup import canonicalize_replay_history
+from agent.compaction.replay_cleanup import canonicalize_replay_history
 from agent.stream_diag import turn_trace_begin, turn_trace_mark, turn_trace_span
 from agent.turn_facade_lease import STOPPED_BEFORE_START
 from gateway.config import Platform
@@ -33,6 +33,7 @@ from gateway.platforms.base_exec_approval import (
 from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
 from gateway.turn_context import TurnAbandoned, TurnContext, turn_abandoned
 from hermes_cli.config import cfg_get
+from hermes_cli.mem_trim import note_agent_building
 from hermes_cli.plugins_dispatch import stream_held
 from session_rules.display_kinds import PRODUCER_NOTICE_DISPLAY_KINDS
 from session_rules.recovery import trailing_tool_run_has_receipt
@@ -367,6 +368,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     _live_resume_history: list[dict] | None = None
 
     def __init__(self, runner: GatewayRunner, ctx: TurnContext) -> None:
+        note_agent_building()  # the agent's callbacks will close a cycle through this turn and *ctx*
         self._runner = runner
         self._ctx = ctx
         from gateway.session_authorities import active_authority
@@ -1418,82 +1420,26 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         except TypeError:
             stream_consumer.finish()
 
-    def _restore_telegram_thread_id_after_split(self, agent_session_id) -> None:
-        """Telegram DM whose source.thread_id was lost in the session split (synthetic/recovered
-        event): restore it from the binding so _thread_metadata_for_source yields the right
-        message_thread_id instead of the General thread (non-fatal)."""
-        ctx = self._ctx
-        try:
-            # run_sync is off-loop (executor); sync DB is fine.
-            binding = self._runner.persistence.routing.get_topic_binding_for_session(session_id=agent_session_id)
-            if binding and binding.thread_id:
-                ctx.source.thread_id = str(binding.thread_id)
-                logger.debug(
-                    "Restored source.thread_id=%s from binding after session split %s → %s",
-                    ctx.source.thread_id, ctx.session_id, agent_session_id,
-                )
-        except Exception:
-            logger.debug("Failed to restore thread_id from binding after session split", exc_info=True)
-
     def _sync_session_after_run(self, agent_history):
-        """Sync session_id right after run_conversation(): compression can rotate before a follow-up
-        model call fails, and the failure return must still point at the compressed child.
+        """Sync session state right after run_conversation(). Compaction keeps the session id, so the
+        effective id is the run's own.
         Returns (compacted_in_place, effective_session_id, effective_history_offset)."""
         ctx = self._ctx
         runner = self._runner
         agent = ctx.agent_holder[0]
-        # In-place compaction compacts the transcript WITHOUT rotating the id, so the id-change diff
-        # can't see it; compress_context() sets this flag and the gateway re-baselines as for a split.
+        # compress_context() sets this flag when it compacted the transcript on the same id; the gateway
+        # re-baselines from it.
         compacted_in_place = bool(getattr(agent, "_last_compaction_in_place", False)) if agent else False
         agent_session_id = getattr(agent, 'session_id', ctx.session_id) if agent else ctx.session_id
-        session_was_split = bool(agent and ctx.session_key and agent_session_id != ctx.session_id)
-        if session_was_split:
-            logger.info("Session split detected: %s → %s (compression)", ctx.session_id, agent_session_id)
-            entry = runner.session_store._entries.get(ctx.session_key)
-            persisted = False
-            if entry:
-                entry_session_id = getattr(entry, "session_id", None)
-                if not ctx._run_still_current():
-                    logger.info(
-                        "Skipping session split sync for stale run %s — "
-                        "generation %s is no longer current",
-                        ctx.session_key or "?", ctx.run_generation,
-                    )
-                elif entry_session_id == agent_session_id:
-                    persisted = True
-                elif entry_session_id != ctx.session_id:
-                    logger.info(
-                        "Skipping session split sync for %s because the "
-                        "session binding moved from %s to %s before "
-                        "compression finished",
-                        ctx.session_key or "?", ctx.session_id, entry_session_id,
-                    )
-                elif agent_session_id is not None:
-                    if runner.session_store.adopt_compression_child(ctx.session_key, ctx.session_id, agent_session_id):
-                        runner.session_store._record_gateway_session_peer(agent_session_id, ctx.session_key, ctx.source)
-                        persisted = True
-                    else:  # a /resume or /new took the key after the check above
-                        logger.info("Skipping session split sync for %s: the route moved off %s",
-                                    ctx.session_key or "?", ctx.session_id)
-            # Only after this run published its split — a stale /stop→/new predecessor must not
-            # mutate routing state.
-            if persisted:
-                src = ctx.source
-                if (
-                    getattr(src, "platform", None) == Platform.TELEGRAM and getattr(src, "chat_type", None) == "dm"
-                    and getattr(src, "thread_id", None) is None and runner.persistence is not None
-                ):
-                    self._restore_telegram_thread_id_after_split(agent_session_id)
-                runner._sync_telegram_topic_binding(src, entry, reason="agent-run-compression")
         from gateway.session_cli_turn import cli_turn
         if not cli_turn(ctx.inbound_message_id).get("model_override"):
             # A `/model --once` / `/moa` turn ran another route for this admission only: the row keeps
             # the session's model, or a /resume would come back on the one-turn model.
             runner._sync_session_model_from_agent(agent_session_id, agent)
-        # history_offset=0 whenever the agent's message list lost the original history prefix
-        # (split OR in-place compaction): the returned `messages` is the compacted set, persist all
-        # of it; slicing past the pre-compaction length would drop everything.
-        offset = 0 if (session_was_split or compacted_in_place) else len(agent_history)
+        # history_offset=0 whenever in-place compaction dropped the original history prefix: the
+        # returned `messages` is the compacted set, persist all of it; slicing past the
+        # pre-compaction length would drop everything.
+        offset = 0 if compacted_in_place else len(agent_history)
         return compacted_in_place, agent_session_id, offset
 
     def _combined_ephemeral_prompt(self) -> str:

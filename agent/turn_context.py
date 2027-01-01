@@ -17,7 +17,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.delegation_context import current_task_intent
 from agent.wire_projection import project_tool_calls
@@ -39,16 +38,15 @@ from agent.prompt_cache_lifecycle.tier import maybe_upgrade_cache_tier
 from agent.message_metadata import (
     PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, begin_turn_token, stamp_message_timestamp,
     TYPED_ASK, stamp_typed_ask, typed_ask_fields, typed_ask_text, REQUEST_REASONING_TOKENS, stamped_reasoning_tokens,
-    data_use_requirement, MERGED_TURN_PREFIX,
+    MERGED_TURN_PREFIX,
 )
 from agent.model_metadata import (
     estimate_messages_tokens_rough,
     estimate_native_anthropic_request_tokens_rough,
     estimate_request_tokens_rough,
 )
-from agent.image_token_cost import bind_image_token_cost
-from tools.connectors.data_use import record_data_use
-from agent.usage_anchor import anchored_context_tokens, restore_usage_anchor
+from agent.compaction.image_token_cost import bind_image_token_cost
+from agent.compaction.usage_anchor import anchored_context_tokens, restore_usage_anchor
 from agent.turn_author import parse_turn_author
 
 logger = logging.getLogger(__name__)
@@ -967,7 +965,7 @@ def _hydrate_from_history(agent: Any, conversation_history: Optional[list[Any]])
     # optional hook.
     if agent._user_turn_count == 0:
         # A fresh process has no in-memory anchor; the persisted one is honored only while the
-        # restored transcript still carries the priced prefix (see agent/usage_anchor.py).
+        # restored transcript still carries the priced prefix (see agent/compaction/usage_anchor.py).
         restore_usage_anchor(agent, conversation_history)
         note_checkpoint = getattr(
             getattr(agent, "context_compressor", None),
@@ -986,7 +984,7 @@ def _hydrate_from_history(agent: Any, conversation_history: Optional[list[Any]])
                     note_checkpoint()
                     # Restored usage can describe the input that produced this
                     # checkpoint rather than its compacted replay.
-                    from agent.usage_anchor import set_usage_anchor
+                    from agent.compaction.usage_anchor import set_usage_anchor
 
                     set_usage_anchor(agent, None)
             except Exception:
@@ -1579,7 +1577,7 @@ def build_turn_context(
     compression."""
     # The updater imports transcript helpers here without the full prompt builder.
     from agent.surface_switch import stage_turn_reply_surface
-    from agent.turn_context_compaction import CompactionOutcome, run_turn_start_compaction
+    from agent.compaction.turn_context_compaction import CompactionOutcome, run_turn_start_compaction
 
     turn_trace_mark("prompt_start")
     # Guard stdio against OSError from broken pipes (systemd/headless/daemon).
@@ -1589,13 +1587,7 @@ def build_turn_context(
     turn_author = parse_turn_author(turn_author)
     agent._turn_author = turn_author
 
-    # Recover a rotated session before binding log/turn ids or copying client history so
-    # everything in this turn belongs to the canonical child.
-    recovered_history = recover_rotated_compression_session(agent)
-    if recovered_history is not None:
-        conversation_history = recovered_history
-        record_data_use(data_use_requirement(recovered_history))  # the turn's floor was seeded from the stale history
-    # After recovery, so the bot-to-bot chain is keyed by the session id this turn's sends use.
+    # The bot-to-bot chain is keyed by the session id this turn's sends use.
     from agent.bot_chain import on_turn_start as _bot_chain_turn_start
     _bot_chain_turn_start(agent, turn_author, persist_user_display_kind, persist_user_message or user_message)
     # Set every turn so a cached agent never carries a wake turn's kind into the human turn after it.
@@ -1884,7 +1876,7 @@ def build_api_messages(
     replayed verbatim."""
     from agent.agent_runtime_helpers import fill_empty_non_final_wire_payload
     from agent.conversation_loop import _clone_message_for_send
-    from agent.replay_cleanup import canonicalize_replay_history
+    from agent.compaction.replay_cleanup import canonicalize_replay_history
 
     if getattr(agent, "_memory_note_superseded", False) and isinstance(plugin_user_context, str):
         plugin_user_context = without_memory_note(plugin_user_context)
@@ -1984,7 +1976,7 @@ def build_api_messages(
 
     # Reuse route-scoped image shrinks from an earlier 413/400 recovery on this agent so later
     # tool iterations and replayed turns keep a stable prompt-cache prefix without re-rejecting.
-    from agent.compaction.conversation_compression_image_shrink import apply_cached_image_shrinks
+    from agent.compaction.media import apply_cached_image_shrinks
     apply_cached_image_shrinks(agent, api_messages)
 
     # A provider-rejected Anthropic signature is suppressed outside canonical history and

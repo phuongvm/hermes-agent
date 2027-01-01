@@ -13,7 +13,7 @@ import threading
 import time
 from agent.compaction.compression_lock_attestation import deferred_session, is_in_place_fenced
 from agent.i18n import t
-from agent.prepared_compaction import hand_over, release_for_agent
+from agent.compaction.prepared_compaction import hand_over, release_for_agent
 from agent.session_activity import format_iteration_progress
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
@@ -205,10 +205,25 @@ class GatewayTurnHygieneMixin:
             pass
         return hs
 
+    def _hygiene_local_tokens(self, hs, history, session_id) -> tuple[int, str]:
+        """``(tokens, source)`` without a provider reading at hand: the anchor persisted on the session row
+        (real count + delta of what was appended since, survives gateway restarts), else the rough estimate
+        (runs 30-50% high, which only fires hygiene early — safe). Do NOT compensate with a threshold multiplier."""
+        from agent.compaction.image_token_cost import image_cost_context, learned_image_token_cost
+        from agent.model_metadata import estimate_messages_tokens_rough
+        from agent.compaction.usage_anchor import persisted_anchor_tokens
+        store = getattr(self, "persistence", None)
+        # Images in any local delta/estimate are priced at the cost learned from this model's usage.
+        with image_cost_context(learned_image_token_cost(hs.model, hs.base_url)):
+            anchored = persisted_anchor_tokens(store, session_id, history, persistence=store)
+            if anchored is not None:
+                return anchored, "anchored"
+            return estimate_messages_tokens_rough(history), "estimated"
+
     async def _hmwa_hygiene_plan(self, hs, history, session_entry, session_key):
         """Decide whether hygiene compression fires this turn (token/message thresholds, DB-backed
         failure cooldown, in-flight compression)."""
-        from agent.model_metadata import estimate_messages_tokens_rough, get_model_context_length_async
+        from agent.model_metadata import get_model_context_length_async
         _hyg_context_length = await get_model_context_length_async(
             hs.model, base_url=hs.base_url or "", api_key=hs.api_key or "",
             config_context_length=hs.config_context_length, provider=hs.provider or "",
@@ -217,24 +232,12 @@ class GatewayTurnHygieneMixin:
         _warn_token_threshold = int(_hyg_context_length * 0.95)
         _msg_count = len(history)
 
-        # Real usage decides: the API-reported prompt count, else the anchor persisted on the session
-        # row (real count + delta of what was appended since, survives gateway restarts), else the
-        # rough estimate (runs 30-50% high, which only fires hygiene early — safe). Do NOT compensate
-        # with a threshold multiplier.
-        from agent.image_token_cost import image_cost_context, learned_image_token_cost
-        _anchored = None
-        # Images in any local delta/estimate are priced at the cost learned from this model's usage.
-        with image_cost_context(learned_image_token_cost(hs.model, hs.base_url)):
-            if session_entry.last_prompt_tokens <= 0:
-                from agent.usage_anchor import persisted_anchor_tokens
-                _store = getattr(self, "persistence", None)
-                _anchored = persisted_anchor_tokens(_store, session_entry.session_id, history, persistence=_store)
-            if session_entry.last_prompt_tokens > 0:
-                _approx_tokens, _token_source = session_entry.last_prompt_tokens, "actual"
-            elif _anchored is not None:
-                _approx_tokens, _token_source = _anchored, "anchored"
-            else:
-                _approx_tokens, _token_source = estimate_messages_tokens_rough(history), "estimated"
+        # Real usage decides: the API-reported prompt count, else a local figure for the whole history.
+        if session_entry.last_prompt_tokens > 0:
+            _approx_tokens, _token_source = session_entry.last_prompt_tokens, "actual"
+        else:  # a store read, then hashing or counting every message: off the loop
+            _approx_tokens, _token_source = await asyncio.to_thread(
+                self._hygiene_local_tokens, hs, history, session_entry.session_id)
 
         # Hard safety valve: force compression at an extreme message count regardless of tokens,
         # breaking the disconnect → no token data → no compression spiral. 5000 clears 1M+ sessions.
@@ -430,10 +433,7 @@ class GatewayTurnHygieneMixin:
                 except (asyncio.CancelledError, Exception):
                     _committed = False
                 else:
-                    _committed = _exc is None and (
-                        bool(getattr(_agent, "_last_compaction_in_place", False))
-                        or getattr(_agent, "session_id", _sid) != _sid
-                    )
+                    _committed = _exc is None and bool(getattr(_agent, "_last_compaction_in_place", False))
                 if _committed:
                     logger.info(
                         "Session hygiene compression for session %s finished after the "
@@ -570,68 +570,19 @@ class GatewayTurnHygieneMixin:
     async def _hmwa_hygiene_adopt_transcript(
         self, attempt, _compressed, history, plan, *, session_entry, source, _quick_key, run_generation,
     ):
-        """Adopt a finished compression (rotation / in-place / refused); publishes the transcript to
-        continue with on ``attempt.history``. Returns ``(rotated, in_place, new_count, new_tokens)``.
+        """Adopt a finished compression (in-place / refused); publishes the transcript to continue with on
+        ``attempt.history``. Returns ``(in_place, new_count, new_tokens)``.
 
-        Rewrite only on rotation (NEW session id): in-place compaction already soft-archived the
-        old rows and rewrite_transcript() would DELETE them; neither rotation nor in-place signals
-        FAILURE and an unconditional rewrite would leave only the summary. Write-before-repoint:
-        a repoint-then-failed-rewrite would point the live entry at an empty session."""
+        Compaction commits in place on the same session id: archive_and_compact() already soft-archived the
+        old rows and inserted the compacted set, and rewrite_transcript() would DELETE the archived turns
+        (#61145). An unchanged id without the in-place flag means the commit FAILED, and an unconditional
+        rewrite would leave only the summary (#21301), so the original transcript is kept."""
         from gateway.run_turn import hygiene_no_commit_reason
         from agent.model_metadata import estimate_messages_tokens_rough
         _hyg_agent = attempt.agent
-        # _compress_context rotates to a NEW session_id so the old transcript stays intact/searchable.
-        _hyg_new_sid = _hyg_agent.session_id
-        _hyg_rotated = _hyg_new_sid != session_entry.session_id
         _hyg_in_place = bool(getattr(_hyg_agent, "_last_compaction_in_place", False))
-        # Anti-growth guard: refuse a compression that did not shrink the transcript (seen 427K→598K).
-        _hyg_in_toks = estimate_messages_tokens_rough(history)
-        _hyg_out_toks = estimate_messages_tokens_rough(_compressed)
-        if _hyg_rotated and _hyg_out_toks > _hyg_in_toks:
-            logger.warning(
-                "Gateway hygiene compression for session %s would grow transcript (~%s -> ~%s "
-                "tokens); keeping the original transcript unchanged",
-                session_entry.session_id, f"{_hyg_in_toks:,}", f"{_hyg_out_toks:,}",
-            )
-            _hyg_rotated = False
-            _compressed = history
-        # Only persist a child transcript when rotation produced a NEW session id. In-place compaction does NOT
-        # need a rewrite: archive_and_compact() has already soft-archived the previous active rows and
-        # inserted the compacted messages as the new active set inside _compress_context(). Calling
-        # rewrite_transcript() after in-place compaction would invoke replace_messages(active_only=False)
-        # which DELETEs ALL rows — including the archived turns that archive_and_compact() deliberately
-        # preserved (silent data loss, #61145). The danger this guards against (mirrors the /compress fix
-        # #44794/#39704): if _compress_context returns a summary but neither rotates nor completes
-        # archive_and_compact(), the session_id is unchanged for a FAILURE reason, and an unconditional
-        # rewrite_transcript() would DELETE the original messages and replace them with only the compressed
-        # summary (permanent data loss, #21301). Write-before-repoint (mirrors manual /compress): if we
-        # repointed session_entry onto the child SID and rewrite_transcript then failed (lock/ENOSPC), the
-        # live entry would already reference a brand-new empty session while the turn continues — the
-        # conversation silently vanishes. Persist the child transcript first; only then rebind the live
-        # entry.
-        if _hyg_rotated:
-            # Published child is already durable; a rewrite would drop rows cloned at publish.
-            if not await self.async_session_store.persist_rotated_compression_child(
-                    session_entry.session_id, _hyg_new_sid, _compressed):
-                logger.error(
-                    "Session hygiene: failed to persist compressed transcript for rotated session "
-                    "%s → %s; keeping the live entry on the original session so the "
-                    "conversation is not dropped", session_entry.session_id, _hyg_new_sid,
-                )
-                # Fail closed: treat like no rotation.
-                _hyg_rotated = False
-                _hyg_in_place = False
-            else:
-                session_entry.session_id = _hyg_new_sid
-                # The held turn lease follows the rotation (alias keys still serialize on this turn).
-                self._rebind_turn_lease(_quick_key, run_generation, _hyg_new_sid)
-                await self.async_session_store._save()
-                await asyncio.to_thread(
-                    self._sync_telegram_topic_binding, source, session_entry, reason="hygiene-compression",
-                )
-
-        if _hyg_rotated or _hyg_in_place:
-            # Persisted (rotation) or persisted by archive_and_compact() (in-place): reset token count.
+        if _hyg_in_place:
+            # Persisted by archive_and_compact(): reset token count.
             session_entry.last_prompt_tokens = 0
             attempt.history = _compressed
             _new_count = len(_compressed)
@@ -641,7 +592,7 @@ class GatewayTurnHygieneMixin:
             _new_count = plan.msg_count
             _new_tokens = plan.approx_tokens
             logger.warning(
-                "Gateway hygiene compression for session %s did not rotate or compact in place (%s) — "
+                "Gateway hygiene compression for session %s did not compact in place (%s) — "
                 "preserving the original transcript instead of overwriting it with the summary (#21301).",
                 session_entry.session_id, hygiene_no_commit_reason(_hyg_agent),
             )
@@ -652,7 +603,7 @@ class GatewayTurnHygieneMixin:
         )
         if _new_tokens >= plan.warn_token_threshold:
             logger.warning("Session hygiene: still ~%s tokens after compression", f"{_new_tokens:,}")
-        return _hyg_rotated, _hyg_in_place, _new_count, _new_tokens
+        return _hyg_in_place, _new_count, _new_tokens
 
     async def _hmwa_hygiene_apply_result(
         self, attempt, hs, _compressed, history, plan, *,
@@ -661,7 +612,7 @@ class GatewayTurnHygieneMixin:
         """Adopt a finished hygiene compression, rebind the session + turn lease, record
         streak/cooldown, and warn the user on abort."""
         from gateway.run import _reset_hygiene_failure_streak, hygiene_compaction_recovered
-        _hyg_rotated, _hyg_in_place, _new_count, _new_tokens = await self._hmwa_hygiene_adopt_transcript(
+        _hyg_in_place, _new_count, _new_tokens = await self._hmwa_hygiene_adopt_transcript(
             attempt, _compressed, history, plan, session_entry=session_entry, source=source,
             _quick_key=_quick_key, run_generation=run_generation,
         )
@@ -671,14 +622,14 @@ class GatewayTurnHygieneMixin:
         _hyg_aborted = _comp is not None and getattr(_comp, "_last_compress_aborted", False)
         # A fence-cancelled _compress_context returns the original transcript with
         # _last_compress_aborted False: treat that no-op as an abort so hygiene records a cooldown
-        # instead of retrying into the 600s wait. A committed rotate/in-place is never an abort.
-        _hyg_fence_cancelled = bool(attempt.commit_fence.is_cancelled and not _hyg_rotated and not _hyg_in_place)
+        # instead of retrying into the 600s wait. A committed in-place compaction is never an abort.
+        _hyg_fence_cancelled = bool(attempt.commit_fence.is_cancelled and not _hyg_in_place)
         if _hyg_fence_cancelled:
             _hyg_aborted = True
-        # Recovery decision lives in the unit-tested predicate: the "neither rotated nor in place"
+        # Recovery decision lives in the unit-tested predicate: the "not compacted in place"
         # path reuses pre-compression counts, so a numbers-only check would read a no-op as success.
         if not _hyg_aborted and hygiene_compaction_recovered(
-            aborted=_hyg_aborted, rotated=_hyg_rotated, in_place=_hyg_in_place,
+            aborted=_hyg_aborted, in_place=_hyg_in_place,
             msg_count=plan.msg_count, new_count=_new_count, approx_tokens=plan.approx_tokens,
             new_tokens=_new_tokens,
         ):
@@ -783,9 +734,6 @@ class GatewayTurnHygieneMixin:
         _hyg_agent, _hyg_session_db = await self._hmwa_hygiene_build_agent(_hyg_model, _hyg_runtime, session_entry)
         attempt.agent = _hyg_agent
         try:
-            # Hygiene owns the session binding, so prefer in-place compaction over minting a
-            # continuation child. Without a SessionDB this stays False.
-            _hyg_agent.compression_in_place = True
             _hyg_engine = getattr(_hyg_agent, "context_compressor", None)
             _bind_hyg_state = getattr(_hyg_engine, "bind_session_state", None)
             if callable(_bind_hyg_state):

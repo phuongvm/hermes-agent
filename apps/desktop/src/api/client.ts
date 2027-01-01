@@ -17,7 +17,7 @@ import {
 } from '@hermes/shared'
 import { atom } from 'nanostores'
 
-import type { HermesApiRequest, HermesConnection } from '@/global'
+import type { HermesApiRequest, HermesConnection, HermesLocalFileUploadRequest } from '@/global'
 import { desktopClientIdentity, desktopClientIdentitySync } from '@/lib/client-identity'
 import {
   createTerminalSignedOutError,
@@ -222,6 +222,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
   // Frames of an ambiguous (session, epoch) parked until its owner probes settle.
   private readonly parkedFrames = new Map<string, Array<() => void>>()
   private connectionGeneration = 0
+  private readonly focusedRuntimeId: () => string | null | undefined
 
   override onRequest(handler: ServerRequestHandler): () => void {
     this.promptHandlers.add(handler)
@@ -701,6 +702,11 @@ export class HermesGateway extends JsonRpcGatewayClient {
   // A resume of a stored transcript segment attaches its logical owner under another id; requests
   // naming the segment go to that owner (the id the subscription is keyed by).
   private resumedAs = new Map<string, string>()
+
+  /** The runtime currently focused on screen, supplied by the renderer's focus owner. */
+  protected override replayFirst(): string | undefined {
+    return this.focusedRuntimeId() || undefined
+  }
 
   protected override resolveHelloReplayProfile(
     sessionId: string,
@@ -1371,11 +1377,13 @@ export class HermesGateway extends JsonRpcGatewayClient {
   constructor({
     dialTarget = () => null,
     closeLogTarget = dialTarget,
+    focusedRuntimeId = () => null,
     role = 'primary',
     ...options
   }: Pick<GatewayClientOptions, 'workingSessionCount'> & {
     closeLogTarget?: () => GatewayDialTarget | null
     dialTarget?: () => GatewayDialTarget | null
+    focusedRuntimeId?: () => string | null | undefined
     role?: GatewaySocketRole
   } = {}) {
     super({
@@ -1429,6 +1437,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
     this.dialTarget = dialTarget
     this.closeLogTarget = closeLogTarget
     this.role = role
+    this.focusedRuntimeId = focusedRuntimeId
     registerDeviceDeclarer(this)
     this.onEvent(event => {
       if (!this.canonical) {
@@ -1487,6 +1496,8 @@ export function profileScoped(profile?: null | string): { priority?: 'foreground
  *  the ambient scope; an explicit connection — `'local'` included — overrides
  *  the ambient tag `hermesApi` spreads underneath (as capabilityScoped does). */
 export interface OwnerScope {
+  /** Carry a Capabilities scope's auth-host pin through a freeze (see freezeCapabilityScope). */
+  authHost?: true
   connectionId?: null | string
   profile?: null | string
 }
@@ -1692,6 +1703,29 @@ export function hermesApi<T>(request: HermesApiRequest): Promise<T> {
   return callApiCoalesced<T>(effective)
 }
 
+/** `hermesApi` for a chat image or clip that Electron main reads from this machine and uploads.
+ *  Null when this shell cannot: the caller sends the bytes itself. */
+export async function uploadLocalFile<T>(request: HermesLocalFileUploadRequest): Promise<null | T> {
+  const upload = window.hermesDesktop?.uploadLocalFile
+
+  if (!upload) {
+    return null
+  }
+
+  const { connectionId, passive, profile } = backgroundUnlessUser({ ...connectionScoped(), ...request })
+
+  try {
+    return await upload<T>({ ...request, connectionId, passive, profile })
+  } catch (error) {
+    // A new page can run on the main process from before an update.
+    if (error instanceof Error && error.message.includes("No handler registered for 'hermes:uploadLocalFile'")) {
+      return null
+    }
+
+    throw error
+  }
+}
+
 /** `hermesApi` for a read that must reflect a mutation just made: never joins a GET already in
  *  flight (it may predate the write), while later identical GETs join this one. */
 export function hermesApiFresh<T>(request: HermesApiRequest): Promise<T> {
@@ -1773,6 +1807,22 @@ export function profileScopeKey(scope?: ProfileScope): string {
   }
 
   return (scope ?? '').trim() || 'default'
+}
+
+/** Freeze a capability scope's routing into an owner NOW: a dialog or a probe
+ *  that outlives a profile/connection activation keeps the endpoint it was
+ *  opened against instead of silently following the new one. Resolved exactly
+ *  like the request would have been, so `capabilityScoped(frozen)` reproduces
+ *  the same pins (an explicit scope is already literal; an ambient one is the
+ *  ambient pair at freeze time). */
+export function freezeCapabilityScope(scope?: ProfileScope): OwnerScope {
+  const resolved = capabilityScoped(scope)
+
+  return {
+    ...(resolved.authHost ? { authHost: true as const } : {}),
+    connectionId: resolved.connectionId ?? null,
+    profile: resolved.profile ?? null
+  }
 }
 
 /** Registry connection id that connection-scoped WS calls should target

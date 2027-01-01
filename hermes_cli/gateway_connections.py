@@ -54,6 +54,8 @@ from hermes_cli.gateway_connections_normalize import (
     set_primary_connection,
     upsert_connection,
 )
+from hermes_cli.machine_facts import normalize_description
+from hermes_cli.machine_notes import ssh_target, update_note, with_notes
 from utils import atomic_json_write
 
 __all__ = [
@@ -76,6 +78,7 @@ __all__ = [
     "read_tokens",
     "remove_connection",
     "save_connection",
+    "save_machine_facts",
     "set_last_used",
     "set_launch_mode",
     "set_primary",
@@ -174,8 +177,8 @@ def read_registry(path: Optional[Path] = None, *, heal_persist: bool = False, ap
     healed = policy.heal_registry(normalized, self_urls=self_urls, tenant_policy=tenant_policy, quarantine=True)
     if heal_persist and doc is not None and healed["connections"] != normalized["connections"]:
         persisted, _ = _mutate(lambda reg: (reg, None), path=target_path, app_state=app_state)
-        return persisted
-    return {**healed, "revision": _revision(doc)}
+        return _noted(persisted, target_path.parent)
+    return _noted({**healed, "revision": _revision(doc)}, target_path.parent)
 
 
 def find_connection(connection_id: object, *, app_state: Any = None) -> Optional[dict]:
@@ -346,6 +349,11 @@ def _server_fields(entry: dict, existing: Optional[dict]) -> dict:
     return {**{k: v for k, v in entry.items() if k not in SERVER_FIELDS}, **kept}
 
 
+def _noted(registry: dict, root: Optional[Path] = None) -> dict:
+    """*registry* as every caller must see it: a client that edits from a list without the notes deletes them."""
+    return {**registry, "connections": with_notes(registry["connections"], root or store_path().parent)}
+
+
 def save_connection(payload: dict, *, app_state: Any = None) -> tuple[dict, dict]:
     """Create or edit one connection: Electron ``saveRegistryConnection``. Returns
     ``(public connection, registry)``. Raises :class:`DuplicateConnection` on a label, URL or SSH
@@ -383,31 +391,43 @@ def save_connection(payload: dict, *, app_state: Any = None) -> tuple[dict, dict
         return upsert_connection(registry, entry), entry
 
     registry, entry = _mutate(change, path=target_path, app_state=app_state)
-    return _public_connection(entry), registry
+    root = target_path.parent
+    if entry["kind"] == "ssh" and ("description" in payload or not payload.get("id")):
+        update_note(entry["id"], root, replace=not payload.get("id"),
+                    description=normalize_description(payload.get("description")))
+    return _public_connection(with_notes([entry], root)[0]), _noted(registry, root)
+
+
+def save_machine_facts(measured: dict, facts: dict) -> None:
+    """Record what a probe of the ssh row *measured* found, bound to the address it was reached on."""
+    if find_connection(measured["id"]) is not None:
+        update_note(measured["id"], store_path().parent, facts=facts, target=ssh_target(measured))
 
 
 def mutate_registry(change: Callable[[dict], tuple[dict, Any]]) -> dict:
     """Apply *change* (registry -> ``(registry, extra)``) to EVERY row under the store lock: the
     Cloud machine sync (``hermes_cli.cloud_agents.sync``) writes its rows through this."""
-    return _mutate(change)[0]
+    return _noted(_mutate(change)[0])
 
 
 def remove_connection(connection_id: str) -> dict:
     if find_connection(connection_id) is None:
         raise NoSuchConnection(f'No connection with id "{connection_id}".')
-    return _mutate(lambda reg: (_remove(reg, connection_id), None))[0]
+    registry = _mutate(lambda reg: (_remove(reg, connection_id), None))[0]
+    update_note(connection_id, store_path().parent, replace=True)
+    return _noted(registry)
 
 
 def set_primary(connection_id: str) -> dict:
-    return _mutate(lambda reg: (set_primary_connection(reg, connection_id), None))[0]
+    return _noted(_mutate(lambda reg: (set_primary_connection(reg, connection_id), None))[0])
 
 
 def set_launch_mode(mode: str) -> dict:
-    return _mutate(lambda reg: (set_connection_launch_mode(reg, mode), None))[0]
+    return _noted(_mutate(lambda reg: (set_connection_launch_mode(reg, mode), None))[0])
 
 
 def set_last_used(connection_id: str) -> dict:
-    return _mutate(lambda reg: (set_last_used_connection(reg, connection_id), None))[0]
+    return _noted(_mutate(lambda reg: (set_last_used_connection(reg, connection_id), None))[0])
 
 
 def _entry(connection_id: str) -> dict:
