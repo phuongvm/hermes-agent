@@ -169,6 +169,8 @@ the child is built, leases and converses inside that profile's scope) and may ad
 never owns lifecycle. The bundled `default` gives every task the one `delegation` route; choosing a model per task
 is for a plugin the user installs, so core and bundled code never add or assume it. Fails closed: an unusable backend is a tool error naming it (never a silent `default`), an
 unroutable task is refused alone (`TaskRoute.error`), as is a task sending a parameter its backend lacks.
+A `model` or `provider` named at call or task level must match the resolved route or the whole call is refused.
+A `continue` refuses either parameter because it keeps the original route.
 A session routes on the backend its `delegate_task` was built from (`agent._delegation_backend`, pinned only when the provider is available and its schema extension builds cleanly via `built_backend_for_tools`; poisoned, unbuilt, or empty-to-populated pins self-heal in-place on `restore_agent_tool_prefix` and fast-path-memoized `apply_requested_tool_rebuild` with one `toolset_change` cache break, while validly pinned sessions switch only at `/new` or `--now` in `agent/delegation_backends.py`, and `tools/schemas.py` keys tool memos on `delegation_registry.registry_generation()`). Internal `credentials_cfg` callers (/review) and the lifecycle API bypass it. **Child processes:** a child's background
 processes are killed at its teardown and their notices are suppressed in the parent; `process_manage(action="handoff")`
 (children only) flips `ProcessSession.owner_task_id` to the parent under the registry lock

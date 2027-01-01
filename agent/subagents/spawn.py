@@ -56,6 +56,7 @@ from agent.subagents.registry import (
 )
 from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
+    continue_route_refusal,
 )
 from agent.subagents.resumable import refused_start
 from agent.subagents.tuning import pin_child_service_tier
@@ -197,7 +198,7 @@ def _apply_child_compression_cap(child, delegation_cfg: dict) -> None:
     (lower of it and any global ``compression.threshold_tokens``). Off by default: a 1M-window child
     compacts where its parent does. The compressor applies the cap on first window resolution, which
     happens after construction, so setting it here is exactly equivalent to config."""
-    from agent.context_compressor import ContextCompressor
+    from agent.compaction.context_compressor import ContextCompressor
 
     cc = getattr(child, "context_compressor", None)
     if not isinstance(cc, ContextCompressor):
@@ -679,12 +680,12 @@ def _build_children(
 
 
 def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credentials_cfg: Optional[dict[str, Any]],
-                parent_agent: Any) -> tuple[list[Any], Optional[str]]:
+                parent_agent: Any, requested: dict[str, Any]) -> tuple[list[Any], Optional[str]]:
     """Per-task routes: an internal caller's explicit ``credentials_cfg`` (e.g. /review → auxiliary.review) owns
     every task's route; otherwise the active delegation provider decides each one."""
     from agent.subagents.routes import resolve_task_routes, route_for_config
     if credentials_cfg is None:
-        return resolve_task_routes(task_list, cfg, parent_agent)
+        return resolve_task_routes(task_list, cfg, parent_agent, requested)
     try:
         route = route_for_config(credentials_cfg, parent_agent)
     except ValueError as exc:
@@ -724,21 +725,27 @@ def delegate_task(
     output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
     credentials_cfg: Optional[dict[str, Any]] = None, request_id: Optional[str] = None,
-    timeout_s: Optional[float] = None, slice_id: Optional[str] = None, manifest_dir: Optional[str] = None, **kwargs,
+    timeout_s: Optional[float] = None, slice_id: Optional[str] = None, manifest_dir: Optional[str] = None,
+    model: Any = None, provider: Any = None, **kwargs,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
     (per-task beats top-level; capability is depth-derived). ``timeout_s`` bounds each slice up to MAX_SLICE_TIMEOUT_S.
     Returns JSON with one results entry per task, or a dispatch handle when running in the background.
-    A repeated ``request_id`` returns the original receipt instead of spawning again."""
+    A repeated ``request_id`` returns the original receipt instead of spawning again.
+    ``model``/``provider`` never choose a route: a value the tasks would not run on refuses
+    the call (``routes.resolve_task_routes``), and a continue refuses any."""
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
     from tools.context import host_feature_refusal
     if refusal := host_feature_refusal("delegation", "delegate_task"):  # /review reaches here outside a tool call
         return tool_error(refusal)
 
+    requested = {k: v for k, v in (("model", model), ("provider", provider)) if v is not None}
     normalized_action = (action or "").strip().lower()
     if normalized_action == "continue":
+        if refusal := continue_route_refusal(requested, tasks):
+            return tool_error(refusal)
         from agent.subagents.continuation import continue_subagent
         return continue_subagent(subagent_id, message, parent_agent, background=is_truthy_value(background, default=False))
     if normalized_action in _CONTROL_ACTIONS:
@@ -767,13 +774,14 @@ def delegate_task(
 
     payload = {"goal": goal, "context": context, "tasks": tasks, "role": role, "output_schema": output_schema,
                "images": images, "background": background, "credentials_cfg": credentials_cfg}
+    payload.update(requested)  # only when sent: receipts written without them keep their digest
     return admit(parent_agent, request_id, payload, lambda admission: _spawn(
         goal, context, tasks, max_iterations, role, background, output_schema, images, parent_agent,
-        credentials_cfg, admission, timeout_s=timeout_s, slice_id=slice_id, manifest_dir=manifest_dir))
+        credentials_cfg, admission, requested, timeout_s=timeout_s, slice_id=slice_id, manifest_dir=manifest_dir))
 
 
 def _spawn(goal, context, tasks, max_iterations, role, background, output_schema, images, parent_agent,
-           credentials_cfg, admission, *, timeout_s=None, slice_id=None, manifest_dir=None) -> str:
+           credentials_cfg, admission, requested, *, timeout_s=None, slice_id=None, manifest_dir=None) -> str:
     """The spawn path of :func:`delegate_task`, run at most once per caller request (``admission`` is its held
     claim, or None without a request id)."""
     top_role = _normalize_role(role)
@@ -820,7 +828,7 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
         # (internal callers only, e.g. /review → auxiliary.review: a per-call routing owner shaped like the
         # delegation section, kept together with its fallback policy through child construction). Explicit-pin
         # preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn loudly (#80450).
-        routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent)
+        routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent, requested)
     if err:
         return tool_error(err)
     routes = refuse_waiting_duplicates(task_list, routes, parent_agent)

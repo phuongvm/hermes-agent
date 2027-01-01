@@ -1,4 +1,4 @@
-import { fileUrlToNativePath, pathToFileUrl } from '@hermes/shared'
+import { fileUrlToNativePath, pathToFileUrl, withoutLineReference } from '@hermes/shared'
 import DOMPurify from 'dompurify'
 
 import { resolveAgentHostPath } from '@/lib/agent-path'
@@ -953,8 +953,15 @@ async function agentHostPreviewTarget(
   rawTarget: string,
   scope?: DesktopFsSessionScope
 ): Promise<PreviewTarget | null> {
-  const path = rawTarget.trim()
-  const hostPath = await resolveAgentHostPath(path, scope)
+  let path = rawTarget.trim()
+  let hostPath = await resolveAgentHostPath(path, scope)
+  const file = hostPath ? null : withoutLineReference(path)
+
+  if (file) {
+    path = file
+    hostPath = await resolveAgentHostPath(file, scope)
+  }
+
   const target = hostPath ? await window.hermesDesktop?.normalizePreviewTarget?.(hostPath) : null
 
   return target
@@ -964,6 +971,13 @@ async function agentHostPreviewTarget(
         source: rawTarget
       }
     : null
+}
+
+/** A path the gateway will read, unseen from here: `main.py:42` names `main.py`. */
+function remotePreviewTarget(rawTarget: string, cwd?: string | null): PreviewTarget | null {
+  const file = /^https?:/i.test(rawTarget) ? null : withoutLineReference(rawTarget)
+
+  return localPreviewTarget(file ?? rawTarget, cwd)
 }
 
 export async function normalizeOrLocalPreviewTarget(
@@ -977,13 +991,13 @@ export async function normalizeOrLocalPreviewTarget(
   const remote = isDesktopFsRemoteMode()
 
   if (remote && options.authority === 'gateway') {
-    return enrichPreviewTarget(localPreviewTarget(rawTarget, cwd), scope, true)
+    return enrichPreviewTarget(remotePreviewTarget(rawTarget, cwd), scope, true)
   }
 
   // From a window on this computer, another machine's chat names files this disk either lacks or
   // holds a different file for: its own gateway answers for them.
   if (!remote && (isDesktopFsRemoteMode(scope) || (await chatRunsElsewhere(scope)))) {
-    const target = localPreviewTarget(rawTarget, cwd)
+    const target = remotePreviewTarget(rawTarget, cwd)
 
     if (target?.kind === 'file') {
       return enrichPreviewTarget(target, scope, true)
@@ -1006,7 +1020,7 @@ export async function normalizeOrLocalPreviewTarget(
 
       if (normalized.previewKind === 'directory' || normalized.previewKind === 'missing') {
         if (remote) {
-          return enrichPreviewTarget(localPreviewTarget(rawTarget, cwd), scope)
+          return enrichPreviewTarget(remotePreviewTarget(rawTarget, cwd), scope)
         }
 
         return normalized.previewKind === 'missing' ? agentHostPreviewTarget(rawTarget, scope) : null
@@ -1028,5 +1042,5 @@ export async function normalizeOrLocalPreviewTarget(
     // Older Electron bridges may only support HTML. Fall back to renderer classification.
   }
 
-  return enrichPreviewTarget(localPreviewTarget(rawTarget, cwd), scope)
+  return enrichPreviewTarget(remotePreviewTarget(rawTarget, cwd), scope)
 }

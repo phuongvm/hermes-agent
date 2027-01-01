@@ -12,11 +12,11 @@ import {
   resolveNewChatOwnerRoute
 } from '@/store/profile'
 import {
-  $currentCwdExplicit,
   $currentFastMode,
   $currentReasoningEffort,
   $currentServiceTier,
   composerScopeForOwner,
+  createFolderParams,
   getComposerModelSelection,
   getComposerSelectionScope,
   getNewChatModelSelection
@@ -208,8 +208,8 @@ export async function desktopSessionCreateParams(
   // model. Omit model/provider unless the source is 'manual'.
   const picked = composerPickForCreate(capturedRoute)
   const isManualSelection = picked.source === 'manual'
-  const cwdExplicit = $currentCwdExplicit.get()
-  const effectiveCwd = !cwdExplicit && isCrossConnectionCreateRoute(capturedRoute) ? '' : cwd.trim()
+  const folder = createFolderParams(cwd.trim())
+  const folderParams = !folder.cwd_explicit && isCrossConnectionCreateRoute(capturedRoute) ? {} : folder
 
   const selection = {
     effort: $currentReasoningEffort.get().trim(),
@@ -236,10 +236,7 @@ export async function desktopSessionCreateParams(
   return {
     cols: 96,
     source: 'desktop',
-    ...(effectiveCwd && { cwd: effectiveCwd }),
-    // #52589: explicit provenance for the shipped cwd — an inherited app-global
-    // workspace must not override the target profile's configured terminal.cwd.
-    ...(effectiveCwd && { cwd_explicit: cwdExplicit }),
+    ...folderParams,
     ...(profile ? { profile: capturedRoute?.targetProfile || profile } : {}),
     ...(includeComposerSelection
       ? {
