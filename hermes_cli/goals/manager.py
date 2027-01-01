@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from agent.turn_failure_copy import is_failed_turn_fallback_text
+from home_retirement import per_home
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_cli.goal_release import (
     AFFIRMATIVE_RELEASE_COMMAND_RE,
@@ -767,8 +768,8 @@ def _meta_key(session_id: str) -> str:
     return f"goal:{session_id}"
 
 
-_DB_CACHE: dict[str, Any] = {}
 _DB_BOOTSTRAP_LOCK = threading.Lock()
+_DB_CACHE: dict[str, Any] = per_home({}, _DB_BOOTSTRAP_LOCK, lambda db: _release_session_db(db))
 _DB_BOOTSTRAP_INFLIGHT: dict[str, threading.Event] = {}
 
 # How long a loop-thread caller waits for an ALREADY-RUNNING bootstrap before degrading to None.

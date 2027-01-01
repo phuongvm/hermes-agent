@@ -3,7 +3,7 @@
 import { cpSync, existsSync, mkdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { applyThreadCap, ensureHeapCapForFreshProcess, frontendArgs, isMain, productOutput, repoRoot, withProduct, workspaceTool } from './frontend-common.mjs'
+import { applyThreadCap, ensureHeapCapForFreshProcess, frontendArgs, isMain, precompress, productOutput, repoRoot, withProduct, workspaceTool } from './frontend-common.mjs'
 import { recordProduct, buildInputs } from './freshness.mjs'
 
 // --- Bounded build (#63338) -------------------------------------------------
@@ -64,6 +64,7 @@ export async function buildWeb(options) {
       build: { outDir: product, emptyOutDir: true }
     })
     if (!existsSync(path.join(product, 'index.html'))) throw new Error('Web build did not produce index.html')
+    await precompress(product)
     recordProduct({ source, product: 'web', out: product, inputs })
   }, { source })
   return { out, index: path.join(out, 'index.html') }

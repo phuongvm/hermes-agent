@@ -80,7 +80,7 @@ LEGACY_HANDOFF_SURFACES = frozenset({"antigravity", "hermes"})
 
 def retry_input(payload: Any) -> Any:
     """An upgrade between send and retry can change both the owner's client stamp and the
-    negotiated reply format. Keep the first admission's values but omit both from its digest.
+    negotiated fields (reply format, ``hud_origin``). Keep the first admission's values but omit them from its digest.
     HUD and live voice carry distinct user intent and still participate in the comparison."""
     if not isinstance(payload, dict):
         return payload
@@ -92,7 +92,7 @@ def retry_input(payload: Any) -> Any:
     surface = out.get("surface_v1")
     if not isinstance(surface, dict) or not surface:
         return out
-    rest = {key: value for key, value in surface.items() if key != "client"}
+    rest = {key: value for key, value in surface.items() if key not in ("client", "hud_origin")}
     if rest.get("surface") in REPLY_SURFACES:
         del rest["surface"]
     return {key: value for key, value in out.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})

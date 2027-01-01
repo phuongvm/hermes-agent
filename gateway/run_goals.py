@@ -972,7 +972,11 @@ class GatewayGoalsMixin:
         profile's store is scanned under its own runtime scope (same shape as ``_handoff_watcher``),
         and each hit is fired against that profile's adapters."""
         from gateway.run import _async_profile_runtime_scope, _resolve_handoff_watch_scopes
-        from gateway.run_idle_gates import profile_has_active_loop, profile_has_parked_bridge_goal
+        from gateway.run_idle_gates import profile_has_active_loop, profile_has_parked_bridge_goal, scopes_with_work
+
+        def _has_wakeup_work(profile_home):
+            return profile_has_active_loop(profile_home) or profile_has_parked_bridge_goal(profile_home)
+
         await asyncio.sleep(5)  # let platforms finish connecting
         warned_no_route: set = set()
 
@@ -1004,14 +1008,8 @@ class GatewayGoalsMixin:
             try:
                 # Multiplex resolution walks the filesystem off-loop; a stalled walk on the loop
                 # trips the loop-liveness watchdog (exit 75).
-                for profile_name, profile_home in await _resolve_handoff_watch_scopes(self):
-                    # Idle gate (run_idle_gates): skip the scope entry when the profile's store holds
-                    # neither an active loop nor a bridge-parked goal.
-                    if profile_home is not None and not (
-                        await self._run_in_executor_with_context(profile_has_active_loop, profile_home)
-                        or await self._run_in_executor_with_context(profile_has_parked_bridge_goal, profile_home)
-                    ):
-                        continue
+                for profile_name, profile_home in await scopes_with_work(
+                        self, await _resolve_handoff_watch_scopes(self), _has_wakeup_work):
                     async with _scope(profile_home):
                         await _scan_one_store(profile_name)
             except Exception as exc:

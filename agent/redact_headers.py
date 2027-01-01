@@ -164,6 +164,8 @@ def redact_authorization_headers(text: str, mask) -> str:
     return _AUTH_HEADER_RE.sub(sub, text)
 
 
+# NOTE(perf): value loops here and in agent/redact.py are possessive where what follows cannot start inside a
+# value: ``re`` otherwise stores 100 to 300 bytes per character of a long one, for the same match.
 # API-key style headers (single opaque value, no scheme word): non-vendor-prefix
 # values would otherwise leak when a curl command is echoed into tool output.
 SECRET_HEADER_NAME_LIST = ("x-api-key", "x-goog-api-key", "api-key", "apikey", "x-api-token", "x-auth-token", "x-access-token")
@@ -185,7 +187,7 @@ _SECRET_HEADER_DOUBLE_QUOTED_RE = re.compile(
     rf'((?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)'
     rf'|--header(?:(?:[ \t]|\\\r?\n)+|=))")'
     rf'({_SECRET_HEADER_NAMES}:[ \t]*)'
-    r'((?:\\\r?\n|\\.|[^"\\\r\n])+)(")',
+    r'((?:\\\r?\n|\\.|[^"\\\r\n])++)(")',
     re.IGNORECASE,
 )
 _SECRET_HEADER_SINGLE_QUOTED_RE = re.compile(
@@ -197,7 +199,7 @@ _SECRET_HEADER_SINGLE_QUOTED_RE = re.compile(
 _SECRET_HEADER_UNQUOTED_CURL_RE = re.compile(
     rf"((?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)"
     rf"|--header(?:(?:[ \t]|\\\r?\n)+|=)){_SECRET_HEADER_NAMES}:)"
-    r"((?:\\[^\r\n]|[^ \t\r\n;&|<>()$`\\])+)",
+    r"((?:\\[^\r\n]|[^ \t\r\n;&|<>()$`\\])++)",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -212,7 +214,7 @@ _SECRET_HEADER_JSON_RE = re.compile(
     # ``(?:\\.|[^"\\])`` consumes JSON string contents escape-aware, so a value
     # containing an escaped quote (``"ab\"cd"``) is masked whole rather than
     # truncated at the embedded quote (which would leave the tail in cleartext).
-    rf'("{_SECRET_HEADER_NAMES}"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])+)(")',
+    rf'("{_SECRET_HEADER_NAMES}"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])++)(")',
     re.IGNORECASE,
 )
 
@@ -221,7 +223,7 @@ _SECRET_HEADER_JSON_RE = re.compile(
 # fallback is deliberately line-bounded and its alternatives are disjoint so
 # malformed diagnostic output cannot trigger unbounded backtracking.
 _SECRET_HEADER_JSON_UNTERMINATED_RE = re.compile(
-    rf'("{_SECRET_HEADER_NAMES}"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*(?:\\)?)(?=\r?\n|\Z)',
+    rf'("{_SECRET_HEADER_NAMES}"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*+(?:\\)?)(?=\r?\n|\Z)',
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -244,7 +246,7 @@ _COOKIE_HEADER_DOUBLE_QUOTED_RE = re.compile(
     r'((?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)'
     r'|--header(?:(?:[ \t]|\\\r?\n)+|=))")'
     r'((?:Set-)?Cookie:[ \t]*)'
-    r'([!#$%&\'*+\-.^_`|~0-9A-Za-z]+=(?:\\\r?\n|\\.|[^"\\\r\n])*)(")',
+    r'([!#$%&\'*+\-.^_`|~0-9A-Za-z]+=(?:\\\r?\n|\\.|[^"\\\r\n])*+)(")',
     re.IGNORECASE,
 )
 _COOKIE_HEADER_SINGLE_QUOTED_RE = re.compile(
@@ -261,7 +263,7 @@ _COOKIE_HEADER_UNQUOTED_CURL_RE = re.compile(
     r"|--header(?:(?:[ \t]|\\\r?\n)+|=))"
     r"(?:Set-)?Cookie:[ \t]*)"
     r"([!#$%&'*+\-.^_`|~0-9A-Za-z]+="
-    r"(?:\\[^\r\n]|[^ \t\r\n;&|<>()$`\\])*)",
+    r"(?:\\[^\r\n]|[^ \t\r\n;&|<>()$`\\])*+)",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -275,12 +277,12 @@ _COOKIE_HEADER_JSON_RE = re.compile(
     # unambiguous group (no internal "=" split) avoids superlinear backtracking
     # on malformed/unterminated JSON. A JSON key literally named Cookie is a
     # strong-enough header signal that the "name=value" requirement is dropped.
-    r'("(?:Set-)?Cookie"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*)(")',
+    r'("(?:Set-)?Cookie"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*+)(")',
     re.IGNORECASE,
 )
 
 _COOKIE_HEADER_JSON_UNTERMINATED_RE = re.compile(
-    r'("(?:Set-)?Cookie"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*(?:\\)?)(?=\r?\n|\Z)',
+    r'("(?:Set-)?Cookie"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*+(?:\\)?)(?=\r?\n|\Z)',
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -379,9 +381,9 @@ _COOKIE_ASSIGN_RE = re.compile(
     # A joined ``"…"`` piece holds no JSON punctuation, so a JSON string's closing quote never
     # starts one. A bare value ends at its own boundary: quotes, ``,``, whitespace, and a ``;`` /
     # ``&`` that is not followed by another cookie pair / value character.
-    r"(?:(?P<q>[\"'])(?P<quoted>(?:(?!(?P=q))[^\\\r\n]|\\.)*)(?P=q)"
+    r"(?:(?P<q>[\"'])(?P<quoted>(?:(?!(?P=q))[^\\\r\n]|\\.)*+)(?P=q)"
     r"(?P<tail>(?:\\.|'[^'\r\n]*+'|\"[^\"\s\\,:{}\[\]]*+\"|[^\s\"'\\;&|<>(),]++)*+)"
-    r"|(?P<bare>(?:[^\s\"'`\\;,&|<>()]|&(?![&\s]|$)|;(?=[!#$%'*+\-.^_|~0-9A-Za-z]+=))+))",
+    r"|(?P<bare>(?:[^\s\"'`\\;,&|<>()]|&(?![&\s]|$)|;(?=[!#$%'*+\-.^_|~0-9A-Za-z]+=))++))",
     re.IGNORECASE,
 )
 

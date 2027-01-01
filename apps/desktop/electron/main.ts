@@ -110,6 +110,7 @@ import {
   cloudBootFailureMetadata,
   isHostKeyChangedBootFailure,
   isRetryableRemoteBootFailure,
+  isSavedStateRefusedBoot,
   isSshAuthFailedBootFailure,
   isSshClientFailedBootFailure,
   shouldHoldBootProgressForReauth,
@@ -117,9 +118,9 @@ import {
   shouldLatchHostKeyChangedFailure,
   shouldLatchRemoteReauthFailure,
   shouldLatchSshAuthFailure,
-  shouldLatchSshClientFailure,
-  sshClientFailedError
+  shouldLatchSshClientFailure
 } from './backend-start-failure'
+import { createBatteryState } from './battery-state'
 import { describeBootstrapFailure } from './bootstrap-failure-copy'
 import {
   detectRemoteDisplay,
@@ -167,9 +168,11 @@ import {
   connectionInstallIds,
   evictConnectionCaches,
   onConnectionEvicted,
+  readSshInventory,
   rosterSourceErrors,
   sshInventoryAttemptedAt,
-  sshRosterCache
+  sshRosterCache,
+  startSshRead
 } from './connection-caches'
 import {
   apiRequestRegistryConnectionId,
@@ -506,7 +509,7 @@ import {
 } from './plugin-profile-routes'
 import { resolvePortalBaseUrl } from './portal-session'
 import { readPreUpdateBackupEnabled } from './pre-update-backup-config'
-import { registerPreparedSubmissions } from './prepared-submissions'
+import { pendingSubmissionWrites, registerPreparedSubmissions } from './prepared-submissions'
 import { attachPresenceSource, sendToEveryWindow } from './presence'
 import { capturePreviewContents } from './preview-capture'
 import { installPreviewFileScope } from './preview-file-scope'
@@ -637,6 +640,7 @@ import { fetchRosterSourceData } from './roster-source-fetch'
 import { rosterSourceStatus } from './roster-source-status'
 import { resolveHermesVersionLadder } from './runtime-version'
 import { registerSaveDialogIpc } from './save-text-file'
+import { dropOldScriptCache, privilegedSchemes } from './script-cache'
 import {
   classifyStoredSecret,
   readSecretStoragePolicy,
@@ -646,6 +650,7 @@ import {
 } from './secret-storage-policy'
 import { selectPathsDialogProperties } from './select-paths-dialog'
 import { selectRunnableBinary } from './select-runnable-binary'
+import { onSessionEnd } from './session-end'
 import { denyAllPermissions, installSessionPermissionPolicy } from './session-permission-policy'
 import { assembleSidebarSessionSlices, withProfileTruncatedFlag } from './session-slice-assembly'
 import {
@@ -665,6 +670,7 @@ import { registerSpellcheckDictionaryIpc } from './spellcheck-dictionary-ipc'
 import { resolveSshBinary, windowsSshEnv } from './ssh-binary'
 import { createBootstrapCoordinator, sshConfigFingerprint } from './ssh-bootstrap-coordinator'
 import { collectSshConfigHosts, parseSshGOutput } from './ssh-config'
+import { SshConfigProbe } from './ssh-config-probe'
 import { assertBootstrapNotSuperseded, createSshProbeConnection, pickLocalPort, redactSecrets, SshConnection } from './ssh-connection'
 import { connectPosixSshGateway, discardDeadSshState, releaseSshGatewayState, sshGatewayAttachErrorKind, sshGatewayBootstrapResult, sshGatewayConnectionDescriptor, withSshGatewayAttachKind } from './ssh-gateway-attach'
 import { createSshIsolatedKeepaliveRegistry } from './ssh-isolated-keepalive'
@@ -1355,14 +1361,16 @@ const crashRecovery = createCrashRecoveryTracker({
   log: rememberLog
 })
 
+// A deliberate exit is no crash and no GPU failure: settle every witness the next launch reads.
+function settleLinuxExit() {
+  crashRecovery.markCleanExit()
+  nvidiaEglRecovery.cleanExit()
+  clearLinuxGpuBootMarker(app.getPath('userData'), linuxGpuFallbackSticky)
+}
+
 // Linux: a runtime `--no-sandbox` kills renderers on /dev/shm (linux-sandbox-relaunch.ts).
 if (isPrimaryInstance) {
-  // A deliberate restart is no GPU failure: settle both ladders' boot witnesses before it.
-  relaunchIfNoSandboxCameTooLate(relauncher, () => {
-    nvidiaEglRecovery.cleanExit()
-    crashRecovery.markCleanExit()
-    clearLinuxGpuBootMarker(app.getPath('userData'), linuxGpuFallbackSticky)
-  })
+  relaunchIfNoSandboxCameTooLate(relauncher, settleLinuxExit)
 }
 
 // ACTIVE_HERMES_ROOT — the canonical mutable Hermes install. Same path
@@ -1827,17 +1835,7 @@ app.setAboutPanelOptions({
 // from this machine; remote paths are proxied through the configured gateway
 // with main-process authentication. This avoids whole-file data URLs and keeps
 // playback seekable and Range-aware. Must be registered before app readiness.
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme: MEDIA_PROTOCOL,
-    privileges: {
-      secure: true,
-      standard: true,
-      stream: true,
-      supportFetchAPI: true
-    }
-  }
-])
+protocol.registerSchemesAsPrivileged(privilegedSchemes(MEDIA_PROTOCOL))
 
 function registerMediaProtocol(): void {
   const handler: ReturnType<typeof createMediaProtocolHandler> = createMediaProtocolHandler({
@@ -5822,24 +5820,7 @@ function sendPowerResume() {
 }
 
 let powerResumeRegistered = false
-
-// Mirror of powerMonitor's AC/battery state, broadcast to every window so
-// renderer backstop polls can slow down on battery (see store/power.ts).
-// `null` until the first powerMonitor read after app ready.
-let onBatteryPower: boolean | null = null
-
-// Renderer-side battery gating seeds from this and stays current via the
-// 'hermes:power-battery' push below.
-ipcMain.handle('hermes:power-battery:get', () => onBatteryPower === true)
-
-function broadcastBatteryState(next: boolean) {
-  if (onBatteryPower === next) {
-    return
-  }
-
-  onBatteryPower = next
-  sendToEveryWindow(BrowserWindow.getAllWindows(), 'hermes:power-battery', next)
-}
+const batteryState = createBatteryState()
 
 function registerPowerResumeListeners() {
   if (powerResumeRegistered) {
@@ -5854,10 +5835,10 @@ function registerPowerResumeListeners() {
     powerMonitor.on('resume', sendPowerResume)
     powerMonitor.on('suspend', () => keepAwake.noteSuspend(powerMonitor.getSystemIdleTime()))
     powerMonitor.on('resume', () => keepAwake.noteResume())
+    // One bad night of `ssh -G` timeouts must not latch the next boot as a broken ssh client.
+    powerMonitor.on('resume', () => sshConfigProbe.reset())
     powerMonitor.on('unlock-screen', sendPowerResume)
-    powerMonitor.on('on-battery', () => broadcastBatteryState(true))
-    powerMonitor.on('on-ac', () => broadcastBatteryState(false))
-    onBatteryPower = powerMonitor.isOnBatteryPower()
+    batteryState.watch()
     // Pooled remote/SSH backends are also suspect after a wake (#93910): the
     // renderer nudge above only re-drives the PRIMARY socket, while pooled
     // tunnels have no renderer loop of their own. Bounded + coalesced inside;
@@ -7296,7 +7277,7 @@ const hermesCloud = createHermesCloudRuntime({
   startLocalGateway: isLightVariant() ? undefined : () => localGatewayCall,
   // A deferred roster row's listing confirmed its machine awake: its own channel, so no window
   // tears down or re-dials a connection (see the roster listener in use-fleet-roster.ts).
-  onDeferredRosterReady: () => sendToEveryWindow(BrowserWindow.getAllWindows(), 'hermes:agents:roster-changed', null),
+  onDeferredRosterReady: () => announceAgentRosterChanged(),
   readRegistry: readDesktopConnectionsRegistry,
   log: rememberLog
 })
@@ -8604,6 +8585,9 @@ function desktopSshBinary(): string {
   })
 }
 
+const SSH_CONFIG_PROBE_TIMEOUT_MS = 10_000
+const sshConfigProbe = new SshConfigProbe()
+
 async function effectiveSshConfigFingerprint(sshConfig) {
   const ssh = desktopSshBinary()
 
@@ -8618,17 +8602,12 @@ async function effectiveSshConfigFingerprint(sshConfig) {
   }
 
   args.push('--', sshConfig.user ? `${sshConfig.user}@${sshConfig.host}` : sshConfig.host)
-  let output: string
 
-  try {
-    output = await execText(ssh, args, { timeout: 10_000 })
-  } catch (error) {
-    // `ssh -G` only parses local config, so a failure here is the local client
-    // itself (missing, broken, or a bad ssh_config) and retrying cannot fix
-    // it. Tag it terminal so boot lands on the failure overlay instead of
-    // re-driving the same probe every ~2s (#103288).
-    throw sshClientFailedError(ssh, error)
-  }
+  // `ssh -G` only parses local config: SshConfigProbe tags a real failure terminal, so boot lands on the
+  // overlay instead of re-driving the probe every ~2s (#103288), and retries one killed by its own timeout.
+  const output = await sshConfigProbe.run(ssh, SSH_CONFIG_PROBE_TIMEOUT_MS, () =>
+    execText(ssh, args, { timeout: SSH_CONFIG_PROBE_TIMEOUT_MS })
+  )
 
   return crypto.createHash('sha256').update(output).digest('hex')
 }
@@ -10714,6 +10693,7 @@ async function exitAfterBackendShutdown(code) {
   crashRecovery.markCleanExit()
 
   try {
+    await waitForManagedUpdateOperations(() => pendingSubmissionWrites().values())
     await backendShutdown.run()
   } catch {
     // Already logged by backendShutdown; the exit must still happen.
@@ -11016,8 +10996,9 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
     const sshAuthFailed = isSshAuthFailedBootFailure(error)
     const sshClientFailed = isSshClientFailedBootFailure(error)
 
-    // An incomplete environment override cannot self-heal by retrying a dial.
-    const incompleteOverride = isLightVariant() && error instanceof IncompleteRemoteOverrideError
+    const canonicalReattach = getFirstRunSetupGate().wasLocalGatewayReady()
+    // Neither an incomplete environment override nor saved work this version cannot read self-heals by retrying.
+    const terminal = (isLightVariant() && error instanceof IncompleteRemoteOverrideError) || isSavedStateRefusedBoot(error, { canonicalReattach })
 
     const statusCode = Number(
       error && typeof error === 'object' && Number.isInteger((error as any).statusCode)
@@ -11031,10 +11012,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
     // on "session expired" until a full restart, defeating reconnect, the
     // "Sign out & sign in" reload, and the wake-recovery revalidate path.
     // A supervisor-owned respawn never latches (see the predicate).
-    if (
-      incompleteOverride ||
-      shouldLatchBackendStartFailure({ attemptedRemote, canonicalReattach: getFirstRunSetupGate().wasLocalGatewayReady() })
-    ) {
+    if (terminal || shouldLatchBackendStartFailure({ attemptedRemote, canonicalReattach })) {
       backendStartFailure = error instanceof Error ? error : new Error(message)
     }
 
@@ -11086,7 +11064,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
         ...cloudBootFailureMetadata(error),
         message: `Desktop boot failed: ${message}`,
         phase: 'backend.error',
-        retryable: !incompleteOverride && retryable,
+        retryable: !terminal && retryable,
         running: false,
         statusCode: Number.isInteger(statusCode) ? statusCode : undefined
       },
@@ -13819,6 +13797,8 @@ function rosterSourceNeedsSignIn(connection, error): boolean {
   )
 }
 
+const announceAgentRosterChanged = () => sendToEveryWindow(BrowserWindow.getAllWindows(), 'hermes:agents:roster-changed', null)
+
 // Stable backend identity per registered connection: the `install_id` its /api/status reports,
 // TTL-cached in `connectionInstallIds` (see registry-backend-identity.ts).
 const probeConnectionInstallId = (connectionId: string, descriptor: any) =>
@@ -13851,6 +13831,8 @@ async function probeSshProfileInventory(connection) {
     return
   }
 
+  const isCurrent = startSshRead(connection.id)
+
   const ssh = createSshProbeConnection(
     { host: sshConfig.host, user: sshConfig.user, port: sshConfig.port, keyPath: sshConfig.keyPath },
     { rememberLog: sshRememberLog, sshBinary: desktopSshBinary(), ...desktopSshBudgets }
@@ -13858,18 +13840,11 @@ async function probeSshProfileInventory(connection) {
 
   try {
     const platform = await ssh.open().then(() => detectRemotePlatform(ssh, sshConfig.remoteHermesPath || ''))
-    const profiles = await remoteLifecycle.listRemoteHermesProfiles(ssh, platform)
-
-    if (profiles.length > 0) {
-      sshRosterCache.set(connection.id, profiles)
-    }
-
-    // Backend identity, on the session we already have open: without it an ssh connection has no
-    // install id at all, so two addresses for one machine never collapse into one roster row
-    // (#88828 wired this for remote/local only, through /api/status).
-    connectionInstallIds.set(connection.id, {
-      id: await remoteLifecycle.readRemoteInstallId(ssh, platform),
-      ts: Date.now()
+    await readSshInventory(connection.id, {
+      isCurrent,
+      profiles: () => remoteLifecycle.listRemoteHermesProfiles(ssh, platform),
+      installId: () => remoteLifecycle.readRemoteInstallId(ssh, platform),
+      announce: announceAgentRosterChanged
     })
   } catch (error: any) {
     sshRememberLog(`[ssh] profile inventory failed for ${connection.id}: ${error?.message || error}`)
@@ -16779,6 +16754,16 @@ app.whenReady().then(async () => {
     return
   }
 
+  // Ahead of the launch guards, which can wait on a dialog. At a session end nobody can answer the active-work question.
+  onSessionEnd({
+    powerMonitor,
+    quit: () => app.quit(),
+    settle: reason => {
+      settleLinuxExit()
+      rememberLog(`[quit] the desktop session is ending (${reason})`)
+      quitConfirmedWithActiveWork = true
+    }
+  })
   const launchGuards = await runBundleLaunchGuards({
     app,
     dialog,
@@ -16903,6 +16888,13 @@ app.whenReady().then(async () => {
   applyQuickEntrySettings(readQuickEntrySettings())
   const bootRenderer = DEV_SERVER ? null : resolveRendererIndexWithMissing()
   const bootRendererUrl = DEV_SERVER || pathToFileURL(bootRenderer!.index).toString()
+
+  if (bootRenderer) {
+    void dropOldScriptCache(session.defaultSession, app.getPath('userData'), bootRenderer.index).catch(error =>
+      rememberLog(`[renderer] old compiled script not cleared: ${errorMessage(error)}`)
+    )
+  }
+
   installCommandScreenshot({ rendererUrl: bootRendererUrl })
   installHudModifierTap({
     rendererUrl: bootRendererUrl,
@@ -17142,6 +17134,9 @@ function quitIfNoSurfaceLeft() {
   }
 }
 
+const operationsBeforeQuit = () =>
+  [managedConnectionUpdates, managedConnectionRecoveries, pendingSubmissionWrites()].flatMap(m => [...m.values()])
+
 app.on('before-quit', event => {
   // Runs ahead of every teardown below, so "Keep Running" leaves the app
   // exactly as it was: a held quit is not a quit in progress, and the
@@ -17172,17 +17167,13 @@ app.on('before-quit', event => {
   // normal teardown. A crash still fails closed on next launch via the remote
   // install-marker preflight in both POSIX and Windows lifecycle
   // implementations.
-  if (
-    !managedUpdateQuitWaitDone &&
-    (managedUpdateQuitWait || managedConnectionUpdates.size > 0 || managedConnectionRecoveries.size > 0)
-  ) {
+  // Windows saved-message writes (one icacls each) are joined with it: the window
+  // must hear "saved" before it closes, or the message returns without its files.
+  if (!managedUpdateQuitWaitDone && (managedUpdateQuitWait || operationsBeforeQuit().length > 0)) {
     event.preventDefault()
 
     if (!managedUpdateQuitWait) {
-      managedUpdateQuitWait = waitForManagedUpdateOperations(() => [
-        ...managedConnectionUpdates.values(),
-        ...managedConnectionRecoveries.values()
-      ]).finally(() => {
+      managedUpdateQuitWait = waitForManagedUpdateOperations(operationsBeforeQuit).finally(() => {
         managedUpdateQuitWaitDone = true
         app.quit()
       })
@@ -17231,9 +17222,7 @@ app.on('before-quit', event => {
   }
 
   // #124843: a clean quit mid-boot must not trip next-launch --disable-gpu.
-  if (process.platform === 'linux') {
-    clearLinuxGpuBootMarker(app.getPath('userData'), linuxGpuFallbackSticky)
-  }
+  clearLinuxGpuBootMarker(app.getPath('userData'), linuxGpuFallbackSticky)
 
   // The always-on-top overlay isn't a "real" app window; close it so a stray
   // pet can't keep the process alive or float over a quit app.

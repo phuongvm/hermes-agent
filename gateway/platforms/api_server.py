@@ -1586,10 +1586,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     def _bind_declared_conversation(
         self, session_id: Optional[str], gateway_session_key: Optional[str]) -> None:
         """Record the declared conversation key on the session row (AIAgent writes it unkeyed).
-        UPDATE: no-op w/o a row.
 
-        ``include_compression_ancestors`` carries the key up a historical compression lineage (sessions rotated
-        before compaction became in-place-only) so every row of one conversation shares it, while that walk stops at
+        ``include_compression_ancestors`` carries the key up a compression lineage (an adopted continuation an
+        older build published) so every row of one conversation shares it, while that walk deliberately stops at
         ``/branch``, delegate and tool children (#79161). The statement is an UPDATE, so it is a harmless
         no-op on a turn that failed before the row was created.
         """
@@ -3468,12 +3467,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         usage = {"input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
                  "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
                  "total_tokens": getattr(agent, "session_total_tokens", 0) or 0}
-        # Effective session id (#16938); compaction keeps the id, so this is the agent's own.
+        # Effective session id lets callers follow an adopted compression continuation (#16938).
         _eff_sid = getattr(agent, "session_id", session_id)
         if isinstance(_eff_sid, str) and _eff_sid:
             result["session_id"] = _eff_sid
-        # _compressed tells _build_response_conversation_history to store the compacted transcript as-is.
-        if getattr(agent, "_last_compaction_in_place", False):
+        # _compressed: store the transcript as-is (an adopted continuation changes the id; in-place sets a flag).
+        _session_rotated = isinstance(_eff_sid, str) and isinstance(session_id, str) and _eff_sid != session_id
+        if getattr(agent, "_last_compaction_in_place", False) or _session_rotated:
             result["_compressed"] = True
         if requested_runtime or route or confirmed_runtime_lock or (route_source and route_source != "global"):
             runtime = self._turn_runtime_metadata(

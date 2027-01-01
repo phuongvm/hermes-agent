@@ -236,6 +236,10 @@ class _Relay:
                 self.emit("message.complete", self.sid, {"text": ""})
 
 
+#: Calls that wait on another machine (an SSH machine is connected and its Hermes started first).
+_MACHINE_CALL_TIMEOUT_S = {"groups.peer.seat": 240.0, "groups.peer.reachable": 90.0}
+
+
 def forward_rpc(home: Path, endpoint, method: str, params: dict, *, resume_session_id: str | None = None) -> Any:
     """One request/answer RPC on the owner serving ``home`` (Group Chat calls, WA-19), on the
     host-scoped grant native Desktop itself holds, so a room may seat the served sibling profiles."""
@@ -248,7 +252,7 @@ def forward_rpc(home: Path, endpoint, method: str, params: dict, *, resume_sessi
         async with connect_owner(home, endpoint, scope="host", max_size=frame) as client:
             if resume_session_id:
                 await client.rpc("session.resume", session_id=resume_session_id)
-            return await client.rpc(method, **params)
+            return await client.rpc(method, _timeout=_MACHINE_CALL_TIMEOUT_S.get(method), **params)
     return asyncio.run(call())
 
 

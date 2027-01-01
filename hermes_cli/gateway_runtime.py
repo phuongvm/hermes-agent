@@ -51,7 +51,8 @@ class GatewayDiscovery:
     reason_code: str | None = None
     # Human-readable cause behind a bounded ``reason_code`` when the owner published one (the
     # multiplexer's park reason), or the redacted output tail of a start this call made that died
-    # (``runtime_exited``), or the unsafe local control node a discovery refused (path, owner uid or
+    # (``runtime_exited``), or why that gateway refused to start, in its own words
+    # (``incompatible_saved_state``), or the unsafe local control node a discovery refused (path, owner uid or
     # mode, and the fix); never raw peer data.
     detail: str | None = None
 
@@ -590,8 +591,9 @@ def _clear_settled_spawns(home: Path, child_home: Path, child: Any, observed: Ga
 
 
 def _request_absent_gateway_start(
-    home: Path, *, deadline: float, idle_exit: bool, sessions_only: bool = False,
-) -> tuple[bool, Path | None, Any, Path, int]:
+    home: Path, *, deadline: float, idle_exit: bool, asked_at: float, waiting: dict[Path, float],
+    sessions_only: bool = False,
+) -> tuple[bool, float, Any, Path, int]:
     """Coalesce or launch the owner for an absent *home* under a per-target lock."""
     from hermes_cli.gateway_runtime_multiplex import implied_host_root, multiplexer_serves_home
     from hermes_cli.gateway_runtime_service import (
@@ -609,11 +611,19 @@ def _request_absent_gateway_start(
     with _target_ensure_lock(target_key):
         tracked = _live_tracked_spawn(target_key)
         if tracked is not None:
-            return True, target, tracked.child, tracked.home, tracked.offset
+            waiting.clear()
+            waiting[target] = asked_at
+            return True, asked_at, tracked.child, tracked.home, tracked.offset
         # Runtime locks settle races remaining after this second probe.
         observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
         if observed.state != "absent":
-            return False, (home if observed.state == "starting" else None), None, home, 0
+            if observed.state == "starting":
+                waiting[home] = asked_at
+            return False, asked_at, None, home, 0
+        # Record the new start before calling a service manager that may block until it fails.
+        asked_at = _awaited_since(service, asked_at)
+        waiting.clear()
+        waiting[target] = asked_at
         child = None
         child_home, child_offset = home, 0
         if service is not None:
@@ -624,7 +634,7 @@ def _request_absent_gateway_start(
             child = spawn_unmanaged_gateway(target, deadline=deadline, idle_exit=idle_exit,
                                             **_spawn_mode(sessions_only))
             _record_tracked_spawn(target_key, child, child_home, child_offset)
-        return True, target, child, child_home, child_offset
+        return True, asked_at, child, child_home, child_offset
 
 
 def ready_owner(profile_home: str | Path, *, timeout: float) -> GatewayDiscovery | None:
@@ -640,6 +650,38 @@ def ready_owner(profile_home: str | Path, *, timeout: float) -> GatewayDiscovery
         observed = discover_gateway_endpoint(home, timeout=timeout)
     endpoint = observed.endpoint
     return observed if observed.state == "ready" and endpoint is not None and not endpoint.sessions_only else None
+
+
+def _recorded_refusal(waiting: dict[Path, float]) -> GatewayDiscovery | None:
+    """The refusal recorded in a home whose start this call awaits (home -> since when), else None. The refusing
+    gateway writes it to every home it held; nothing else knows: the store does not, the same failure may have
+    another cause and another build may read what this one cannot."""
+    from hermes_cli.gateway_start_refusal import start_refusal_since
+    for home, since in waiting.items():
+        if refusal := start_refusal_since(home, since):
+            return GatewayDiscovery("inaccessible", reason_code=refusal.reason_code, detail=refusal.detail)
+    return None
+
+
+def _failed_start(waiting: dict[Path, float], child, status: int | None, child_home: Path,
+                  child_offset: int) -> GatewayDiscovery | None:
+    """The verdict on a start that left no owner, else None to keep waiting. A recorded refusal is final even when
+    a service manager starts it again. Otherwise only the exit *status* of the one start this call spawned is: it
+    never launches a second one, and that start's own (redacted) output is the answer the user needs."""
+    if refused := _recorded_refusal(waiting):
+        return refused
+    if status is None:
+        return None
+    from hermes_cli.gateway_runtime_start import startup_failure_report
+    return GatewayDiscovery("inaccessible", reason_code="runtime_exited",
+                            detail=startup_failure_report(child_home, child_offset, status, child.pid))
+
+
+def _awaited_since(service, asked_at: float) -> float:
+    """Since when a refusal explains the start this call is about to make: from now, or from the call's own
+    beginning for a *service* already running, whose start was under way and is the one awaited."""
+    import time
+    return asked_at if service is not None and service.running else time.time()
 
 
 def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = None,
@@ -690,7 +732,10 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     requested = False
     child = None
     child_home, child_offset = home, 0
-    waiting: dict[Path, None] = {}  # the homes whose pending start this call awaits: their owners are sampled
+    asked_at = time.time()
+    # The homes whose pending start this call awaits (their owners are sampled), and since when a refusal
+    # recorded there explains it.
+    waiting: dict[Path, float] = {}
     # A gateway ending through its own idle exit is not a refusal: wait for it to go (its lock is
     # still held for a moment after its control socket closes, which reads as "starting"), then
     # start the replacement this call owes the client.
@@ -730,16 +775,11 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
                 _clear_settled_spawns(home, child_home, child, observed)
                 refresh_ready_owner_launcher(home, observed)
                 return observed
-            if status is not None and observed.state == "absent":
-                # The one start this invocation requested died without leaving an owner: waiting
-                # out the deadline cannot change that, and this call never launches a second one.
-                # Its own (redacted) output is the answer the user needs, not a pointer to a file.
-                from hermes_cli.gateway_runtime_start import startup_failure_report
-                return GatewayDiscovery("inaccessible", reason_code="runtime_exited",
-                                        detail=startup_failure_report(child_home, child_offset, status, child.pid))
+            if observed.state == "absent" and (failed := _failed_start(waiting, child, status, child_home, child_offset)):
+                return failed
             if observed.state == "starting" and not retiring:
                 requested = True
-                waiting[home] = None
+                waiting.setdefault(home, asked_at)
             if observed.state == "absent":
                 retiring = False
             reserved = _starting_multiplexer_root(home, repair=repair) if observed.state == "absent" and not requested else None
@@ -751,13 +791,12 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
             # spawn a competing per-profile daemon while its reservation is pending.
             if reserved is not None:
                 requested = True
-                waiting[reserved] = None
+                waiting[reserved] = asked_at
             if observed.state == "absent" and not requested:
-                started, awaited, child, child_home, child_offset = _request_absent_gateway_start(
+                started, asked_at, child, child_home, child_offset = _request_absent_gateway_start(
                     home, deadline=deadline, idle_exit=idle_exit, sessions_only=sessions_only,
+                    asked_at=asked_at, waiting=waiting,
                 )
-                if awaited is not None:
-                    waiting[awaited] = None
                 if not started:
                     continue
                 requested = True
@@ -767,9 +806,10 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
             # within ~50 ms instead of up to 250 ms later on every cold start.
             delay = min(delay * 1.5, 0.05)
     except TimeoutError:
-        return GatewayDiscovery("starting", reason_code="deadline")
+        return _recorded_refusal(waiting) or GatewayDiscovery("starting", reason_code="deadline")
     except RuntimeStartError as exc:
-        return GatewayDiscovery(exc.state, reason_code=exc.reason, detail=exc.detail)
+        return _recorded_refusal(waiting) or GatewayDiscovery(
+            exc.state, reason_code=exc.reason, detail=exc.detail)
     except PermissionError:
         return _refused(home)
     except OSError:

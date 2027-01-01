@@ -17,6 +17,7 @@ import re
 import threading
 import time
 import types
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Union
 
@@ -335,6 +336,9 @@ class PluginDispatchMixin:
     _hook_running_callbacks: dict[tuple, threading.Event]
     _hook_abandoned: dict[tuple, set]
     _hook_slow_delivery: set[threading.Event]
+    _event_idle: threading.Condition
+    _event_generation: int
+    _subscriptions: dict
 
     def _hook_callback_meta(self, hook_name: str, cb: Callable) -> tuple[str, str, str]:
         """Return callback name, registered plugin owner and implementation module."""
@@ -644,6 +648,25 @@ class PluginDispatchMixin:
         )
         self._event_worker = worker
         worker.start()
+
+    def _stop_event_worker(self) -> None:
+        """End the event worker and drop what still waits in its queue; a later event starts a new one."""
+        with self._event_idle:
+            worker, dispatch_queue = self._event_worker, self._event_queue
+            self._event_worker, self._event_queue = None, queue.Queue(maxsize=_EVENT_PENDING_CAP)
+            self._subscriptions.clear()
+            self._event_generation += 1
+            self._event_pending_by_generation = {self._event_generation: 0}
+            self._event_idle.notify_all()
+        if worker is None:
+            return
+        while True:
+            try:
+                dispatch_queue.put_nowait(_EVENT_WORKER_STOP)
+                return
+            except queue.Full:
+                with suppress(queue.Empty):
+                    dispatch_queue.get_nowait()
 
     def _event_worker_loop(self, dispatch_queue: queue.Queue[Any]) -> None:
         while True:
