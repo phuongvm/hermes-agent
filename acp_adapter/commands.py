@@ -250,7 +250,7 @@ class SlashCommandsMixin:
 
     def _cmd_reset(self, args: str, state: SessionState) -> str:
         state.history.clear()
-        from agent.prepared_compaction import forget_for_agent
+        from agent.compaction.modes.prepared import forget_for_agent
         forget_for_agent(state.agent)  # /reset ends the chat: drop its prepared summary and the saved copy
         try:
             reset_session_state = getattr(state.agent, "reset_session_state", None)
@@ -265,8 +265,8 @@ class SlashCommandsMixin:
 
     def _cmd_compress(self, args: str, state: SessionState) -> str:
         """``/compress [here [N] | <focus>] [--preview] [--aggressive]`` through the shared core."""
-        from agent.conversation_compression import finalize_context_engine_compression_notification
-        from agent.conversation_compression_manual import (
+        from agent.compaction.conversation_compression import finalize_context_engine_compression_notification
+        from agent.compaction.modes.manual import (
             AGGRESSIVE_UNSUPPORTED, compress_now, parse_compress_args, render_compress_result)
 
         if not state.history:

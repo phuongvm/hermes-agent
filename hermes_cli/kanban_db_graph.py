@@ -30,20 +30,18 @@ def ambient_session_id() -> Optional[str]:
     if not session_id:
         return None
     from hermes_constants import get_hermes_home
-    from hermes_state import SessionDB
+    from persistence.core.errors import STORE_FAILURES
+    from persistence_assembly import open_persistence_reader
 
     db_path = get_hermes_home() / "state.db"
     if not db_path.exists():  # a bare CLI invocation outside any agent
         return None
     try:
-        state = SessionDB(db_path=db_path, read_only=True)
-    except sqlite3.Error:
-        logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
+        with open_persistence_reader(db_path) as state:
+            return session_id if state.sessions.get(session_id) else None
+    except (OSError, *STORE_FAILURES):
+        logger.debug("Could not read state.db to verify Kanban provenance", exc_info=True)
         return None
-    try:
-        return session_id if state.get_session(session_id) else None
-    finally:
-        state.close()
 
 
 def inherit_creator_origin(
