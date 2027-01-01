@@ -36,8 +36,10 @@ import {
   canonicalPromptParams,
   canonicalSessionKey,
   openGatewaySocket,
+  ownPluginRequest,
   recordCanonicalOwner,
-  splitRewindSubmit
+  splitRewindSubmit,
+  withJobFrame
 } from './canonical-protocol'
 import { DialReadiness, GATEWAY_NOT_CONNECTED_MESSAGE, remainingRequestBudget } from './dial-readiness'
 import {
@@ -55,7 +57,7 @@ import {
   stopPin,
   USER_STOP
 } from './pending-stops'
-import { QuestionSets, reportAnswerReceipt } from './prompt-answers'
+import { QuestionSets, reportAnswerReceipt, trackReply } from './prompt-answers'
 import { $apiRequestScope, type ApiRequestScope } from './request-scope'
 
 // Desktop startup fires a burst of read-only data calls (config, profiles,
@@ -182,7 +184,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
     const off = super.onRequest(request => {
       this.questionSets.remember(request)
 
-      return handler(request)
+      return handler(ownPluginRequest(request, sid => this.frameProfiles(sid), this.displayProfiles))
     })
 
     return () => {
@@ -242,9 +244,9 @@ export class HermesGateway extends JsonRpcGatewayClient {
             ? { answer: typeof result.answer === 'string' ? result.answer : '' }
             : { choice: result.choice, ...(Array.isArray(result.include) ? { include: result.include } : {}) }
 
-        void this.request(`${kind}.respond`, { session_id: sid, profile, request_id: id, ...answer }).catch(() =>
-          this.recoverCanonicalPrompt(id, sid, profile, generation)
-        )
+        const reply = this.request(`${kind}.respond`, { session_id: sid, profile, request_id: id, ...answer })
+        trackReply(id, reply)
+        void reply.catch(() => this.recoverCanonicalPrompt(id, sid, profile, generation))
 
         return true
       },
@@ -1159,11 +1161,9 @@ export class HermesGateway extends JsonRpcGatewayClient {
 
     if (rewind) {
       return (async () => {
-        if (rewind.rewind) {
-          await this.request('session.rewind', rewind.rewind, remainingRequestBudget(deadline, signal), signal)
-        }
+        const receipt = rewind.rewind && (await this.request('session.rewind', rewind.rewind, remainingRequestBudget(deadline, signal), signal))
 
-        return this.request<T>('prompt.submit', rewind.submit, remainingRequestBudget(deadline, signal), signal)
+        return this.request<T>('prompt.submit', withJobFrame(rewind.submit, receipt), remainingRequestBudget(deadline, signal), signal)
       })()
     }
 

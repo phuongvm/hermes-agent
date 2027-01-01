@@ -56,6 +56,10 @@ def _raise_git_http_error(exc: BaseException) -> None:
             "message": f"{exc} Free some disk space, or create the worktree anyway.",
             **exc.shortfall.as_detail(),
         }) from None
+    if isinstance(exc, _web_git.WorktreeNeedsGitInit):
+        raise HTTPException(status_code=409, detail={
+            "code": "worktree_needs_git_init", "message": str(exc), "path": exc.path,
+        }) from None
     if isinstance(exc, RuntimeError):
         raise HTTPException(status_code=400, detail=str(exc) or "git operation failed") from None
 
@@ -450,12 +454,16 @@ async def git_create_pr_route(body: GitPathBody):
     return await _git_op(_mutate, _web_git.review_create_pr, body.path)
 
 
+# `/worktree/create` is the same operation under a name only backends that ask before
+# `git init` serve: Desktop sends it first, so an older backend (whose `/worktree/add`
+# initializes any folder) answers 404 instead of silently making the folder a repo.
+@router.post("/api/git/worktree/create")
 @router.post("/api/git/worktree/add")
 async def git_worktree_add_route(body: GitWorktreeAddBody):
     options = {
         key: value
         for key, value in body.model_dump(
-            include={"name", "branch", "base", "existingBranch", "ignoreDiskSpace"}).items()
+            include={"name", "branch", "base", "existingBranch", "ignoreDiskSpace", "initGit"}).items()
         if value
     }
     return await _git_op(_mutate, _web_git.worktree_add, body.path, options)

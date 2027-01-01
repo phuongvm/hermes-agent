@@ -387,16 +387,49 @@ def recover_abandoned() -> int:
     return len(fenced)
 
 
+def _claim_unheld(
+    hold: Callable[[dict, bool], bool], held: list[str], *, execution_id: Optional[str], no_agent_only: bool,
+) -> Optional[dict]:
+    """Claim the oldest pending row *hold* lets go. Asked right before each claim, so a row queued during the
+    drain (a failure alert) is asked about too; *held* collects the rows this drain leaves."""
+    while True:
+        with _transaction() as conn:
+            row = conn.execute(
+                "SELECT execution_id, job_json, for_failure FROM deliveries WHERE status='pending' "
+                "AND (? IS NULL OR execution_id=?) "
+                "AND (next_retry_at IS NULL OR julianday(next_retry_at) <= julianday(?)) "
+                "AND (? = 0 OR json_extract(job_json, '$.no_agent') = 1) "
+                "AND execution_id NOT IN (SELECT value FROM json_each(?)) "
+                "ORDER BY julianday(created_at), created_at, execution_id LIMIT 1",
+                (execution_id, execution_id, _hermes_now().isoformat(), int(no_agent_only), json.dumps(held)),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            waits = hold(json.loads(row["job_json"]), bool(row["for_failure"]))
+        except Exception:
+            logger.debug("Cron delivery %s: login check failed", row["execution_id"], exc_info=True)
+            waits = False  # the send reports what is wrong with it
+        if not waits and (claimed := claim_next(execution_id=row["execution_id"], no_agent_only=no_agent_only)):
+            return claimed
+        held.append(row["execution_id"])
+
+
 def drain(
     send: Callable[[dict, str, bool], Optional[str]], *, limit: int = 20,
     execution_id: Optional[str] = None, direct: bool = False, no_agent_only: bool = False,
+    hold: Optional[Callable[[dict, bool], bool]] = None,
 ) -> int:
-    """Deliver pending rows through *send*, re-queuing provably-unsent transient errors."""
+    """Requeue unsent transient failures and leave rows matching hold(job, for_failure) pending."""
     if not no_agent_only:
         recover_abandoned()
+    held: list[str] = []
     processed = 0
     for _ in range(max(0, limit)):
-        row = claim_next(execution_id=execution_id, no_agent_only=no_agent_only)
+        if hold is None:
+            row = claim_next(execution_id=execution_id, no_agent_only=no_agent_only)
+        else:
+            row = _claim_unheld(hold, held, execution_id=execution_id, no_agent_only=no_agent_only)
         if row is None:
             break
         with _lock:

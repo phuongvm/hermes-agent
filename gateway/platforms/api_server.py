@@ -135,7 +135,7 @@ from gateway.platforms.tcp_site import start_tcp_site
 from persistence import RetiredSessionError, SessionWriteGuarded
 from persistence.conversation.messages import ConversationRequest, ReplaceMode, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
-    SessionLineageKind, SessionOrder, SessionQuery, SessionWindow, TitleConflict
+    SessionLineageKind, TitleConflict
 
 
 logger = logging.getLogger(__name__)
@@ -2457,6 +2457,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         from gateway.platforms.api_server_store import list_sessions_response
         return await list_sessions_response(
             self, request, coerce_bool=_coerce_request_bool, session_row=_session_row,
+            include_internal=_coerce_request_bool(request.query.get("include_internal"), default=False),
             reset_title_owner=reset_local_title_owner, drain_gate=_api_drain.drain_gate)
 
     @_require_auth

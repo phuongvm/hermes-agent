@@ -252,7 +252,7 @@ import {
   upsertOptimisticSession,
   upsertUnlistedSessionOwner
 } from './utils'
-import { applyWarmEntryMessages, resolveWarmPaintMessages } from './warm-resume'
+import { applyWarmEntryMessages, bindableAtEntry, resolveWarmPaintMessages, showTargetAtEntry } from './warm-resume'
 
 // How long we keep creatingSessionRef after create/fork navigate before giving up
 // if the router never lands on the pending stored id (stuck navigate / lost race).
@@ -1214,13 +1214,11 @@ export function useSessionActions({
       const warmPaintMessages = resolveWarmPaintMessages(warmAtEntry, foregroundIsTarget, listedStored, entryRestScope, storedSessionId)
 
       if (!foregroundIsTarget) {
-        applyWarmEntryMessages(warmPaintMessages, keepsPaintedTranscript, setMessages)
-        setActiveSessionId(null)
-        activeSessionIdRef.current = null
-        // History load is not turn-busy. Drop the previous session's leftover
-        // lock so focusing this session cannot inherit another chat's run.
-        busyRef.current = false
-        setBusy(false)
+        showTargetAtEntry(
+          bindableAtEntry(warmAtEntry, warmPaintMessages, ownerRoute, listedStored, ambientConnectionId),
+          () => applyWarmEntryMessages(warmPaintMessages, keepsPaintedTranscript, setMessages),
+          { activeSessionIdRef, busyRef, syncSessionStateToView }
+        )
       }
 
       // Swap the single live gateway to this session's profile before any
@@ -1654,7 +1652,7 @@ export function useSessionActions({
                   reconciledCurrentLiveTurn = currentLiveTurn !== null
                   activatedMessages =
                     currentLiveTurn ??
-                    reconcileAuthoritativeChatMessages(persistedMessages, previousMessages, liveProjection)
+                    reconcileAuthoritativeChatMessages(persistedMessages, previousMessages, liveProjection, undefined, cachedViewState.messages)
                 }
               }
 

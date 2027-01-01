@@ -1,9 +1,13 @@
 """Turn-level failure evidence shared by cron execution and receipt recovery."""
 import logging
+import re
 from typing import Optional
 
 CRON_FAILURE_MARKER = "[CRON_FAILURE]"
 _MUTATING_APPROVAL_TOOLS = frozenset({"terminal", "write_file", "patch"})
+# A report that stopped right after opening bold, a heading or a code block ("🔍 **"): no letter or digit of
+# any script, then one Markdown opener with nothing behind it. "✅", "42", "#" and "***" are answers.
+_UNFINISHED_MARKUP = re.compile(r"[^\w*#`]*(?:\*\*|#{2,6}|```)")
 
 
 def _cron_failure_marker_error(text: str) -> Optional[str]:
@@ -13,6 +17,13 @@ def _cron_failure_marker_error(text: str) -> Optional[str]:
         return None
     evidence = "\n".join(lines[1:]).strip()
     return evidence or "Cron agent reported failure."
+
+
+def useless_turn_error(result: dict, final_response: str) -> Optional[str]:
+    """A turn that did no work (every tool call refused) or whose whole answer is an unfinished Markdown opener."""
+    if _UNFINISHED_MARKUP.fullmatch(final_response.strip()):
+        return f"The model stopped before writing its report. Its whole answer was: {final_response.strip()}"
+    return refused_turn_error(result, final_response)
 
 
 def refused_turn_error(result: dict, final_response: str) -> Optional[str]:

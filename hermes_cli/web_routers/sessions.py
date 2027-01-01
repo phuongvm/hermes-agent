@@ -28,7 +28,7 @@ from fastapi.responses import StreamingResponse
 from tui_gateway import git_probe
 
 from hermes_cli.isolated_scope import isolated_launch_profile
-from hermes_cli.session_listing import subagent_listing_scope
+from hermes_cli.session_listing import hide_internal_sources, subagent_listing_scope
 from hermes_cli.swr_cache import SingleflightSWRCache
 from hermes_cli.web_deps import late
 from hermes_cli.web_routers._session_list_cache import _sidebar_state_db_fingerprint
@@ -460,12 +460,16 @@ def get_sessions(
     limit: int = Query(20, ge=0, le=100), offset: int = Query(0, ge=0), min_messages: int = 0,
     archived: str = "exclude", order: str = "created", source: str | None = None, sources: str | None = None,
     exclude_sources: str | None = None, cwd_prefix: str | None = None, full: bool = False,
-    profile: Optional[str] = None):
+    profile: Optional[str] = None, include_internal: bool = False):
     """List sessions.
 
     ``order=recent`` sorts by latest activity across the compression chain, so
     a long-running chat stays on page one after it auto-compresses onto a fresh
     id.  Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``.
+
+    One-shot (never pinned, titled or continued), kanban and tool runs are left out unless
+    ``source``/``sources`` names one or ``include_internal=1`` asks for every source.
+    ``archived=only`` keeps them: that list is where a run is restored or deleted.
     """
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(
@@ -484,18 +488,23 @@ def get_sessions(
         include_subagents, exclude_list = subagent_listing_scope(
             home, source=source or None, sources=source_list or None,
             exclude_sources=raw_exclude or None)
+        # Apply internal exclusions after the subagent policy has seen the original filters.
+        hide_runs = not (source or source_list or include_internal or archived == "only")
+        if hide_runs:
+            exclude_list = hide_internal_sources(exclude_list, chosen=bool(raw_exclude))
         scope = dict(
             source=source or None, sources=source_list or None,
             exclude_sources=exclude_list or None, cwd_prefix=(cwd_prefix or None),
             min_message_count=min_message_count, include_archived=archived == "include",
-            archived_only=archived == "only", include_subagents=include_subagents)
+            archived_only=archived == "only", include_subagents=include_subagents,
+            exclude_oneshot_runs=hide_runs)
         row_profile = profile_name or _cron_default_profile()
         storage_state = storage_health(profile_scope(home=home)).storage_state().value
         subagent_scope = (include_subagents, tuple(exclude_list or ()))
         query_params = (
             resolved_limit, resolved_offset, min_message_count, archived, order,
             source or None, tuple(source_list), tuple(raw_exclude),
-            cwd_prefix or None, bool(full), row_profile,
+            cwd_prefix or None, bool(full), row_profile, hide_runs,
         )
         cache_key = (
             str(db_path),
@@ -1058,8 +1067,10 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     Desktop collapses other display-only rows; typed notices stay for the timeline.
     """
     from agent.compaction.ui.display import project_compaction_message_for_display
+    from cron.bot_chat_provenance import declare_delivered_reports
     from session_rules.bot_chat_cron import cron_notice_view
-    from session_rules.typed_ask import typed_ask_view
+    from session_rules.reply_media import auto_media_lines
+    from session_rules.typed_ask import job_prompt_view, typed_ask_view
     from session_rules.turns import (
         describe_skill_invocation, is_compaction_summary_message, is_compression_continuation_marker,
         steer_display_text, withheld_prompt_text,
@@ -1083,11 +1094,11 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     from session_rules.voice_transcripts import without_voice_transcript
 
     projected_messages = []
-    for message in messages:
+    for message in declare_delivered_reports(messages, home):
         message = _with_tool_call_labels(without_voice_transcript(message))  # model-only speech stays off display
         # Unwrap compaction before cutting the image turn's injected context, while the
         # original parts are still available.
-        sent = (typed_ask_view(project_compaction_message_for_display(message))
+        sent = (job_prompt_view(message) or typed_ask_view(project_compaction_message_for_display(message))
                 if message.get("role") == "user" else None)
         if coerce is not None:
             message = coerce(message)
@@ -1123,6 +1134,8 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
         # A pre_llm_call veto stores a placeholder; the transcript shows what the user typed.
         if message.get("role") == "user" and (typed := withheld_prompt_text(message)) is not None:
             message = {**message, "display_content": typed}
+        if (media := auto_media_lines(message)) and isinstance(message.get("content"), str):
+            message = {**message, "display_content": message["content"] + media}
         if not is_compaction_summary_message(message):
             projected_messages.append(message)
             continue

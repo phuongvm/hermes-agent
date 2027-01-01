@@ -781,7 +781,7 @@ def _run_after_agent_ready(
             error_surface=session.get("agent_error_surface") or {"layer": "runtime", "code": "agent_init_failed", "retryable": True})
         settled = _settle_unstarted_turn(sid, session, claim, error=message)  # ty: ignore[unresolved-reference]  # server globals
         _emit("session.info", sid, _session_info(session.get("agent"), session))
-        if settled and claim is not None and claim.reason is not None:  # a Stop while this failure settled
+        if settled:  # a message sent while this failure settled was queued behind it, and no other turn follows
             _drain_after_stop(rid, sid, session)
         return
     if abandoned:
@@ -1004,6 +1004,10 @@ def _(rid, params: dict) -> dict:
         # A rewind replays what the transcript shows: re-expand a skill invocation or
         # `/work fix it` sends nine literal chars.
         text = _expand_skill_invocation_for_replay(text, str(session.get("session_key") or ""))
+        from session_rules.typed_ask import job_prompt_replay  # bodies run on server.py's globals
+        row_id = params.get("truncate_before_row_id")
+        text = job_prompt_replay(text, next((m for m in list(session.get("history") or ())
+                                             if row_id is not None and _message_row_id(m) == row_id), None))
     isolation_cfg = _load_dashboard_process_isolation_config()
     turn_isolation = _session_uses_compute_host(session, isolation_cfg)
     if _turn_isolation_enabled(isolation_cfg) and not turn_isolation:

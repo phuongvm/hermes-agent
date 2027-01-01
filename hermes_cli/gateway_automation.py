@@ -185,13 +185,14 @@ class GatewayGoalManager(_Remote):
 
     def evaluate_after_turn(self, last_response, *, user_initiated=True, background_processes=None,
                             active_delegations=0, turn_had_tool_calls=None, count_reply_misses=True,
-                            user_message="", verify_at=0.0):
+                            user_message="", verify_at=0.0, failure=""):
         """The gateway checks its own live delegations before asking the goal judge."""
         rpc_kwargs: dict[str, object] = {
             "count_reply_misses": count_reply_misses,
             "user_initiated": user_initiated,
             "user_message": user_message,
             "verify_at": verify_at,
+            "failure": failure,
             "submitted_at": getattr(user_message, "submitted_at", None),
         }
         if isinstance(turn_had_tool_calls, bool):
@@ -220,9 +221,18 @@ class GatewayLoopManager(_Remote):
     is_due = _Local.is_due
     del _Local
 
-    def set(self, prompt, *, interval_seconds=None, times=0, until="", route=None, forever=False, later=False):
+    def keep_files(self, files):
+        """The local files uploaded to the gateway, which keeps its own copies when ``set`` names them."""
+        from hermes_cli.gateway_agent import stage_file
+        try:
+            return [stage_file(self._connection, self.session_id, path) for path, _mime in files]
+        except GatewayClientError as exc:
+            raise ValueError(str(exc)) from exc
+
+    def set(self, prompt, *, interval_seconds=None, times=0, until="", route=None, forever=False, later=False,
+            files=None):
         return self._rpc("set", prompt, interval_seconds=interval_seconds, times=times, until=until,
-                         forever=forever, later=later)
+                         forever=forever, later=later, **({"attachments": files} if files else {}))
 
     def pause(self, reason="user-paused"):
         return self._rpc("pause", reason=reason)

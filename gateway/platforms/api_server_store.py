@@ -426,7 +426,7 @@ async def _list_title_filtered_sessions(
 
 
 async def list_sessions_response(
-    adapter, request: web.Request, *, coerce_bool, session_row, reset_title_owner, drain_gate,
+    adapter, request: web.Request, *, coerce_bool, session_row, reset_title_owner, drain_gate, include_internal: bool,
 ) -> web.Response:
     """Handle ``GET /api/sessions`` with async singleflight + 2.0s revision-fenced TTL cache and ETag 304."""
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
@@ -451,12 +451,15 @@ async def list_sessions_response(
         return _conditional_api_list_response(request, body, etag)
 
     db_key, state_db_revision_fp = await asyncio.to_thread(_resolve_api_store_fp, store)
-    cache_key = (db_key, state_db_revision_fp, limit, offset, source, include_children)
+    hide_runs = not (source or include_internal)
+    cache_key = (db_key, state_db_revision_fp, limit, offset, source, include_children, hide_runs)
 
     async def _compute_unfiltered() -> tuple[bytes, str]:
         entries = await store.aio.sessions.list_sessions(
             SessionQuery(
                 sources=(source,) if source else None,
+                exclude_sources=("kanban", "tool") if hide_runs else (),
+                exclude_oneshot_runs=hide_runs,
                 include_children=include_children,
                 order=SessionOrder.LAST_ACTIVE,
                 include_pinned=True,
