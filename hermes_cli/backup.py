@@ -40,7 +40,7 @@ from hermes_cli.home_data_layout import (
 from hermes_cli.sizefmt import format_bytes as _format_size
 
 from hermes_cli.backup_restore import (
-    SAVED_TOOL_RESULTS, ExternalPlan, ResultRestore, external_restore_roots, result_home,
+    MEMORY_LOCK_NAMES, SAVED_TOOL_RESULTS, ExternalPlan, ResultRestore, external_restore_roots, result_home,
     _count_cron_jobs,
     _count_kanban_rows,
     _count_session_rows,
@@ -150,7 +150,7 @@ _EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".refresh.lock", *_SQLITE_SIDECAR_SUFFIXES
 
 # File names to skip (runtime state that's meaningless on another machine)
 _EXCLUDED_NAMES = {
-    ".backup.lock", "gateway.pid", "cron.pid",
+    ".backup.lock", "gateway.pid", "cron.pid", *MEMORY_LOCK_NAMES,
     "interrupted_turns.json", "interrupted_turns.json.lock",
 }
 
@@ -179,7 +179,7 @@ def _is_excluded_filename(name: str) -> bool:
 # disconnected from the Nous portal); PID/lock/registry files reference source PIDs. Mirrors
 # ``container_boot._STALE_RUNTIME_FILES``; import filters too because older backups predate the
 # backup-side exclusions.
-_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json"}
+_IMPORT_SKIP_NAMES = {"gateway_state.json", "gateway.pid", "cron.pid", "gateway.lock", "processes.json", *MEMORY_LOCK_NAMES}
 
 try:  # zipfile already imports lzma (free); it is absent only from Pythons built without liblzma
     import lzma

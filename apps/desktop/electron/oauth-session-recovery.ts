@@ -53,6 +53,7 @@
 
 import { readJsonErrorBody, readStatusCode } from './api-transport'
 import { isSessionTokenCookieName } from './connection-config'
+import { SilentLoginSuppressedError } from './oauth-login-flights'
 import { retryCookie401WithLogin } from './oauth-rest-request'
 import type { RemoteReauthLatch } from './remote-reauth-latch'
 import { originKeyFor, type RemoteSessionCookieStore } from './remote-session-cookies'
@@ -253,7 +254,7 @@ export function requestWithSessionCookieRecovery<T>(
 
           if (reauthLatch?.isLatched(failedPartition, origin)) {
             shortCircuitedLatched = reauthLatch.getLatchedError(failedPartition, origin)
-          } else {
+          } else if (!(reloginError instanceof SilentLoginSuppressedError)) {
             deps.log(
               `Remote session re-login after 401 failed for ${new URL(url).host}: ${(reloginError as Error)?.message || reloginError}`
             )

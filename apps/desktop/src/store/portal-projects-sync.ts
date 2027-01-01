@@ -1,4 +1,9 @@
-import { isDefinitiveSessionMutationRejection, LOCAL_CONNECTION_ID, randomUuid } from '@hermes/shared'
+import {
+  isDefinitiveSessionMutationRejection,
+  isGatewayReauthRequired,
+  LOCAL_CONNECTION_ID,
+  randomUuid
+} from '@hermes/shared'
 import { atom } from 'nanostores'
 
 import {
@@ -1379,7 +1384,7 @@ export function renamePortalProjectSynced(
       }
     })
     .catch(err => {
-      notifyError(err, 'Could not rename project')
+      notifyError(err, 'Could not rename project', { durationMs: 0 })
       void syncPortalAgentProjects(owner)
     })
 
@@ -1461,7 +1466,7 @@ export function setPortalProjectAgentsSynced(
       refreshSharedProjectAgents(owner, sharingAgents)
     })
     .catch(err => {
-      notifyError(err, 'Could not update project sharing')
+      notifyError(err, 'Could not update project sharing', { durationMs: 0 })
       void syncPortalAgentProjects(owner)
     })
 }
@@ -1526,7 +1531,7 @@ export function addPortalProjectFolderSynced(
       }
     })
     .catch(err => {
-      notifyError(err, 'Could not attach folder')
+      notifyError(err, 'Could not attach folder', { durationMs: 0 })
       void syncPortalAgentProjects(owner)
     })
 }
@@ -1869,6 +1874,10 @@ function applyDetachedLookupResult(params: {
 
     return
   } else if (result.status === 'rejected' && !isDetachedGoneLookup(result.reason)) {
+    if (isGatewayReauthRequired(result.reason)) {
+      return
+    }
+
     const failures = (detachedTransientFailures.get(failureKey)?.failures ?? 0) + 1
 
     if (failures <= DETACHED_RETRY_DELAYS_MS.length) {

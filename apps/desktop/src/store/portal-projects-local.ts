@@ -1,6 +1,9 @@
+import { isGatewayReauthRequired } from '@hermes/shared'
+
 import { getSession } from '@/api/sessions'
 import type { SessionInfo } from '@/hermes'
 import type { AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
+import { onMachineSignedIn } from '@/store/machine-sign-in'
 import {
   isConnectionTerminalSignedOut,
   isSignedOutAuthError,
@@ -67,6 +70,18 @@ function armSignedOutResume(): void {
     }
   })
 }
+
+/** Projects whose machine refused this app's sign-in: read again only once it takes one. */
+const signedOut = new Map<string, { owner: AgentSidebarOwner; projectId: string }>()
+
+onMachineSignedIn(connectionId => {
+  for (const [key, { owner, projectId }] of signedOut) {
+    if (owner.connectionId === connectionId) {
+      signedOut.delete(key)
+      void fetchLocalPortalProjectSessions(owner, projectId)
+    }
+  }
+})
 
 /** The fetched rows a project view merges: the backend list for a backend project, the by-id reads
  *  for a local-only one. A read chat no longer filed to the project (detached, moved) is left out:
@@ -206,10 +221,15 @@ export function fetchLocalPortalProjectSessions(owner: AgentSidebarOwner, projec
   }
 
   const key = portalProjectCacheKey(owner, projectId)
+
   if (isConnectionTerminalSignedOut(owner.connectionId)) {
     signedOutTargets.set(key, { owner, projectId })
     armSignedOutResume()
 
+    return Promise.resolve()
+  }
+
+  if (signedOut.has(key)) {
     return Promise.resolve()
   }
 
@@ -281,6 +301,12 @@ export function fetchLocalPortalProjectSessions(owner: AgentSidebarOwner, projec
 
           return
         } else if (result.status === 'rejected' && !isGoneLookup(result.reason)) {
+          if (owner.connectionId && isGatewayReauthRequired(result.reason)) {
+            signedOut.set(key, { owner, projectId })
+
+            return
+          }
+
           const failures = (transientFailures.get(failureKey)?.failures ?? 0) + 1
 
           if (failures <= RETRY_DELAYS_MS.length) {
@@ -352,4 +378,5 @@ export function resetLocalPortalProjectHydration(): void {
   signedOutTargets.clear()
   unregSignedOutResume?.()
   unregSignedOutResume = null
+  signedOut.clear()
 }

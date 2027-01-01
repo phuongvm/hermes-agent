@@ -1,7 +1,7 @@
 import { gatewayFailureKind } from '@hermes/shared'
 import { atom } from 'nanostores'
 
-import { gatewayRefusalDetail } from '@/lib/gateway-rpc'
+import { type ChatControlRefusal, chatControlRefusal, gatewayRefusalDetail } from '@/lib/gateway-rpc'
 
 import { $gateway } from './gateway'
 import { refreshSessionGoal } from './goals'
@@ -122,6 +122,8 @@ export interface SessionControlEntry {
   error: string | null
   loading: boolean
   pendingAction: SessionControlAction | null
+  /** Set beside `error` when the gateway refused to control this chat, so the card can say why. */
+  refusal?: ChatControlRefusal | null
   snapshot: SessionControlSnapshot | null
 }
 
@@ -710,6 +712,7 @@ function publishFailure(sessionId: string, token: number, error: unknown, clearP
   publishEntry(sessionId, {
     ...current,
     error: boundedError(error),
+    refusal: chatControlRefusal(error),
     loading: false,
     pendingAction: clearPendingAction ? null : current.pendingAction
   })

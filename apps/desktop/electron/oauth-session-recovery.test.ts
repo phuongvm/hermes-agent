@@ -2,7 +2,7 @@ import { expect, test } from 'vitest'
 
 import { httpStatusError } from './api-transport'
 import { cookiesHaveSession } from './connection-config'
-import { loginFlightKey, OauthLoginFlights } from './oauth-login-flights'
+import { loginFlightKey, OauthLoginFlights, SilentLoginSuppressedError } from './oauth-login-flights'
 import { type OauthLoginWindowLike, startOauthLoginWindow } from './oauth-login-window'
 import { requestWithSessionCookieRecovery, unreadSessionCookieNames } from './oauth-session-recovery'
 import { RemoteReauthLatch } from './remote-reauth-latch'
@@ -495,4 +495,32 @@ test('concurrent in-flight 401 burst logs silent re-login failure once and tags 
   expect(burstApp.logs.filter(line => line.includes('Remote session re-login after 401 failed'))).toHaveLength(1)
   const latchedJoiners = outcomes.filter(err => Boolean((err as { reauthLatched?: boolean })?.reauthLatched))
   expect(latchedJoiners).toHaveLength(9)
+})
+
+test('suppressed silent re-login keeps rejecting 401 without flooding the log (#178429)', async () => {
+  const logs: string[] = []
+  const jar = fakeJar([])
+  const mirror = new RemoteSessionCookieStore()
+
+  await expect(
+    requestWithSessionCookieRecovery(
+      TICKET_URL,
+      {},
+      {
+        attempt: async () => {
+          throw refusal('no_cookie')
+        },
+        hostShared: () => false,
+        log: message => logs.push(message),
+        login: async () => {
+          throw new SilentLoginSuppressedError(Number.POSITIVE_INFINITY)
+        },
+        loginRunning: () => false,
+        mirror,
+        owner: () => ({ jar, partition: PARTITION })
+      }
+    )
+  ).rejects.toMatchObject({ statusCode: 401 })
+
+  expect(logs).toEqual([])
 })

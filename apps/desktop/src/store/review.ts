@@ -777,11 +777,10 @@ function refreshShipInfoIfStale(): void {
   }
 }
 
-function revealPaneSurface(wasOpen: boolean): void {
+function revealPaneSurface(): void {
   if (isNarrowViewport()) {
-    if (!wasOpen) {
-      togglePaneReveal(REVIEW_PANE_ID)
-    }
+    // Open is where Review stands in the wide layout; here only the overlay puts it on screen.
+    togglePaneReveal(REVIEW_PANE_ID, 'open')
 
     return
   }
@@ -1220,7 +1219,7 @@ async function runTurnOpen(params: TurnOpenParams, openSeq: number): Promise<voi
   }
 
   $reviewLoading.set(true)
-  revealPaneSurface(wasOpen)
+  revealPaneSurface()
 
   const baseCwd = options?.baseCwd?.trim() || scopeCwd?.trim() || $currentCwd.get()?.trim() || null
   // Resolve relative tool paths once, so discovery, matching and fallback rows
@@ -1320,7 +1319,7 @@ export function revealReview(
     void refreshReview()
   }
 
-  revealPaneSurface(wasOpen)
+  revealPaneSurface()
 }
 
 /**
@@ -1353,7 +1352,7 @@ export async function openReviewForPath(
       void refreshShipInfo()
     }
 
-    revealPaneSurface(wasOpen)
+    revealPaneSurface()
 
     await resolveAndOpenRepoScope({
       cwd: trimmedScope,

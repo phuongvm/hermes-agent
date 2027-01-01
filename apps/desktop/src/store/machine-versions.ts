@@ -33,6 +33,8 @@ export type MachineVersion =
       /** Its update check ran: without it (offline update source, no self-update) the machine is
        *  neither "behind" nor "up to date", only on the version it names. */
       checked: boolean
+      /** Why it is not checked: a container is updated by replacing it. */
+      unchecked?: 'container'
       /** Hermes Cloud replaces this machine's image itself: no in-app update is offered. */
       cloud: boolean
       current: null | string
@@ -61,6 +63,9 @@ export function isCloudMachineRow(
 
 const cleanVersion = (value: null | string | undefined): null | string =>
   value && value !== 'unknown' ? shortVersion(value) : null
+
+/** What a backend in a container answers; the official Docker image says `managed-runtime`. */
+const CONTAINER_INSTALL_METHODS = ['docker', 'managed-runtime']
 
 /** One machine's version from its backend's update check (already mapped by `mapBackendCheck`). */
 export function machineVersionFrom(status: DesktopUpdateStatus, cloud: boolean): KnownMachineVersion {
@@ -156,7 +161,9 @@ export async function probeMachineVersion(
     try {
       const response = await checkHermesUpdate(force, { connectionId, profile: null }, contact)
 
-      return machineVersionFrom(mapBackendCheck(response), cloud)
+      const version = machineVersionFrom(mapBackendCheck(response), cloud)
+
+      return CONTAINER_INSTALL_METHODS.includes(response.install_method) ? { ...version, unchecked: 'container' } : version
     } catch (error) {
       if (isProbeTimeoutError(error)) {
         break
@@ -484,11 +491,10 @@ export function updateAllPlan(
 
 /** The machines a bulk update could not check, and so leaves as they are (never a Hermes Cloud
  *  one: Cloud updates it). An empty run with any of these is not "everything is up to date". */
-export function uncheckedMachines(plan: UpdateAllPlan): DesktopRegistryConnection[] {
-  return plan.rows.flatMap(({ connection, version }) =>
-    !isCloudMachineRow(connection) && (version?.state !== 'known' || (!version.checked && !version.cloud))
-      ? [connection]
-      : []
+export function uncheckedMachines(plan: UpdateAllPlan): UpdateAllPlan['rows'] {
+  return plan.rows.filter(
+    ({ connection, version }) =>
+      !isCloudMachineRow(connection) && (version?.state !== 'known' || (!version.checked && !version.cloud))
   )
 }
 

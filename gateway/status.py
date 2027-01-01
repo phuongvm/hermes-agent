@@ -29,7 +29,8 @@ from hermes_constants import _get_platform_default_hermes_home, get_hermes_home,
 from hermes_cli._subprocess_compat import pid_exists_stdlib, process_start_time_stdlib
 from gateway.status_lock_dir import unusable_lock_dir, unusable_lock_dir_recovered
 from gateway.status_platform_gc import merge_runtime_status_over_on_disk, prepare_runtime_platforms
-from gateway.status_pid_records import own_start_time
+from gateway.status_pid_records import own_start_time, writer_stamp
+from gateway.status_served import without_previous_roster
 from gateway.status_taskkill import taskkill_tree
 from utils import atomic_json_write
 
@@ -163,7 +164,8 @@ _runtime_status_state: Optional[dict[str, Any]] = None
 
 def _merge_over_on_disk(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     """Lay the snapshot over the file; a readable file's ``desired_state`` (operator intent, set out of process) wins."""
-    return merge_runtime_status_over_on_disk(_read_json_file(path), payload, pid_exists=pid_exists_stdlib)
+    existing = without_previous_roster(_read_json_file(path), payload.get("pid"), payload.get("start_time"))
+    return merge_runtime_status_over_on_disk(existing, payload, pid_exists=pid_exists_stdlib)
 
 
 _runtime_status_writer: Optional[_RuntimeStatusWriter] = None
@@ -1074,8 +1076,8 @@ def _prepare_runtime_status_update(
         # The module snapshot is only ever reassigned (never mutated in place) and
         # submit() copies again, so the previous snapshot can be handed out as-is.
         previous_payload = _runtime_status_state
-        payload = copy.deepcopy(previous_payload)
         pid, start_time = os.getpid(), own_start_time(_get_process_start_time)
+        payload = without_previous_roster(copy.deepcopy(previous_payload), pid, start_time)
         payload["platforms"] = prepare_runtime_platforms(
             payload.get("platforms"), gateway_state=gateway_state, current_pid=pid,
             clear_profile_platforms=clear_profile_platforms, drop_profile_platforms=drop_profile_platforms,
@@ -1112,7 +1114,7 @@ def _prepare_runtime_status_update(
                 elif field_val is not _UNSET:
                     platform_payload[field_key] = field_val
             platform_payload.update(
-                updated_at=_utc_now_iso(), writer_pid=pid, writer_start_time=start_time)
+                writer_stamp(pid, start_time), updated_at=_utc_now_iso())
             payload["platforms"][platform] = platform_payload
         _runtime_status_state = payload
         return path, payload, previous_payload
@@ -1267,6 +1269,7 @@ def multiplexer_liveness_for_profile(profile_dir: Path) -> Optional[tuple[int, d
     from gateway.host_topology import host_gateway_topology
     from hermes_cli.gateway import named_profile_served_by_running_multiplexer
     from hermes_cli.gateway_multiplex_served import live_default_gateway_pid
+    from hermes_cli.profiles import profile_is_standalone
     from hermes_constants import get_default_hermes_root
     # The roster is matched by NAME, and the multiplexer only serves ``<default root>/profiles/<name>``:
     # a profile directory copied to another root (sandbox, restore-from-backup) keeps the name but is
@@ -1280,8 +1283,7 @@ def multiplexer_liveness_for_profile(profile_dir: Path) -> Optional[tuple[int, d
     if topology is not None and topology.serves(name):
         pid: Optional[int] = topology.pid
         launch_home = topology.home or launch_home
-    elif name != "default" and named_profile_served_by_running_multiplexer(name):
-        # Config-derived fallback for a record that predates ``served_profiles``.
+    elif name != "default" and not profile_is_standalone(profile_dir) and named_profile_served_by_running_multiplexer(name):
         pid = live_default_gateway_pid()
     else:
         return None
