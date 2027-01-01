@@ -62,6 +62,7 @@ from agent.subagents.resumable import refused_start
 from agent.subagents.tuning import pin_child_service_tier
 from agent.subagents.toolsets import (
     DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets, _strip_blocked_tools, child_role,
+    profile_tool_limits,
 )
 from agent.subagents.results import (
     _apply_summary_budget, _build_child_preserving_parent_tools, _run_child_lifecycle, _summarize_tool_arguments,
@@ -261,6 +262,7 @@ def _build_child_agent(
     session_id: Optional[str] = None,
     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
     base_prompts: Optional[dict[tuple, str]] = None,  # one fan-out's base prompts by exact input (_base_system_prompt)
+    sender_id: Optional[str] = None,  # who asked, when the parent agent may be someone else's (/review)
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -269,7 +271,7 @@ def _build_child_agent(
     from run_agent import AIAgent
     from agent.delegation_context import delegated_child_context
     from agent.subagents.resumable import endpoint_identity
-    from agent.subagents.routes import delegated_profile_scope
+    from agent.subagents.routes import delegated_profile_scope, leaves_profile  # health: allow PLC0415 -- lazy before this PR too: routes loads the delegation registry
     # Role is depth-derived: a child may delegate iff the kill switch is on and
     # depth budget remains below max_spawn_depth. The `role` arg is ignored.
     child_depth = getattr(parent_agent, "_delegate_depth", 0) + 1
@@ -280,6 +282,14 @@ def _build_child_agent(
     # route_cap_error judges a cap with the same rule (agent/subagents/toolsets.py::child_role).
     effective_role = child_role(toolsets or route_toolsets, orchestrator_enabled=_get_orchestrator_enabled(),
                                 child_depth=child_depth, max_spawn=max_spawn)
+    # A profile route: the child gets only what both the parent and that profile have. Read at every build, so a
+    # continued child follows the profile's current config.
+    limits = None
+    if profile_home is not None:
+        with delegated_profile_scope(profile_home):
+            limits = profile_tool_limits()
+        if not limits.may_delegate:
+            effective_role = "leaf"
 
     # One subagent_id shared by the progress callback, spawn_requested event and
     # the live registry; parent_id is set when THIS parent is itself a subagent.
@@ -293,7 +303,7 @@ def _build_child_agent(
     # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
     # already refused per task in resolve_task_routes (route_cap_error).
     child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
-        parent_agent, toolsets or route_toolsets, effective_role)
+        parent_agent, toolsets or route_toolsets, effective_role, limits)
     child_prompt = _base_system_prompt(
         base_prompts, workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
         max_spawn_depth=max_spawn, child_depth=child_depth,
@@ -396,6 +406,13 @@ def _build_child_agent(
     # Plugins see one conversation per delegation tree.
     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
     child._inherited_conversation_id = conversation_id(parent_agent)
+    # Hooks name the messaging user who asked for this child, pinned here. The parent agent knows that only when
+    # its own turn spawns; a caller reusing a parent outside a turn (/review) passes ``sender_id``. Attribution
+    # only: ``_user_id`` stays unset, so routing, session rows and memory scope are unchanged.
+    from agent.turn_context import hook_sender_id  # health: allow PLC0415 -- the turn loop reaches this module through its tools
+    sender = hook_sender_id(parent_agent) if sender_id is None else sender_id
+    # Another profile's plugins never see this profile's user, nor do that child's own children.
+    child._inherited_sender_id = "" if leaves_profile(profile_home) else sender
     child._delegate_context = context  # rides the first user turn, not the system prompt
     child._inherited_cache_scope = sibling_cache_scope(parent_agent)
     child._subagent_id, child._parent_subagent_id = subagent_id, parent_subagent_id
@@ -421,7 +438,7 @@ def _build_child_agent(
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
     child._delegate_resume = {  # for action='continue'
-        "goal": goal, "context": context, "toolsets": list(child_toolsets),
+        "goal": goal, "context": context, "toolsets": list(child_toolsets), "sender_id": sender,
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
     }
     if child_pool is not None:
@@ -438,7 +455,7 @@ def _build_child_agent(
             "subagent_start", parent_session_id=parent_sid,
             parent_turn_id=getattr(parent_agent, "_current_turn_id", "") or "", parent_subagent_id=parent_subagent_id,
             child_session_id=getattr(child, "session_id", None), child_subagent_id=subagent_id,
-            child_role=effective_role, child_goal=goal,
+            child_role=effective_role, child_goal=goal, sender_id=sender,
         )
     return child
 
@@ -461,9 +478,10 @@ def _run_single_child(
       status      ∈ {completed, interrupted, failed} — a structured failure
                     (failed=True / non-empty error) or an invalid terminal state
                     is "failed" even when a summary exists.
-      exit_reason ∈ {completed, max_iterations, interrupted, error} —
-                    "max_iterations" only for genuine budget exhaustion
-                    (completed=False with no failure fields), never for errors.
+      exit_reason ∈ {completed, max_iterations, incomplete, interrupted, error} —
+                    "max_iterations" only for genuine budget exhaustion, never
+                    for errors; "incomplete" for any other unfinished turn
+                    (e.g. a restart limit), with its ``failure_reason``.
       truncated   == (exit_reason == "max_iterations").
 
     * ``"completed"``       — normal finish. See #97655.
@@ -584,7 +602,7 @@ def _build_children(
     task_list: list[dict[str, Any]], task_schemas: list[Optional[dict[str, Any]]], routes: list[Any], *,
     top_role: str, max_iterations: int, parent_agent,
     live_deleg_id: Optional[str], live_writers: list, task_images: Optional[list[Optional[list[str]]]] = None,
-    rebuild: Optional[list[dict[str, Any]]] = None,
+    rebuild: Optional[list[dict[str, Any]]] = None, sender_id: Optional[str] = None,
 ) -> tuple[list[tuple], Optional[str]]:
     """Build every child on the main thread (construction is not thread-safe), each on its task's route;
     ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure. ``rebuild`` (action='continue')
@@ -606,7 +624,7 @@ def _build_children(
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
-                base_prompts=base_prompts,
+                base_prompts=base_prompts, sender_id=sender_id,
                 **_route_overrides(route),
                 # A spawn inherits the parent's toolsets (narrowed by a route cap); a continued child keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
@@ -726,15 +744,18 @@ def delegate_task(
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
     credentials_cfg: Optional[dict[str, Any]] = None, request_id: Optional[str] = None,
     timeout_s: Optional[float] = None, slice_id: Optional[str] = None, manifest_dir: Optional[str] = None,
-    model: Any = None, provider: Any = None, **kwargs,
+    model: Any = None, provider: Any = None, sender_id: Optional[str] = None, **kwargs,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
     (per-task beats top-level; capability is depth-derived). ``timeout_s`` bounds each slice up to MAX_SLICE_TIMEOUT_S.
     Returns JSON with one results entry per task, or a dispatch handle when running in the background.
-    A repeated ``request_id`` returns the original receipt instead of spawning again.
-    ``model``/``provider`` never choose a route: a value the tasks would not run on refuses
-    the call (``routes.resolve_task_routes``), and a continue refuses any."""
+    ``request_id`` is the caller's id for this call (the model's
+    tool_call_id): a resend of the same request returns the original receipt instead of spawning again
+    (``dispatch_receipts``). ``model``/``provider`` never choose a route: a value the tasks would not run on refuses
+    the call (``routes.resolve_task_routes``), and a continue refuses any. ``sender_id``: the messaging user who
+    asked, for hooks only, from a caller whose ``parent_agent`` may be another speaker's (``/review``); None takes
+    the parent's."""
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
     from tools.context import host_feature_refusal
@@ -777,11 +798,11 @@ def delegate_task(
     payload.update(requested)  # only when sent: receipts written without them keep their digest
     return admit(parent_agent, request_id, payload, lambda admission: _spawn(
         goal, context, tasks, max_iterations, role, background, output_schema, images, parent_agent,
-        credentials_cfg, admission, requested, timeout_s=timeout_s, slice_id=slice_id, manifest_dir=manifest_dir))
+        credentials_cfg, admission, requested, sender_id, timeout_s=timeout_s, slice_id=slice_id, manifest_dir=manifest_dir))
 
 
 def _spawn(goal, context, tasks, max_iterations, role, background, output_schema, images, parent_agent,
-           credentials_cfg, admission, requested, *, timeout_s=None, slice_id=None, manifest_dir=None) -> str:
+           credentials_cfg, admission, requested, sender_id=None, *, timeout_s=None, slice_id=None, manifest_dir=None) -> str:
     """The spawn path of :func:`delegate_task`, run at most once per caller request (``admission`` is its held
     claim, or None without a request id)."""
     top_role = _normalize_role(role)
@@ -871,7 +892,7 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
 
     children, err = _build_children(
         task_list, task_schemas, routes, top_role=top_role, max_iterations=default_max_iter, parent_agent=parent_agent,
-        live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
+        live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images, sender_id=sender_id,
     )
     if err:
         return tool_error(err)

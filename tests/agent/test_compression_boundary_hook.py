@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from agent.context_engine import ContextEngine
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
@@ -39,8 +40,9 @@ class TestCompressionBoundaryHook:
             seed_session(db, "delegating-parent", "cli")
             agent = self._make_agent(db)
 
-            # Stub the context compressor: we only need to observe the hook.
-            compressor = MagicMock()
+            # Stub the context compressor: we only need to observe the hook. The boundary hook is only offered
+            # to ContextEngine instances (every engine Hermes binds is one).
+            compressor = MagicMock(spec=ContextEngine)
             compressor.compress.return_value = [
                 {"role": "user", "content": "[CONTEXT COMPACTION] summary"},
                 {"role": "user", "content": "tail question"},
@@ -103,7 +105,7 @@ class TestCompressionBoundaryHook:
         events = []
         with closing(storage_handle(tmp_path)) as db:
             agent = self._make_agent(db)
-            compressor = MagicMock()
+            compressor = MagicMock(spec=ContextEngine)
             compressor.compress.return_value = [
                 {"role": "user", "content": "summary"}
             ]

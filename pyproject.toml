@@ -167,7 +167,10 @@ dependencies = [
   # FastAPI's UploadFile/Form depend on python-multipart; it is NOT pulled in
   # by fastapi itself, so the dashboard's multipart upload endpoint would 500
   # without an explicit dependency here (and in the `web` extra below).
-  "python-multipart>=0.0.9,<1; python_version >= '3.14'",
+  # 0.0.31 is the first release clear of every published advisory (GHSA-5rvq-cxj2-64vf,
+  # GHSA-v9pg-7xvm-68hf and earlier). uv.lock and the `web` extra hold a newer version; this bound
+  # keeps the core requirement from accepting an older one by itself.
+  "python-multipart>=0.0.31,<1; python_version >= '3.14'",
   # AnyIO >=4.14.2 fixes GHSA-82r6-8w77-94w6 (TLSStream IDNA spoofing) and GHSA-5p39-cfhj-2xmp.
   "anyio>=4.14.2,<5",
   "ptyprocess>=0.7.0,<1; sys_platform != 'win32' and python_version >= '3.14'",
@@ -418,7 +421,7 @@ documents = [
   "openpyxl==3.1.5",
   "python-pptx==1.0.2",
   "reportlab==5.1.3",
-  "pypdf==6.21.4",
+  "pypdf==7.2.0",
 ]
 # PDF text extraction and rasterization for skills/productivity/pdf. Only in
 # the skills' side environment (`hermes pm environment documents --extra

@@ -51,11 +51,13 @@ def test_op_unload_preserves_proxy_owned_cloned_objects_until_op_release() -> No
     rt = _make_runtime()
     try:
         plugin_key = "register_context_engine:dummy"
+        rt.loads[plugin_key] = 1
+        owner = (plugin_key, 1)
         root_engine = _DummyEngine("root")
-        root_desc = rt._describe_object(plugin_key, root_engine)
+        root_desc = rt._describe_object(owner, root_engine)
         root_ref = int(root_desc["__object__"])
 
-        tool_desc = rt.ref_for(plugin_key, lambda: "ok", allow_objects=False)
+        tool_desc = rt.ref_for(owner, lambda: "ok", allow_objects=False)
         assert tool_desc is not None
         tool_ref = int(tool_desc["__callable__"])
 
@@ -65,8 +67,9 @@ def test_op_unload_preserves_proxy_owned_cloned_objects_until_op_release() -> No
         assert clone_ref != root_ref
 
         # Hot-reload unloads the plugin while the per-agent clone is still held by a running cron turn.
+        rt.op_release({"refs": [(root_ref, False)]})
         unload_res = rt.op_unload({"plugin_key": plugin_key})
-        assert unload_res == {"errors": []}
+        assert unload_res == {"errors": [], "held": True}
 
         # Plugin-level singleton and tool callable MUST be released by op_unload.
         with pytest.raises(LookupError, match="was released"):
@@ -86,7 +89,7 @@ def test_op_unload_preserves_proxy_owned_cloned_objects_until_op_release() -> No
         sub_ref = int(sub_wire["__object__"])
 
         # Once weakref.finalize fires op_release, both clones are freed cleanly.
-        rt.op_release({"refs": [clone_ref, sub_ref]})
+        assert rt.op_release({"refs": [(clone_ref, True), (sub_ref, True)]}) == [owner]
         with pytest.raises(LookupError, match="was released"):
             rt.op_obj_invoke(
                 {"ref": clone_ref, "method": "update_from_response", "args": [{"prompt_tokens": 1}], "kwargs": {}}

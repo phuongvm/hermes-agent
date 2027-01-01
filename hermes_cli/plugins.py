@@ -550,6 +550,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                     # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
                     # auth plugin's provider does not stay live process-wide until restart. See #91701.
                     self._evict_stale_persistent_registrations()
+                    self._drop_stopped_hosted_objects()
                     # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
                     # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
                     # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
@@ -659,6 +660,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 self._warn_python_dependencies(manifest)
                 self._validate_plugin_config_schema(manifest)
                 self._load_plugin(manifest)
+            self._drop_stopped_hosted_objects()
             has_secret_source = any(
                 r.kind == "secret_source" and r.active
                 for k in target_keys for r in self._ownership_ledger.get(k, ())

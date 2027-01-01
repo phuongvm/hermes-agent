@@ -32,7 +32,7 @@ from hermes_cli.config_backend import (
     config_cache_version_or_none, read_config_doc, read_current_config_doc, user_config_ignored,
     versioned_cache_entry,
 )
-from hermes_cli.config_env_refs import env_snapshot_current, one_override_scope_per_read
+from hermes_cli.config_env_refs import env_snapshot_current, expand_config_refs, one_override_scope_per_read
 from hermes_cli.config_read_errors import FailedConfigRead, _warn_config_parse_failure, section_mapping
 
 # path -> raw user mapping from the last successful parse in this process; served (through the
@@ -109,7 +109,7 @@ def _unlocked_effective_hit(config_path: Path, path_key: str, fail_closed: bool,
 def _effective(raw: dict[str, Any], *, strict_managed: bool = False) -> dict[str, Any]:
     if "agent" in raw:  # a non-mapping `agent:` reads as {}, as in load_config (#144067)
         raw = {**raw, "agent": section_mapping(raw, "agent")}
-    expanded = _config._expand_env_vars(raw)
+    expanded = expand_config_refs(raw)
     user = expanded if isinstance(expanded, dict) else {}
     merged = (managed_scope.apply_managed_overlay(user, strict=True) if strict_managed
               else managed_scope.apply_managed_overlay(user))

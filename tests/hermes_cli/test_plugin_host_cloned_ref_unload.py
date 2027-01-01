@@ -15,6 +15,7 @@ import pytest
 
 from hermes_cli import plugins as plugins_mod
 from hermes_cli.plugins import PluginManager, _reset_plugin_managers_for_tests
+from tests.waiting import wait_until
 
 
 def _configure_isolated_home(
@@ -148,8 +149,9 @@ def test_host_runtime_gc_owned_cloned_provider_survives_op_unload_with_owner_int
     runtime = _make_in_memory_host_runtime()
     try:
         runtime.loads["nerve_ce"] = 1
-        tool_desc = runtime.ref_for("nerve_ce", lambda: "ok", allow_objects=False)
-        shared_desc = runtime.ref_for("nerve_ce", LocalTurnEngine(), allow_objects=True)
+        owner = ("nerve_ce", 1)
+        tool_desc = runtime.ref_for(owner, lambda: "ok", allow_objects=False)
+        shared_desc = runtime.ref_for(owner, LocalTurnEngine(), allow_objects=True)
         assert tool_desc is not None and shared_desc is not None
         tool_ref = int(tool_desc["__callable__"])
         shared_ref = int(shared_desc["__object__"])
@@ -161,12 +163,12 @@ def test_host_runtime_gc_owned_cloned_provider_survives_op_unload_with_owner_int
         )
         clone_ref = int(clone_encoded["__object__"])
 
-        assert clone_ref in runtime._gc_owned_refs
-        assert tool_ref not in runtime._gc_owned_refs
-        assert shared_ref not in runtime._gc_owned_refs
+        assert clone_encoded["owner"] == owner
+        assert clone_ref != shared_ref
 
         # Unloading the owning plugin evicts registration refs, NOT the GC-owned clone.
-        runtime.op_unload({"plugin_key": "nerve_ce"})
+        runtime.op_release({"refs": [(shared_ref, False)]})
+        assert runtime.op_unload({"plugin_key": "nerve_ce"})["held"]
 
         with pytest.raises(LookupError, match=f"callable {tool_ref} was released"):
             runtime.op_invoke({"ref": tool_ref, "args": [], "kwargs": {}})
@@ -174,8 +176,7 @@ def test_host_runtime_gc_owned_cloned_provider_survives_op_unload_with_owner_int
             runtime.op_obj_invoke({"ref": shared_ref, "method": "should_compress", "args": [], "kwargs": {}})
 
         assert clone_ref in runtime.refs
-        assert runtime.owners.get(clone_ref) == "nerve_ce"
-        assert clone_ref in runtime._gc_owned_refs
+        assert runtime.owners.get(clone_ref) == owner
 
         runtime.handle(
             "obj_invoke",
@@ -214,7 +215,9 @@ def test_host_runtime_op_release_and_op_shutdown_reclaim_gc_owned_refs():
 
     runtime = _make_in_memory_host_runtime()
     try:
-        shared_desc = runtime.ref_for("nerve_ce", LocalTurnEngine(), allow_objects=True)
+        runtime.loads["nerve_ce"] = 1
+        owner = ("nerve_ce", 1)
+        shared_desc = runtime.ref_for(owner, LocalTurnEngine(), allow_objects=True)
         assert shared_desc is not None
         shared_ref = int(shared_desc["__object__"])
 
@@ -228,14 +231,14 @@ def test_host_runtime_op_release_and_op_shutdown_reclaim_gc_owned_refs():
                 "__object__"
             ]
         )
-        runtime.op_unload({"plugin_key": "nerve_ce"})
-        assert {clone_1, clone_2} <= runtime._gc_owned_refs
+        runtime.op_release({"refs": [(shared_ref, False)]})
+        assert runtime.op_unload({"plugin_key": "nerve_ce"})["held"]
+        assert runtime.owners[clone_1] == runtime.owners[clone_2] == owner
 
-        runtime.op_release({"refs": [clone_1]})
+        assert runtime.op_release({"refs": [(clone_1, True)]}) == []
         assert clone_1 not in runtime.refs
         assert clone_1 not in runtime.owners
-        assert clone_1 not in runtime._gc_owned_refs
-        assert clone_2 in runtime.refs and clone_2 in runtime._gc_owned_refs
+        assert runtime.op_obj_getattr({"ref": clone_2, "name": "name"}) == "local_ce"
 
         with pytest.raises(LookupError, match=f"object {clone_1} was released"):
             runtime.op_obj_getattr({"ref": clone_1, "name": "name"})
@@ -243,7 +246,6 @@ def test_host_runtime_op_release_and_op_shutdown_reclaim_gc_owned_refs():
         runtime.op_shutdown({})
         assert runtime.refs == {}
         assert runtime.owners == {}
-        assert runtime._gc_owned_refs == set()
     finally:
         _stop_in_memory_host_runtime(runtime)
 
@@ -299,13 +301,20 @@ def test_cloned_hosted_context_engine_survives_unrelated_go_live_and_full_op_unl
         assert clone.last_prompt_tokens == 333
         assert getattr(clone, "context_length") == 200000
 
-        # 3. Garbage-collecting the parent proxy queues `_release` and flushes `op_release` on the next RPC.
+        # The release worker can drain the queue before the next RPC. Check the host's verdict.
         host = manager._plugin_host()
         del clone
         gc.collect()
-        assert clone_ref in host._releases
-        assert manager._context_engine.name == "hosted_ce"  # flushes host._releases
-        assert clone_ref not in host._releases
+
+        def clone_released():
+            try:
+                host._call("obj_getattr", {"ref": clone_ref, "name": "name"})
+            except LookupError as exc:
+                return f"object {clone_ref} was released" in str(exc)
+            return False
+
+        wait_until(clone_released, what="host to release the collected clone")
+        assert manager._context_engine.name == "hosted_ce"
     finally:
         host = getattr(manager, "_plugin_host_instance", None)
         _reset_plugin_managers_for_tests()

@@ -339,10 +339,15 @@ class PluginLedgerMixin:
                 self._predeclared_modules.pop(key, None)
                 self._predeclared_tools.pop(key, None)
             if target_keys and not getattr(self, "_in_discovery_sweep", False):
+                self._drop_stopped_hosted_objects()
                 publish = getattr(self, "_publish_platform_factories", None)
                 if callable(publish):
                     publish()
         return found
+
+    def _drop_stopped_hosted_objects(self) -> None:
+        if (host := getattr(self, "_plugin_host_instance", None)) is not None:
+            host.drop_stopped()
 
     def _unload_target_keys(self, requested: str) -> set[str]:
         """Resolve a targeted-unload request to canonical plugin keys (exact key, else by name/leaf/dir)."""
