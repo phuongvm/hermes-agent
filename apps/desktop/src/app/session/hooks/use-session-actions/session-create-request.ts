@@ -5,6 +5,7 @@ import {
   $activeGatewayProfile,
   $newChatProfile,
   type AgentProfileRoute,
+  ambientNewChatProfile,
   ensureGatewayAgent,
   ensureGatewayProfile,
   normalizeProfileKey,
@@ -221,7 +222,7 @@ export async function desktopSessionCreateParams(
     capturedRoute?.profile ||
     requestedProfile ||
     $newChatProfile.get() ||
-    normalizeProfileKey($activeGatewayProfile.get())
+    ambientNewChatProfile()
 
   if (capturedRoute) {
     await ensureGatewayAgent(capturedRoute.connectionId, profile)

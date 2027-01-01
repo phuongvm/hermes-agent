@@ -10,8 +10,14 @@ import {
   BrowserReauthRequiredError,
   BrowserTimeoutError
 } from '@/lib/browser-transport'
+import { RECONNECT_ATTEMPT_TIMEOUT_MS } from '@/lib/with-timeout'
 
-import { decideBootRetry, isRetryableWebappMintError, WEBAPP_BOOT_RETRY_MAX_ELAPSED_MS } from './webapp-boot-mint-retry'
+import {
+  decideBootRetry,
+  isRetryableWebappMintError,
+  mintBootGatewayWsUrl,
+  WEBAPP_BOOT_RETRY_MAX_ELAPSED_MS
+} from './webapp-boot-mint-retry'
 
 afterEach(() => {
   document.documentElement.removeAttribute('data-hermes-desktop-host')
@@ -135,5 +141,32 @@ describe('decideBootRetry', () => {
     })
 
     expect(relayedDecision).toEqual({ retry: false })
+  })
+})
+
+describe('mintBootGatewayWsUrl', () => {
+  it('lets a slow first local mint outlast the reconnect budget', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const url = 'ws://127.0.0.1:1234/api/ws'
+
+      const desktop = {
+        getGatewayWsUrl: () =>
+          new Promise<string>(resolve => setTimeout(() => resolve(url), RECONNECT_ATTEMPT_TIMEOUT_MS + 5_000))
+      } as unknown as Window['hermesDesktop']
+
+      const minted = mintBootGatewayWsUrl(
+        desktop,
+        { mode: 'local', profile: 'default', wsUrl: url } as Parameters<typeof mintBootGatewayWsUrl>[1],
+        new AbortController().signal
+      )
+
+      const outcome = expect(minted).resolves.toBe(url)
+      await vi.advanceTimersByTimeAsync(RECONNECT_ATTEMPT_TIMEOUT_MS + 5_000)
+      await outcome
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -1727,7 +1727,7 @@ Inspect shell-script hooks declared in `~/.hermes/config.yaml`, test them agains
 | `list` (alias: `ls`) | List configured hooks with matcher, timeout, and consent status |
 | `test <event>` | Fire every hook matching `<event>` against a synthetic payload |
 | `revoke` (aliases: `remove`, `rm`) | Remove a command's allowlist entries (takes effect on next restart) |
-| `doctor` | Check each configured hook: exec bit, allowlist, mtime drift, JSON validity, and synthetic run timing |
+| `doctor` | Check each configured hook: exec bit, allowlist, script changed since approval, JSON validity, and synthetic run timing |
 
 See [Hooks](../user-guide/features/hooks.md) for event signatures and payload shapes.
 
@@ -1790,8 +1790,9 @@ Manage MCP (Model Context Protocol) server configurations. Running Hermes itself
 | `list` (alias: `ls`) | List configured MCP servers. |
 | `test <name>` | Test connection to an MCP server. |
 | `configure <name>` (alias: `config`) | Toggle tool selection for a server. |
-| `login <name>` | Force re-authentication for an OAuth-based MCP server. |
-| `reauth <name>` or `reauth --all` | Re-authenticate one OAuth server, or every OAuth server in turn. |
+| `login <name>` | Force re-authentication for an OAuth-based MCP server. If it does not finish, asks whether to keep the previous sign-in. |
+| `reauth <name>` or `reauth --all` | Re-authenticate one OAuth server, or every OAuth server in turn. `--all` keeps the previous sign-in of each server that fails and lists them. |
+| `logout <name>` or `logout --all` | Sign out: delete the stored OAuth sign-in of one server, or of every server. |
 | `install`, `catalog`, `picker` | Removed with the MCP catalog. They print the `hermes mcp add` command to use instead; `install` exits 1. |
 
 See [MCP Config Reference](./mcp-config-reference.md), [Use MCP with Hermes](../guides/use-mcp-with-hermes.md), and [MCP Server Mode](../user-guide/features/mcp.md#running-hermes-as-an-mcp-server).

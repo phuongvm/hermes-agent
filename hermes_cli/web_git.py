@@ -503,7 +503,7 @@ def file_diff_vs_head(cwd: str, file_path: str) -> str:
 
 def review_stage(cwd: str, file_path: str | None) -> dict:
     try:
-        _git_ok(cwd, ["add", "--", file_path] if file_path else ["add", "-A"])
+        _git_ok(cwd, ["add", "--", f":(literal){file_path}"] if file_path else ["add", "-A"])
         return {"ok": True}
     finally:
         _invalidate_read_cache()
@@ -511,7 +511,7 @@ def review_stage(cwd: str, file_path: str | None) -> dict:
 
 def review_unstage(cwd: str, file_path: str | None) -> dict:
     try:
-        _git_ok(cwd, ["reset", "-q", "HEAD", *(["--", file_path] if file_path else [])])
+        _git_ok(cwd, ["reset", "-q", "HEAD", *(["--", f":(literal){file_path}"] if file_path else [])])
         return {"ok": True}
     finally:
         _invalidate_read_cache()
@@ -522,7 +522,8 @@ def review_revert(cwd: str, file_path: str | None) -> dict:
     try:
         if _git_argv0_unusable(["git"], cwd=cwd):
             raise RuntimeError("git is not available")
-        target = ["--", file_path or "."]
+        # Literal: a row named ``a[1].txt`` must never also discard ``a1.txt``.
+        target = ["--", f":(literal){file_path}" if file_path else "."]
         _git_write(cwd, ["checkout", "HEAD", *target])
         _git_write(cwd, ["clean", "-fd", *target])
         return {"ok": True}
